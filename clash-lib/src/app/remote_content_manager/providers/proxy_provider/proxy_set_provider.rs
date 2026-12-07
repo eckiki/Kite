@@ -25,7 +25,7 @@ use crate::{
     proxy::{
         AnyOutboundHandler, anytls,
         direct::{self},
-        hysteria2, reject, socks, trojan,
+        hysteria2, kite, reject, socks, trojan,
         utils::{
             DirectConnector, OutboundHandlerRegistry, ProxyConnector,
             RemoteConnector,
@@ -209,6 +209,10 @@ impl ProxySetProvider {
                             }
                             OutboundProxyProtocol::Anytls(anytls) => {
                                 let h: anytls::Handler = anytls.try_into()?;
+                                Ok(Arc::new(h) as _)
+                            }
+                            OutboundProxyProtocol::Kite(k) => {
+                                let h: kite::Handler = k.try_into()?;
                                 Ok(Arc::new(h) as _)
                             }
                             OutboundProxyProtocol::Trojan(tr) => {

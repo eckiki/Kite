@@ -1,3 +1,5 @@
+> **Kite v1.0 Fork**: This repository builds the frozen **Kite v1.0** pure-TCP HTTP/2 encrypted transport protocol (`kite-core`, `kite-server`, and `clash-lib` `type: kite` outbound) on top of [`ibigbug/clash-rs`](https://github.com/ibigbug/clash-rs) (Apache-2.0). See **[`KITE_README.md`](KITE_README.md)** and **[`docs/kite_v1_rfc.md`](docs/kite_v1_rfc.md)** for architecture, configuration, and verification commands.
+
 <p align="center">
   <a href="https://github.com/Watfaq/clash-rs">
     <img width="200" src="https://github.com/ibigbug/clash-rs/assets/543405/76122ef1-eac8-478a-8ba4-ca5e54f8e272" alt="ClashRS">

@@ -1,0 +1,32 @@
+name: Kite v1.0 CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  kite-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Assert rustls uses ONLY ring (no aws-lc-rs) in kite-core and kite-server (P1-3)
+        run: |
+          TREE=$(cargo tree -e features -p kite-core -p kite-server)
+          echo "$TREE" | grep -E "rustls.*ring"
+          if echo "$TREE" | grep -i "aws-lc-rs"; then
+            echo "ERROR: aws-lc-rs leaked into kite-core or kite-server!"
+            exit 1
+          fi
+
+      - name: Run kite-core Appendix A KATs and unit tests
+        run: cargo test -p kite-core --all-targets
+
+      - name: Run kite-server T1 & T7 integration test suite
+        run: cargo test -p kite-server --all-targets
+
+      - name: Check clash-lib with Kite outbound (ring feature)
+        run: cargo test -p clash-lib --lib --no-default-features --features zero_copy,ring kite

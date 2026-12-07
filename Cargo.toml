@@ -2,6 +2,8 @@
 resolver = "3"
 
 members = [
+    "kite-core",
+    "kite-server",
     "clash-bin",
     "clash-lib",
     "clash-doc",

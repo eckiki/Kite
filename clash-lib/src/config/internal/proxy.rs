@@ -58,6 +58,8 @@ pub enum OutboundProxyProtocol {
     Socks5(OutboundSocks5),
     #[serde(rename = "anytls")]
     Anytls(OutboundAnytls),
+    #[serde(rename = "kite")]
+    Kite(OutboundKite),
     #[serde(rename = "trojan")]
     Trojan(OutboundTrojan),
     #[serde(rename = "vmess")]
@@ -98,6 +100,7 @@ impl OutboundProxyProtocol {
             OutboundProxyProtocol::Ss(ss) => &ss.common_opts.name,
             OutboundProxyProtocol::Socks5(socks5) => &socks5.common_opts.name,
             OutboundProxyProtocol::Anytls(anytls) => &anytls.common_opts.name,
+            OutboundProxyProtocol::Kite(kite) => &kite.common_opts.name,
             OutboundProxyProtocol::Trojan(trojan) => &trojan.common_opts.name,
             OutboundProxyProtocol::Vmess(vmess) => &vmess.common_opts.name,
             OutboundProxyProtocol::Vless(vless) => &vless.common_opts.name,
@@ -145,6 +148,7 @@ impl Display for OutboundProxyProtocol {
             OutboundProxyProtocol::Ss(_) => write!(f, "Shadowsocks"),
             OutboundProxyProtocol::Socks5(_) => write!(f, "Socks5"),
             OutboundProxyProtocol::Anytls(_) => write!(f, "AnyTLS"),
+            OutboundProxyProtocol::Kite(_) => write!(f, "Kite"),
             OutboundProxyProtocol::Direct(_) => write!(f, "{PROXY_DIRECT}"),
             OutboundProxyProtocol::Reject(_) => write!(f, "{PROXY_REJECT}"),
             OutboundProxyProtocol::Trojan(_) => write!(f, "Trojan"),
@@ -315,6 +319,27 @@ pub struct OutboundAnytls {
     /// File path or inline PEM client private key for mTLS.
     /// Must be set together with `tls-cert`.
     pub tls_key: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct OutboundKite {
+    #[serde(flatten)]
+    pub common_opts: CommonConfigOptions,
+    /// Server static X25519 public key (64 hex chars = 32 bytes).
+    pub server_public_key: String,
+    /// 8-byte user ID (16 hex chars).
+    pub user_id: String,
+    /// 32-byte user secret (64 hex chars).
+    pub user_secret: String,
+    /// KeyEpoch byte (defaults to 1).
+    pub key_epoch: Option<u8>,
+    /// Optional TLS SNI override (defaults to `server`).
+    pub sni: Option<String>,
+    /// Optional HTTP/2 `:authority` override (defaults to `sni` / `sni:port`).
+    pub authority: Option<String>,
+    /// Enable State A/B/C traffic shaping (defaults to true).
+    pub shaping: Option<bool>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
@@ -1159,5 +1184,31 @@ mod anytls_tests {
         );
         assert!(msg.contains("line"), "expected line in message: {msg}");
         assert!(msg.contains("column"), "expected column in message: {msg}");
+    }
+
+    #[test]
+    fn test_kite_deserialize() {
+        let yaml = r#"
+name: kite-test
+type: kite
+server: sync.example.com
+port: 443
+server-public-key: d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff66
+user-id: 0102030405060708
+user-secret: 505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f
+key-epoch: 1
+sni: sync.example.com
+shaping: true
+"#;
+        let config: OutboundProxyProtocol =
+            serde_yaml::from_str(yaml).expect("should parse kite");
+        let OutboundProxyProtocol::Kite(cfg) = config else {
+            panic!("expected kite config");
+        };
+        assert_eq!(cfg.common_opts.name, "kite-test");
+        assert_eq!(cfg.common_opts.server, "sync.example.com");
+        assert_eq!(cfg.common_opts.port, 443);
+        assert_eq!(cfg.key_epoch, Some(1));
+        assert_eq!(cfg.shaping, Some(true));
     }
 }

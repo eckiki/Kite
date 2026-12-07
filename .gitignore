@@ -10,7 +10,8 @@ target/
 /output/
 rust-project.json
 /build/
-docs
+docs/*
+!/docs/kite_v1_rfc.md
 !/.github/docs/
 .history
 

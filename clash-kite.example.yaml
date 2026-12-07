@@ -1,0 +1,35 @@
+# Example clash-rs configuration using Kite v1.0 (pure TCP) alongside other protocols
+mixed-port: 7890
+log-level: info
+
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  nameserver:
+    - 1.1.1.1
+    - 8.8.8.8
+
+proxies:
+  - name: "kite-main"
+    type: kite
+    server: sync.example.com
+    port: 443
+    server-public-key: d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff66
+    user-id: "0102030405060708"
+    user-secret: 505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f
+    key-epoch: 1
+    sni: sync.example.com
+    shaping: true
+
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - kite-main
+      - DIRECT
+
+rules:
+  # Kite is 100% pure TCP; route UDP/QUIC to DIRECT or another UDP-capable outbound
+  - NETWORK,UDP,DIRECT
+  - MATCH,PROXY

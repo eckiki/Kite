@@ -51,6 +51,7 @@ mod dns_hijack;
 pub mod anytls;
 pub mod converters;
 pub mod hysteria2;
+pub mod kite;
 #[cfg(feature = "shadowquic")]
 pub mod shadowquic;
 #[cfg(feature = "shadowsocks")]
@@ -192,6 +193,7 @@ pub enum OutboundType {
     Vless,
     Trojan,
     Anytls,
+    Kite,
     WireGuard,
     Tor,
     Tuic,
@@ -222,6 +224,7 @@ impl Display for OutboundType {
             OutboundType::Vless => write!(f, "Vless"),
             OutboundType::Trojan => write!(f, "Trojan"),
             OutboundType::Anytls => write!(f, "AnyTLS"),
+            OutboundType::Kite => write!(f, "Kite"),
             OutboundType::WireGuard => write!(f, "WireGuard"),
             OutboundType::Tor => write!(f, "Tor"),
             OutboundType::Tuic => write!(f, "Tuic"),

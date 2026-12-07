@@ -41,7 +41,7 @@ use crate::{
         direct::{self},
         fallback,
         group::smart,
-        hysteria2, loadbalance, reject, relay,
+        hysteria2, kite, loadbalance, reject, relay,
         selector::{self, ThreadSafeSelectorControl},
         socks, trojan, urltest,
         utils::{DirectConnector, OutboundHandlerRegistry, ProxyConnector},
@@ -432,6 +432,15 @@ impl OutboundManager {
                         .map(|x: anytls::Handler| Arc::new(x) as _)
                         .inspect_err(|e| {
                             error!("failed to load anytls outbound {}: {}", name, e);
+                        })
+                        .ok()
+                }
+                OutboundProxyProtocol::Kite(v) => {
+                    let name = v.common_opts.name.clone();
+                    v.try_into()
+                        .map(|x: kite::Handler| Arc::new(x) as _)
+                        .inspect_err(|e| {
+                            error!("failed to load kite outbound {}: {}", name, e);
                         })
                         .ok()
                 }
