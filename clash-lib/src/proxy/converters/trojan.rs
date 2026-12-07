@@ -72,7 +72,8 @@ impl TryFrom<&OutboundTrojan> for Handler {
             transport: s
                 .network
                 .as_ref()
-                .map(|x| match x.as_str() {
+                .map(|x| match x.to_ascii_lowercase().as_str() {
+                    "tcp" => Ok(None),
                     "ws" => s
                         .ws_opts
                         .as_ref()
@@ -80,7 +81,7 @@ impl TryFrom<&OutboundTrojan> for Handler {
                             let client: WsClient = (x, &s.common_opts)
                                 .try_into()
                                 .expect("invalid ws_opts");
-                            TransportLayer::Ws(client)
+                            Some(TransportLayer::Ws(client))
                         })
                         .ok_or(Error::InvalidConfig(
                             "ws_opts is required for ws".to_owned(),
@@ -93,7 +94,7 @@ impl TryFrom<&OutboundTrojan> for Handler {
                                 (s.sni.clone(), x, &s.common_opts)
                                     .try_into()
                                     .expect("invalid grpc_opts");
-                            TransportLayer::Grpc(client)
+                            Some(TransportLayer::Grpc(client))
                         })
                         .ok_or(Error::InvalidConfig(
                             "grpc_opts is required for grpc".to_owned(),
@@ -102,8 +103,38 @@ impl TryFrom<&OutboundTrojan> for Handler {
                         "unsupported trojan network: {x}"
                     ))),
                 })
-                .transpose()?,
+                .transpose()?
+                .flatten(),
         });
         Ok(h)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::internal::proxy::CommonConfigOptions;
+
+    #[test]
+    fn test_trojan_network_tcp_accepted_and_invalid_rejected() {
+        crate::setup_default_crypto_provider();
+        let ok_cfg = OutboundTrojan {
+            common_opts: CommonConfigOptions {
+                name: "trojan-tcp".to_string(),
+                server: "example.com".to_string(),
+                port: 443,
+                ..Default::default()
+            },
+            password: "secret".to_string(),
+            network: Some("tcp".to_string()),
+            ..Default::default()
+        };
+        assert!(Handler::try_from(&ok_cfg).is_ok());
+
+        let bad_cfg = OutboundTrojan {
+            network: Some("invalid-net".to_string()),
+            ..ok_cfg
+        };
+        assert!(Handler::try_from(&bad_cfg).is_err());
     }
 }

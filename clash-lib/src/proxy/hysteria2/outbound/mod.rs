@@ -156,6 +156,12 @@ impl Handler {
             Self::DEFAULT_MAX_IDLE_TIMEOUT.try_into().unwrap(),
         ));
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+        // v1.1 M5: Raise QUIC flow-control windows & concurrent stream cap to remove
+        // 85ms-RTT upload bottleneck and high-concurrency stalls.
+        transport.stream_receive_window((8u32 * 1024 * 1024).into());
+        transport.receive_window((16u32 * 1024 * 1024).into());
+        transport.send_window(16 * 1024 * 1024);
+        transport.max_concurrent_bidi_streams(1024u32.into());
 
         let quic_config: QuicClientConfig = tls_config.try_into().unwrap();
         let mut client_config = ClientConfig::new(Arc::new(quic_config));
@@ -528,15 +534,15 @@ impl HysteriaConnection {
     }
 
     pub async fn connect_tcp(&self, sess: &Session) -> std::io::Result<HystStream> {
-        let (mut tx, mut rx) = self.conn.open_bi().await?;
+        let (mut tx, rx) = self.conn.open_bi().await?;
         tokio_util::codec::FramedWrite::new(&mut tx, Hy2TcpCodec)
             .send(&sess.destination)
             .await?;
 
-        match tokio_util::codec::FramedRead::new(&mut rx, Hy2TcpCodec)
-            .next()
-            .await
-        {
+        // v1.1 M5: Preserve any payload bytes coalesced with the TCPResponse header inside
+        // FramedRead's buffer via HystStream::with_prefix (fixes concurrent small-request drops!).
+        let mut framed_rx = tokio_util::codec::FramedRead::new(rx, Hy2TcpCodec);
+        match framed_rx.next().await {
             Some(Ok(resp)) => {
                 if resp.status != 0x00 {
                     return Err(std::io::Error::other(format!(
@@ -555,9 +561,11 @@ impl HysteriaConnection {
                     "not receive hysteria2 response from server",
                 ));
             }
-        };
+        }
+        let leftover = framed_rx.read_buffer().clone().freeze();
+        let rx = framed_rx.into_inner();
 
-        Ok(HystStream::new(tx, rx))
+        Ok(HystStream::with_prefix(tx, rx, leftover))
     }
 
     pub async fn connect_udp(
@@ -631,7 +639,10 @@ impl HysteriaConnection {
     pub async fn recv_packet(self: Arc<Self>, pkt: Bytes) {
         tracing::trace!("hysteria2 recv_packet: {} bytes", pkt.len());
         let mut buf: BytesMut = pkt.into();
-        let pkt = codec::HysUdpPacket::decode(&mut buf).unwrap();
+        let Ok(pkt) = codec::HysUdpPacket::decode(&mut buf) else {
+            tracing::debug!("hysteria2 dropped malformed udp datagram");
+            return;
+        };
         let session_id = pkt.session_id;
         let mut udp_sessions = self.udp_sessions.lock().await;
         match udp_sessions.get_mut(&session_id) {

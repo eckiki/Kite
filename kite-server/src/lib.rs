@@ -1,4 +1,4 @@
-//! Kite v1.0 single-binary server library.
+//! Kite v1.1 single-binary server library (TCP + native UDP).
 
 pub mod cert_reload;
 pub mod cgroup;
@@ -8,3 +8,4 @@ pub mod cover;
 pub mod ratelimit;
 pub mod server;
 pub mod stats;
+pub mod udp_proxy;

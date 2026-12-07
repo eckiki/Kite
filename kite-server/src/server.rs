@@ -29,19 +29,21 @@ use zeroize::Zeroize;
 
 use kite_core::credit::GlobalCreditBudget;
 use kite_core::crypto::{
-    SessionToken, compute_server_mac, decode_strict_b64url, encode_auth_response_json,
-    normalize_authority, open_auth_token, run_matched_dummy_step1_kem,
+    SessionToken, compute_server_mac_for_version, decode_strict_b64url, encode_auth_response_json,
+    encode_one_step_etag, normalize_authority, open_auth_token_with_method,
+    run_matched_dummy_step1_kem_with_method,
 };
 use kite_core::frame::{ErrCode, PROFILE_PUSH_PAYLOAD_LEN};
 use kite_core::scheduler::TierManifest;
 use kite_core::ssrf::{SsrfError, connect_validated};
 use kite_core::transport::{
     ConnectionAbortHandle, CountingIo, IncomingKiteStream, KiteServerCarrier,
-    build_h2_server_builder, export_tls_binding_server,
+    build_h2_server_builder, configure_tcp_socket, export_tls_binding_server,
 };
 use kite_core::{
-    AUTH_TOKEN_B64_LEN, H2_MAX_HEADER_LIST_SIZE, PATH_SYNC_CHANNEL, PATH_SYNC_SESSION,
-    RAW_TOKEN_LEN, SESSION_TOKEN_B64_LEN,
+    AUTH_TOKEN_B64_LEN, CONTROL_ZERO_PROGRESS_TIMEOUT_MS, H2_MAX_HEADER_LIST_SIZE,
+    PATH_SYNC_CHANNEL, PATH_SYNC_SESSION, PROTOCOL_VERSION_V1_1, RAW_TOKEN_LEN,
+    SESSION_TOKEN_B64_LEN,
 };
 
 use crate::config::CredentialStore;
@@ -50,6 +52,7 @@ use crate::cover::{
 };
 use crate::ratelimit::{AntiDosLimiter, MAX_CONN_AUTH_FAILURES};
 use crate::stats::{ConnectionGuard, CountingTcpStream, StatsAndRegistry};
+use crate::udp_proxy::{UdpNodeLimits, proxy_incoming_udp_stream};
 
 /// Default connection limits & timeouts applied identically on `T7-OFF` and `Kite-ON` (P1-10).
 pub const DEFAULT_MAX_CONNECTIONS: usize = 4_096;
@@ -70,6 +73,8 @@ pub struct KiteServerOptions {
     pub stats: Arc<StatsAndRegistry>,
     /// Process-wide (node-level) `ΣG` & cached cgroup `memory.current` (P0-2, P1-14).
     pub global_budget: Arc<GlobalCreditBudget>,
+    /// Node-wide v1.1 UDP resource governor, DNS cache, and anti-abuse rate limits (v1.1 P0-3..P0-6).
+    pub udp_limits: Arc<UdpNodeLimits>,
     pub limiter: AntiDosLimiter,
     pub manifest: TierManifest,
     /// `false` = `T7-OFF` (disable Kite auth/channel middleware; all requests go to Cover).
@@ -101,6 +106,7 @@ impl KiteServerOptions {
             profile_push_payload: Arc::new(ArcSwap::from_pointee(None)),
             stats: StatsAndRegistry::new(),
             global_budget: GlobalCreditBudget::new(),
+            udp_limits: UdpNodeLimits::default_production(),
             limiter: AntiDosLimiter::default_production(),
             manifest: TierManifest::baseline_v1(),
             kite_enabled: true,
@@ -119,6 +125,7 @@ impl KiteServerOptions {
 enum ConnAuthState {
     Unauth,
     Authed {
+        version: u8,
         user_id: [u8; 8],
         user_name: String,
         secret_hash: [u8; 32],
@@ -208,17 +215,26 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
     loop {
         let (tcp, peer_addr) = listener.accept().await?;
         let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
-            tracing::debug!(peer = %peer_addr, "max_connections reached; dropping incoming TCP");
+            tracing::warn!(
+                peer = %peer_addr,
+                max_connections = opts.max_connections,
+                "max_connections reached; dropping incoming TCP"
+            );
             drop(tcp);
             continue;
         };
-        let _ = tcp.set_nodelay(true);
+        configure_tcp_socket(&tcp);
         let acceptor = acceptor.clone();
         let opts = opts.clone();
         tokio::spawn(async move {
             let _conn_permit = permit;
             match timeout(opts.tls_handshake_timeout, acceptor.accept(tcp)).await {
                 Ok(Ok(tls_stream)) => {
+                    // Explicitly verify negotiated ALPN is strictly `h2` (v1.1 TLS alignment)
+                    if tls_stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                        tracing::debug!(peer = %peer_addr, "non-h2 ALPN rejected before H2 handshake");
+                        return;
+                    }
                     let tls_binding = match export_tls_binding_server(tls_stream.get_ref().1) {
                         Ok(b) => b,
                         Err(_) => return,
@@ -434,12 +450,13 @@ fn send_simple_response(
 /// on `T7-OFF` when a 123-char Base64URL token reaches Stage 4 so timing & work match `Kite-ON`
 /// known-epoch AND unknown-epoch failed auth identically (P1-1, P1-e, F5).
 fn run_t7_off_matched_dummy_kem(
+    method: &str,
     raw_92: &[u8],
     authority_norm: &str,
     path_raw: &str,
     tls_binding: &[u8; 32],
 ) {
-    run_matched_dummy_step1_kem(raw_92, authority_norm, path_raw, tls_binding);
+    run_matched_dummy_step1_kem_with_method(method, raw_92, authority_norm, path_raw, tls_binding);
 }
 
 /// Atomically check cap and record one auth failure under `conn_ctx` lock (P1-e).
@@ -531,6 +548,7 @@ async fn handle_http_request(
 
         // Stage 4: heavy-crypto resource gate (IDENTICAL on T7-OFF and Kite-ON; P1-1!)
         let Some(_kem_permit) = opts.limiter.try_acquire_kem(peer_addr.ip()) else {
+            tracing::warn!(peer = %peer_addr, "KEM rate-limit triggered on /v1/sync/session");
             let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
             send_simple_response(respond, r, b);
             return;
@@ -538,7 +556,7 @@ async fn handle_http_request(
 
         // P1-1 / P1-e / F5: On T7-OFF, execute identical Step 1 KEM+Expand+AEAD + atomic failure check!
         if !opts.kite_enabled {
-            run_t7_off_matched_dummy_kem(&raw_92, &authority_norm, &path_raw, &tls_binding);
+            run_t7_off_matched_dummy_kem("GET", &raw_92, &authority_norm, &path_raw, &tls_binding);
             let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                 too_many_requests_response(&method, &path_raw, &headers)
             } else {
@@ -555,7 +573,8 @@ async fn handle_http_request(
 
         // K1: Load current CredentialStore snapshot lock-free via ArcSwap on every auth
         let creds = opts.credentials.load();
-        let opened = open_auth_token(
+        let opened = open_auth_token_with_method(
+            "GET",
             tok,
             &authority_norm,
             &path_raw,
@@ -591,7 +610,8 @@ async fn handle_http_request(
         let secret_hash = user_rec.secret_hash;
 
         let session_token = SessionToken::generate();
-        let (_, mac_b64) = compute_server_mac(
+        let (_, mac_b64) = compute_server_mac_for_version(
+            opened.version,
             &opened.k_srv.0,
             &opened.aad_common,
             session_token.as_str(),
@@ -611,6 +631,7 @@ async fn handle_http_request(
             match ctx.state {
                 ConnAuthState::Unauth => {
                     ctx.state = ConnAuthState::Authed {
+                        version: opened.version,
                         user_id: opened.user_id,
                         user_name,
                         secret_hash,
@@ -642,75 +663,200 @@ async fn handle_http_request(
         return;
     }
 
-    // Route 2: POST /v1/sync/channel (full-duplex bidirectional Kite carrier)
+    // Route 2: POST /v1/sync/channel (supports BOTH v1.0/v1.1 2-step 43-char token AND v1.1 Option B 3-RTT 123-char AuthToken!)
     if method == Method::POST && path_raw == PATH_SYNC_CHANNEL {
-        // P1-1 / P1-e: On T7-OFF, check & increment auth_failures atomically identically to Kite-ON miss!
-        if !opts.kite_enabled {
-            let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                too_many_requests_response(&method, &path_raw, &headers)
-            } else {
-                handle_cover_request(&method, &path_raw, &headers)
-            };
-            send_simple_response(respond, r, b);
-            return;
-        }
-
         let presented = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "));
 
-        let authed_identity = match presented {
-            Some(tok) if tok.len() == SESSION_TOKEN_B64_LEN => {
-                // P1-12: Re-check latest CredentialStore BEFORE transitioning AUTHED -> CHANNEL_ACTIVE
-                // so a user deleted or secret-rotated while in AUTHED cannot open a channel!
-                let live_creds = opts.credentials.load();
-                let mut ctx = conn_ctx.lock().unwrap();
-                match &ctx.state {
-                    ConnAuthState::Authed {
-                        user_id,
-                        user_name,
-                        secret_hash,
-                        session_token,
-                    } if session_token.ct_eq_bytes(tok.as_bytes()) => {
-                        let still_valid = live_creds
-                            .users
-                            .get(user_id)
-                            .map(|u| u.secret_hash == *secret_hash && u.name == *user_name)
-                            .unwrap_or(false);
-                        if still_valid {
-                            let uid = *user_id;
-                            let name = user_name.clone();
-                            let sh = *secret_hash;
-                            ctx.state = ConnAuthState::ChannelActive;
-                            Some((uid, name, sh))
+        // Option B 3-RTT branch: 123-char Base64URL AuthToken directly on POST /v1/sync/channel (`Version = 0x02`)
+        let (authed_version, authed_user_id, user_name, authed_secret_hash, one_step_etag) =
+            if let Some(tok) = presented.filter(|t| t.len() == AUTH_TOKEN_B64_LEN) {
+                let decoded_raw = decode_strict_b64url(tok)
+                    .ok()
+                    .filter(|v| v.len() == RAW_TOKEN_LEN);
+                let Some(raw_92) = decoded_raw else {
+                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                        too_many_requests_response(&method, &path_raw, &headers)
+                    } else {
+                        handle_cover_request(&method, &path_raw, &headers)
+                    };
+                    send_simple_response(respond, r, b);
+                    return;
+                };
+
+                let Some(_kem_permit) = opts.limiter.try_acquire_kem(peer_addr.ip()) else {
+                    tracing::warn!(peer = %peer_addr, "KEM rate-limit triggered on 1-step /v1/sync/channel");
+                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                    send_simple_response(respond, r, b);
+                    return;
+                };
+
+                if !opts.kite_enabled {
+                    run_t7_off_matched_dummy_kem(
+                        "POST",
+                        &raw_92,
+                        &authority_norm,
+                        &path_raw,
+                        &tls_binding,
+                    );
+                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                        too_many_requests_response(&method, &path_raw, &headers)
+                    } else {
+                        handle_cover_request(&method, &path_raw, &headers)
+                    };
+                    send_simple_response(respond, r, b);
+                    return;
+                }
+
+                let now_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let creds = opts.credentials.load();
+                let opened = match open_auth_token_with_method(
+                    "POST",
+                    tok,
+                    &authority_norm,
+                    &path_raw,
+                    &tls_binding,
+                    now_unix,
+                    |ep| creds.key_epochs.get(&ep).copied(),
+                    |uid| creds.users.get(uid).map(|u| u.secret),
+                ) {
+                    Ok(o) if o.version == PROTOCOL_VERSION_V1_1 => o,
+                    _ => {
+                        let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                            too_many_requests_response(&method, &path_raw, &headers)
                         } else {
-                            None
+                            handle_cover_request(&method, &path_raw, &headers)
+                        };
+                        send_simple_response(respond, r, b);
+                        return;
+                    }
+                };
+
+                let Some(user_rec) = creds.users.get(&opened.user_id) else {
+                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                        too_many_requests_response(&method, &path_raw, &headers)
+                    } else {
+                        handle_cover_request(&method, &path_raw, &headers)
+                    };
+                    send_simple_response(respond, r, b);
+                    return;
+                };
+                let uname = user_rec.name.clone();
+                let shash = user_rec.secret_hash;
+
+                let session_token = SessionToken::generate();
+                let (_, mac_b64) = compute_server_mac_for_version(
+                    PROTOCOL_VERSION_V1_1,
+                    &opened.k_srv.0,
+                    &opened.aad_common,
+                    session_token.as_str(),
+                );
+                let Ok(etag) = encode_one_step_etag(session_token.as_str(), &mac_b64) else {
+                    let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                    send_simple_response(respond, r, b);
+                    return;
+                };
+
+                // Transition connection-private state: UNAUTH -> CHANNEL_ACTIVE atomically
+                {
+                    let mut ctx = conn_ctx.lock().unwrap();
+                    match ctx.state {
+                        ConnAuthState::Unauth => {
+                            ctx.state = ConnAuthState::ChannelActive;
+                        }
+                        _ => {
+                            let (r, b) = if ctx.auth_failures >= MAX_CONN_AUTH_FAILURES {
+                                too_many_requests_response(&method, &path_raw, &headers)
+                            } else {
+                                ctx.auth_failures = ctx.auth_failures.saturating_add(1);
+                                handle_cover_request(&method, &path_raw, &headers)
+                            };
+                            drop(ctx);
+                            send_simple_response(respond, r, b);
+                            return;
+                        }
+                    }
+                }
+
+                (
+                    PROTOCOL_VERSION_V1_1,
+                    opened.user_id,
+                    uname,
+                    shash,
+                    Some(etag),
+                )
+            } else {
+                // Standard 2-step flow (43-char SessionToken from GET /v1/sync/session)
+                if !opts.kite_enabled {
+                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                        too_many_requests_response(&method, &path_raw, &headers)
+                    } else {
+                        handle_cover_request(&method, &path_raw, &headers)
+                    };
+                    send_simple_response(respond, r, b);
+                    return;
+                }
+
+                let authed_identity = match presented {
+                    Some(tok) if tok.len() == SESSION_TOKEN_B64_LEN => {
+                        let live_creds = opts.credentials.load();
+                        let mut ctx = conn_ctx.lock().unwrap();
+                        match &ctx.state {
+                            ConnAuthState::Authed {
+                                version,
+                                user_id,
+                                user_name,
+                                secret_hash,
+                                session_token,
+                            } if session_token.ct_eq_bytes(tok.as_bytes()) => {
+                                let still_valid = live_creds
+                                    .users
+                                    .get(user_id)
+                                    .map(|u| u.secret_hash == *secret_hash && u.name == *user_name)
+                                    .unwrap_or(false);
+                                if still_valid {
+                                    let ver = *version;
+                                    let uid = *user_id;
+                                    let name = user_name.clone();
+                                    let sh = *secret_hash;
+                                    ctx.state = ConnAuthState::ChannelActive;
+                                    Some((ver, uid, name, sh))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
                         }
                     }
                     _ => None,
-                }
-            }
-            _ => None,
-        };
+                };
 
-        let Some((authed_user_id, user_name, authed_secret_hash)) = authed_identity else {
-            let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                too_many_requests_response(&method, &path_raw, &headers)
-            } else {
-                handle_cover_request(&method, &path_raw, &headers)
+                let Some((ver, uid, uname, shash)) = authed_identity else {
+                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                        too_many_requests_response(&method, &path_raw, &headers)
+                    } else {
+                        handle_cover_request(&method, &path_raw, &headers)
+                    };
+                    send_simple_response(respond, r, b);
+                    return;
+                };
+                (ver, uid, uname, shash, None)
             };
-            send_simple_response(respond, r, b);
-            return;
-        };
 
         // §3.4 Full-duplex: MUST immediately send 200 OK headers BEFORE awaiting recv_stream.data()!
-        let resp = Response::builder()
+        let mut resp_builder = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/octet-stream")
-            .header("cache-control", "no-store")
-            .body(())
-            .unwrap();
+            .header("cache-control", "no-store");
+        if let Some(etag) = one_step_etag {
+            resp_builder = resp_builder.header("etag", etag);
+        }
+        let resp = resp_builder.body(()).unwrap();
         log_http_request(&method, &path_raw, StatusCode::OK, &headers);
 
         let send_stream = match respond.send_response(resp, false) {
@@ -719,7 +865,7 @@ async fn handle_http_request(
         };
         let recv_stream = req.into_body();
 
-        let (carrier, mut incoming_rx) = KiteServerCarrier::spawn_with_budget(
+        let (carrier, mut incoming_rx) = KiteServerCarrier::spawn_with_version(
             send_stream,
             recv_stream,
             written_counter,
@@ -728,6 +874,8 @@ async fn handle_http_request(
             opts.shaping_enabled,
             Arc::clone(&opts.global_budget),
             None,
+            Duration::from_millis(CONTROL_ZERO_PROGRESS_TIMEOUT_MS),
+            authed_version,
         );
         let carrier = Arc::new(carrier);
 
@@ -783,17 +931,34 @@ async fn handle_http_request(
                     let connect_timeout = opts.connect_timeout;
                     let allow_loopback = opts.allow_loopback_for_tests;
                     let stream_cancel = conn_cancel.clone();
-                    tokio::spawn(async move {
-                        proxy_incoming_stream(
-                            inc,
-                            carrier,
-                            conn_guard,
-                            connect_timeout,
-                            allow_loopback,
-                            stream_cancel,
-                        )
-                        .await;
-                    });
+                    if inc.is_udp {
+                        let uname = user_name.clone();
+                        let udp_limits = Arc::clone(&opts.udp_limits);
+                        tokio::spawn(async move {
+                            proxy_incoming_udp_stream(
+                                inc,
+                                carrier,
+                                conn_guard,
+                                uname,
+                                udp_limits,
+                                allow_loopback,
+                                stream_cancel,
+                            )
+                            .await;
+                        });
+                    } else {
+                        tokio::spawn(async move {
+                            proxy_incoming_stream(
+                                inc,
+                                carrier,
+                                conn_guard,
+                                connect_timeout,
+                                allow_loopback,
+                                stream_cancel,
+                            )
+                            .await;
+                        });
+                    }
                 }
             }
         }

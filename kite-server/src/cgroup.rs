@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use kite_core::HIGH_WATERMARK_ENTER_BYTES;
-use kite_core::credit::{GlobalCreditBudget, WatermarkTransition, select_mem_evict_victims};
+use kite_core::credit::{
+    GlobalCreditBudget, WatermarkTransition, select_mem_evict_victims_with_threshold,
+};
 
 use crate::stats::StatsAndRegistry;
 
@@ -175,6 +176,26 @@ pub fn read_memory_current_opt(path: &Path) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
+/// Derive dynamic `(enter_bytes, exit_bytes)` high-watermark thresholds from sibling `memory.max`
+/// (v1.1 P2): enters at 65% of cgroup `memory.max`, exits at 55%, clamped safely to `[128 MiB, 8 GiB]`.
+/// Returns `None` if `memory.max` is `"max"` or unreadable (caller falls back to 550/480 MiB).
+pub fn derive_dynamic_watermarks_from_cgroup(memory_current_path: &Path) -> Option<(u64, u64)> {
+    let mem_max_path = memory_current_path.with_file_name("memory.max");
+    let raw = std::fs::read_to_string(&mem_max_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    let max_bytes = trimmed.parse::<u64>().ok()?;
+    const MIN_ENTER: u64 = 128 * 1024 * 1024;
+    const MAX_ENTER: u64 = 8 * 1024 * 1024 * 1024;
+    let enter = (max_bytes.saturating_mul(65) / 100).clamp(MIN_ENTER, MAX_ENTER);
+    let exit = (max_bytes.saturating_mul(55) / 100)
+        .min(enter.saturating_sub(32 * 1024 * 1024))
+        .max(96 * 1024 * 1024);
+    Some((enter, exit))
+}
+
 /// Read current memory usage in bytes from a resolved `memory.current` path.
 pub fn read_memory_current_from_path(path: &Path) -> u64 {
     read_memory_current_opt(path).unwrap_or(0)
@@ -239,10 +260,24 @@ pub fn poll_memory_budget_with_cooldown(
     now: Instant,
 ) -> usize {
     let transition = budget.update_memory_sample(sample.bytes);
+    let enter_thresh = budget.enter_threshold_bytes();
     let mut evicted_count = 0usize;
 
-    if matches!(transition, WatermarkTransition::Exited) {
-        // Exited high-watermark (< 480 MiB): reset cooldown & re-evaluate window expansion (P0-2)
+    if matches!(transition, WatermarkTransition::Entered) {
+        tracing::warn!(
+            memory_current = sample.bytes,
+            enter_threshold = enter_thresh,
+            sum_granted = budget.sum_granted(),
+            "entered high-watermark mode"
+        );
+    } else if matches!(transition, WatermarkTransition::Exited) {
+        tracing::info!(
+            memory_current = sample.bytes,
+            exit_threshold = budget.exit_threshold_bytes(),
+            sum_granted = budget.sum_granted(),
+            "exited high-watermark mode; re-evaluating stream credit windows"
+        );
+        // Exited high-watermark: reset cooldown & re-evaluate window expansion (P0-2)
         cooldown.reset();
         stats.reevaluate_all_carrier_credits();
         return 0;
@@ -252,7 +287,7 @@ pub fn poll_memory_budget_with_cooldown(
     // after the eviction cooldown has elapsed!
     if sample.fresh
         && budget.is_high_watermark()
-        && sample.bytes.saturating_add(budget.sum_granted()) >= HIGH_WATERMARK_ENTER_BYTES
+        && sample.bytes.saturating_add(budget.sum_granted()) >= enter_thresh
         && cooldown.allow_eviction(now)
     {
         // Collect ALL active streams across ALL carriers in this node (P0-2!)
@@ -265,7 +300,11 @@ pub fn poll_memory_budget_with_cooldown(
                 .map(|(idx, (_, _, g, p))| (idx as u32, *g, *p))
                 .collect();
 
-            let victim_indices = select_mem_evict_victims(sample.bytes, &ranked_input);
+            let victim_indices = select_mem_evict_victims_with_threshold(
+                sample.bytes,
+                enter_thresh,
+                &ranked_input,
+            );
             for v_idx in victim_indices {
                 if let Some((carrier, stream_id, _, _)) = global_streams.get(v_idx as usize) {
                     carrier.evict_stream_mem(*stream_id);

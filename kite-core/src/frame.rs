@@ -1,6 +1,7 @@
 //! Kite v1.0 frozen 12-byte base header, Flag bitmap, exact payload encoders/decoders,
 //! and pre-allocation total frame length checks (`TotalFrameLen <= 65,568`).
 
+use crate::{PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use thiserror::Error;
@@ -14,7 +15,11 @@ pub const PROFILE_PUSH_PAYLOAD_LEN: usize = 76;
 
 pub const FLAG_EXT_PAD: u8 = 0x01;
 pub const FLAG_BUNDLE_OPEN: u8 = 0x02;
-pub const FLAG_RESERVED_MASK: u8 = 0x0C; // bits 2..3 must be 0
+/// Kite v1.1 (`Version = 0x02`): marks a `STREAM_OPEN` as a native UDP-over-TCP stream.
+/// Illegal on `Version = 0x01` or on any frame type other than `STREAM_OPEN` (Step 1 fatal).
+pub const FLAG_UDP: u8 = 0x04;
+pub const FLAG_RESERVED_MASK: u8 = 0x0C; // bits 2..3 must be 0 in v1.0 (0x01)
+pub const FLAG_RESERVED_MASK_V1_1: u8 = 0x08; // bit 3 must be 0 in v1.1 (0x02)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -147,6 +152,8 @@ pub enum FrameError {
     ReservedFlagSet(u8),
     #[error("connection fatal: BUNDLE_OPEN flag only permitted on STREAM_OPEN")]
     IllegalBundleOpenFlag,
+    #[error("connection fatal: UDP flag only permitted on STREAM_OPEN in Version 0x02")]
+    IllegalUdpFlag,
     #[error("connection fatal: EXT_PAD=1 requires base PadLen==0, got {0}")]
     NonZeroBasePadWithExtPad(u8),
     #[error("connection fatal: total frame length {0} exceeds max 65568")]
@@ -188,8 +195,11 @@ impl RawFrame {
 
     /// Encode frame to wire bytes (Padding bytes are ALWAYS all `0x00`).
     pub fn encode(&self, dst: &mut BytesMut) -> Result<(), FrameError> {
-        if (self.flags & FLAG_RESERVED_MASK) != 0 {
+        if (self.flags & FLAG_RESERVED_MASK_V1_1) != 0 {
             return Err(FrameError::ReservedFlagSet(self.flags));
+        }
+        if (self.flags & FLAG_UDP) != 0 && self.frame_type != FrameType::StreamOpen {
+            return Err(FrameError::IllegalUdpFlag);
         }
         if (self.flags & FLAG_BUNDLE_OPEN) != 0 && self.frame_type != FrameType::StreamOpen {
             return Err(FrameError::IllegalBundleOpenFlag);
@@ -232,10 +242,18 @@ impl RawFrame {
         Ok(())
     }
 
-    /// Parse one complete frame from `buf` if enough bytes exist, validating structural
-    /// constraints and `TotalFrameLen <= 65568` BEFORE allocating payload memory.
-    /// Returns `Ok(None)` if more bytes are needed.
+    /// Parse one complete frame for Kite v1.0 (`Version = 0x01`).
     pub fn try_decode(buf: &mut BytesMut) -> Result<Option<Self>, FrameError> {
+        Self::try_decode_for_version(buf, PROTOCOL_VERSION)
+    }
+
+    /// Parse one complete frame from `buf` enforcing `negotiated_version` flag rules (`0x01` vs `0x02`)
+    /// and `TotalFrameLen <= 65568` BEFORE allocating payload memory.
+    /// Returns `Ok(None)` if more bytes are needed.
+    pub fn try_decode_for_version(
+        buf: &mut BytesMut,
+        negotiated_version: u8,
+    ) -> Result<Option<Self>, FrameError> {
         if buf.len() < BASE_HEADER_LEN {
             return Ok(None);
         }
@@ -250,8 +268,17 @@ impl RawFrame {
         let frame_type =
             FrameType::from_nibble(type_nibble).ok_or(FrameError::UnknownType(type_nibble))?;
 
-        if (flags & FLAG_RESERVED_MASK) != 0 {
-            return Err(FrameError::ReservedFlagSet(flags));
+        if negotiated_version < PROTOCOL_VERSION_V1_1 {
+            if (flags & FLAG_RESERVED_MASK) != 0 {
+                return Err(FrameError::ReservedFlagSet(flags));
+            }
+        } else {
+            if (flags & FLAG_RESERVED_MASK_V1_1) != 0 {
+                return Err(FrameError::ReservedFlagSet(flags));
+            }
+            if (flags & FLAG_UDP) != 0 && frame_type != FrameType::StreamOpen {
+                return Err(FrameError::IllegalUdpFlag);
+            }
         }
         if (flags & FLAG_BUNDLE_OPEN) != 0 && frame_type != FrameType::StreamOpen {
             return Err(FrameError::IllegalBundleOpenFlag);
@@ -505,6 +532,18 @@ pub fn make_stream_open_frame(
         payload,
         pad_len,
     })
+}
+
+/// Construct a Kite v1.1 (`Version = 0x02`) `STREAM_OPEN` frame with `FLAG_UDP = 0x04`
+/// (and optional 0-RTT `FLAG_BUNDLE_OPEN = 0x02` carrying the first `UdpRecord`).
+pub fn make_udp_stream_open_frame(
+    stream_id: u32,
+    open: &StreamOpenPayload,
+    pad_len: u16,
+) -> Result<RawFrame, FrameError> {
+    let mut f = make_stream_open_frame(stream_id, open, pad_len)?;
+    f.flags |= FLAG_UDP;
+    Ok(f)
 }
 
 pub fn make_stream_data_frame(stream_id: u32, stream_seq: u32, data: Bytes, pad_len: u16) -> RawFrame {

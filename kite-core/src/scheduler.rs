@@ -118,6 +118,45 @@ impl TierManifest {
         m
     }
 
+    /// Low-overhead Kite v1.1 traffic shaping profile (P1-2):
+    /// - Keeps `wire_bytes / payload <= 1.25x` and State A added latency `<= 25ms`
+    /// - Preserves exact `16,375 B` State B framing & `baseline_v1()` JCS hash compatibility
+    pub fn v1_1_low_overhead() -> Self {
+        let m = Self {
+            tier_id: 1,
+            batch_coalesce_ms: 5,
+            max_batch_streams: 32,
+            max_batch_bytes: 65_568,
+            max_pending_admission: 64,
+            max_admission_wait_ms: 1_500,
+            t_rtcd_max_ms: 200,
+            t_slot_max_ms: 30,
+            high_thresh_bytes: 32_768,
+            low_thresh_bytes: 4_096,
+            hysteresis_ms: 80,
+            record_size_bytes: 16_384,
+            uplink_slots: vec![
+                SlotEntry { bytes: 512, dt_ms: 5, w: 3000 },
+                SlotEntry { bytes: 1024, dt_ms: 10, w: 3500 },
+                SlotEntry { bytes: 2048, dt_ms: 15, w: 2500 },
+                SlotEntry { bytes: 4096, dt_ms: 20, w: 1000 },
+            ],
+            downlink_slots: vec![
+                SlotEntry { bytes: 2048, dt_ms: 6, w: 2500 },
+                SlotEntry { bytes: 4096, dt_ms: 12, w: 3500 },
+                SlotEntry { bytes: 6144, dt_ms: 18, w: 2500 },
+                SlotEntry { bytes: 8192, dt_ms: 22, w: 1500 },
+            ],
+            tail_dist: vec![
+                TailEntry { cnt: 0, dt_ms: 10, w: 6000 },
+                TailEntry { cnt: 1, dt_ms: 15, w: 4000 },
+            ],
+            jcs_hash: baseline_tier_manifest_hash(),
+        };
+        debug_assert!(m.validate_weights());
+        m
+    }
+
     /// Assert all three discrete integer weight tables sum to exactly `10,000`.
     pub fn validate_weights(&self) -> bool {
         let up: u32 = self.uplink_slots.iter().map(|e| e.w).sum();

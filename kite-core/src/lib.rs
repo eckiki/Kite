@@ -1,17 +1,26 @@
-//! Kite v1.0 (Wire Version `0x01`) protocol core crate.
+//! Kite v1.1 (Wire Version `0x01` & `0x02`) protocol core crate.
 //!
-//! Strictly follows `docs/kite_v1_rfc.md` (signed-off frozen specification).
+//! Preserves 100% backward compatibility with frozen Kite v1.0 (`0x01`) while adding
+//! v1.1 (`0x02`) native UDP-over-TCP, 3-RTT Option B auth, low-overhead shaping, and
+//! browser TLS/H2 fingerprint alignment.
 
 pub mod credit;
 pub mod crypto;
 pub mod frame;
 pub mod scheduler;
 pub mod ssrf;
+#[cfg(feature = "tls-btls")]
+pub mod tls_btls;
+pub mod tls_profile;
 pub mod transport;
+pub mod udp;
 pub mod validator;
 
-/// Frozen wire protocol version byte for Kite v1.0.
+/// Frozen wire protocol version byte for Kite v1.0 (pure TCP).
 pub const PROTOCOL_VERSION: u8 = 0x01;
+
+/// Frozen wire protocol version byte for Kite v1.1 (TCP + native UDP + 3-RTT Option B auth).
+pub const PROTOCOL_VERSION_V1_1: u8 = 0x02;
 
 /// Neutral HTTP/2 bootstrap session endpoint (GET-only KEM auth).
 pub const PATH_SYNC_SESSION: &str = "/v1/sync/session";
@@ -33,6 +42,9 @@ pub const PREFIX_PROFILE_V1: &[u8] = b"kite1-profile-v1";
 /// Frozen H2 flow control & framing constants (matched identically with Group A `hyper 1.x`).
 pub const H2_INITIAL_STREAM_WINDOW: u32 = 4_194_304; // 4 MiB
 pub const H2_INITIAL_CONN_WINDOW: u32 = 8_388_608; // 8 MiB (WINDOW_UPDATE = 8,323,073)
+/// High-BDP v1.1 H2 flow control windows (8 MiB stream / 16 MiB conn).
+pub const H2_V1_1_INITIAL_STREAM_WINDOW: u32 = 8_388_608; // 8 MiB
+pub const H2_V1_1_INITIAL_CONN_WINDOW: u32 = 16_777_216; // 16 MiB
 pub const H2_MAX_FRAME_SIZE: u32 = 16_384;
 pub const H2_MAX_HEADER_LIST_SIZE: u32 = 8_192;
 pub const H2_MAX_CONCURRENT_STREAMS: u32 = 100;

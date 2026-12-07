@@ -35,9 +35,11 @@ use bytes::Bytes;
 use crate::credit::{RecvCreditLedger, SendCreditLedger};
 use crate::crypto::verify_profile_push_sig;
 use crate::frame::{
-    ErrCode, FrameError, FrameType, ProfilePushPayload, RawFrame, StreamOpenPayload,
+    ErrCode, FLAG_UDP, FrameError, FrameType, ProfilePushPayload, RawFrame, StreamOpenPayload,
     decode_profile_push_payload, decode_stream_open_payload,
 };
+use crate::udp::MAX_ACTIVE_UDP_STREAMS_PER_CARRIER;
+use crate::{PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1};
 
 /// Maximum legal StreamID (`0xFFFF_FFFD`). `0xFFFF_FFFF` is explicitly forbidden (Step 1 fatal).
 pub const MAX_VALID_STREAM_ID: u32 = 0xFFFF_FFFD;
@@ -75,10 +77,18 @@ pub struct ProfileVerifyContext {
     pub disabled: bool,
 }
 
+/// Logical transport kind of an active stream (`Tcp` in v1.0/v1.1, `Udp` in v1.1 `Version = 0x02`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamKind {
+    Tcp,
+    Udp,
+}
+
 /// Per-stream protocol state tracked on an active stream.
 #[derive(Debug)]
 pub struct ActiveStreamState {
     pub stream_id: u32,
+    pub kind: StreamKind,
     /// Expected next `StreamSeq` to receive from peer (`C->S`: starts at 1 after OPEN=0; `S->C`: starts at 0).
     pub expected_recv_seq: u32,
     /// Next `StreamSeq` to assign when sending (`C->S`: starts at 1 after OPEN=0; `S->C`: starts at 0).
@@ -95,12 +105,22 @@ pub struct ActiveStreamState {
 
 impl ActiveStreamState {
     pub fn new_client(stream_id: u32, initial_payload_len: u32, now: Instant) -> Result<Self, ErrCode> {
+        Self::new_client_with_kind(stream_id, StreamKind::Tcp, initial_payload_len, now)
+    }
+
+    pub fn new_client_with_kind(
+        stream_id: u32,
+        kind: StreamKind,
+        initial_payload_len: u32,
+        now: Instant,
+    ) -> Result<Self, ErrCode> {
         let mut send_credit = SendCreditLedger::new();
         if initial_payload_len > 0 && !send_credit.try_consume(initial_payload_len) {
             return Err(ErrCode::ProtoErr);
         }
         Ok(Self {
             stream_id,
+            kind,
             expected_recv_seq: 0, // S->C starts at 0
             next_send_seq: 1,     // C->S OPEN occupied 0
             peer_fin_received: false,
@@ -111,8 +131,13 @@ impl ActiveStreamState {
     }
 
     pub fn new_server(stream_id: u32, now: Instant) -> Self {
+        Self::new_server_with_kind(stream_id, StreamKind::Tcp, now)
+    }
+
+    pub fn new_server_with_kind(stream_id: u32, kind: StreamKind, now: Instant) -> Self {
         Self {
             stream_id,
+            kind,
             expected_recv_seq: 1, // C->S OPEN occupied 0
             next_send_seq: 0,     // S->C starts at 0
             peer_fin_received: false,
@@ -152,6 +177,7 @@ pub enum ValidationAction {
     StreamOpened {
         stream_id: u32,
         open: StreamOpenPayload,
+        is_udp: bool,
     },
     /// Valid `STREAM_DATA` accepted (ledger updated: `G -= n; P += n`).
     StreamData {
@@ -183,10 +209,12 @@ pub enum ValidationAction {
     ProfileApplied(ProfilePushPayload),
 }
 
-/// Per-carrier protocol state machine enforcing §5.2.
+/// Per-carrier protocol state machine enforcing §5.2 (v1.0 `0x01` & v1.1 `0x02`).
 #[derive(Debug)]
 pub struct CarrierValidator {
     pub role: EndpointRole,
+    /// Negotiated wire protocol version (`0x01` v1.0 TCP-only, `0x02` v1.1 TCP + UDP).
+    pub negotiated_version: u8,
     /// Highest odd StreamID ever seen (server) or irrevocably claimed (client). Initialized to 0.
     pub max_seen: u32,
     /// Next expected odd StreamID. Initialized to 1.
@@ -199,18 +227,32 @@ pub struct CarrierValidator {
     pub profile_ctx: Option<ProfileVerifyContext>,
     /// True once `expected_next_odd` has passed `0xFFFF_FFFD` (must drain and open new carrier).
     pub stream_id_exhausted: bool,
-    /// Hard upper bound on concurrent active streams accepted on this carrier (P0-B).
+    /// Hard upper bound on concurrent active streams accepted on this carrier (P0-B, default 128).
     pub max_active_streams: usize,
+    /// Hard upper bound on concurrent active UDP streams on this carrier (v1.1 P0-5, default 32).
+    pub max_active_udp_streams: usize,
 }
 
 impl CarrierValidator {
     pub fn new(role: EndpointRole, profile_ctx: Option<ProfileVerifyContext>) -> Self {
-        let max_active_streams = match role {
-            EndpointRole::Server => DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
-            EndpointRole::Client => usize::MAX,
+        Self::new_with_version(role, profile_ctx, PROTOCOL_VERSION)
+    }
+
+    pub fn new_with_version(
+        role: EndpointRole,
+        profile_ctx: Option<ProfileVerifyContext>,
+        negotiated_version: u8,
+    ) -> Self {
+        let (max_active_streams, max_active_udp_streams) = match role {
+            EndpointRole::Server => (
+                DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
+                MAX_ACTIVE_UDP_STREAMS_PER_CARRIER,
+            ),
+            EndpointRole::Client => (usize::MAX, usize::MAX),
         };
         Self {
             role,
+            negotiated_version,
             max_seen: 0,
             expected_next_odd: 1,
             active_streams: HashMap::new(),
@@ -218,7 +260,17 @@ impl CarrierValidator {
             profile_ctx,
             stream_id_exhausted: false,
             max_active_streams,
+            max_active_udp_streams,
         }
+    }
+
+    /// Count of currently active UDP streams on this carrier.
+    #[inline]
+    pub fn active_udp_count(&self) -> usize {
+        self.active_streams
+            .values()
+            .filter(|s| s.kind == StreamKind::Udp)
+            .count()
     }
 
     /// Override the concurrent active stream limit for this carrier (P0-B).
@@ -235,15 +287,27 @@ impl CarrierValidator {
         initial_payload_len: u32,
         now: Instant,
     ) -> Option<Result<u32, ErrCode>> {
+        self.claim_client_stream_id_with_kind(StreamKind::Tcp, initial_payload_len, now)
+    }
+
+    pub fn claim_client_stream_id_with_kind(
+        &mut self,
+        kind: StreamKind,
+        initial_payload_len: u32,
+        now: Instant,
+    ) -> Option<Result<u32, ErrCode>> {
         if self.drain_deadline.is_some() || self.stream_id_exhausted {
             return None;
+        }
+        if kind == StreamKind::Udp && self.negotiated_version < PROTOCOL_VERSION_V1_1 {
+            return Some(Err(ErrCode::ProtoErr));
         }
         let sid = self.expected_next_odd;
         if sid > MAX_VALID_STREAM_ID || (sid & 1) == 0 {
             self.stream_id_exhausted = true;
             return None;
         }
-        let state = match ActiveStreamState::new_client(sid, initial_payload_len, now) {
+        let state = match ActiveStreamState::new_client_with_kind(sid, kind, initial_payload_len, now) {
             Ok(s) => s,
             Err(e) => return Some(Err(e)),
         };
@@ -433,8 +497,14 @@ impl CarrierValidator {
             _ => {}
         }
 
-        // STREAM_OPEN Step 1 checks (including P2-3: StreamID == 0xFFFF_FFFF fatal)
+        // STREAM_OPEN Step 1 checks (including P2-3: StreamID == 0xFFFF_FFFF fatal, and v1.1 FLAG_UDP version check)
         if ft == FrameType::StreamOpen {
+            let is_udp = (frame.flags & FLAG_UDP) != 0;
+            if is_udp && self.negotiated_version < PROTOCOL_VERSION_V1_1 {
+                return ValidationAction::ConnectionFatal(
+                    "STREAM_OPEN FLAG_UDP (0x04) is connection-fatal on Version 0x01".into(),
+                );
+            }
             if sid == 0xFFFF_FFFF {
                 return ValidationAction::ConnectionFatal(
                     "STREAM_OPEN StreamID == 0xFFFF_FFFF is connection-fatal".into(),
@@ -477,15 +547,22 @@ impl CarrierValidator {
                 Err(e) => return ValidationAction::ConnectionFatal(e.to_string()),
             };
 
-            // P0-B: Enforce per-carrier concurrent active stream cap (Step 4 Refused, max_seen already advanced)
-            if self.active_streams.len() >= self.max_active_streams {
+            // P0-B & v1.1 P0-5: Enforce per-carrier concurrent active stream cap (128 total, 32 UDP)
+            if self.active_streams.len() >= self.max_active_streams
+                || (is_udp && self.active_udp_count() >= self.max_active_udp_streams)
+            {
                 return ValidationAction::StreamRst {
                     stream_id: sid,
                     err_code: ErrCode::Refused,
                 };
             }
 
-            let mut st = ActiveStreamState::new_server(sid, now);
+            let kind = if is_udp {
+                StreamKind::Udp
+            } else {
+                StreamKind::Tcp
+            };
+            let mut st = ActiveStreamState::new_server_with_kind(sid, kind, now);
             if !open.initial_payload.is_empty() {
                 let n = open.initial_payload.len() as u32;
                 if st.recv_credit.on_receive_payload(n).is_err() {
@@ -499,6 +576,7 @@ impl CarrierValidator {
             return ValidationAction::StreamOpened {
                 stream_id: sid,
                 open,
+                is_udp,
             };
         }
 

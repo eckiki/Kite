@@ -37,6 +37,27 @@ pub struct ServerFileConfig {
     /// Outbound TCP connect timeout (`T_connect_max`, default 10,000 ms). Not hot-reloadable.
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
+    /// Maximum concurrent TCP/TLS connections accepted by this server (default 4,096; v1.1 P2).
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// TCP listen socket backlog (default 1,024; v1.1 P2).
+    #[serde(default = "default_listen_backlog")]
+    pub listen_backlog: u32,
+    /// Optional explicit high-watermark enter threshold in MiB (overrides cgroup auto-65% / 550 MiB).
+    #[serde(default)]
+    pub high_watermark_enter_mb: Option<u64>,
+    /// Optional explicit high-watermark exit threshold in MiB (overrides cgroup auto-55% / 480 MiB).
+    #[serde(default)]
+    pub high_watermark_exit_mb: Option<u64>,
+    /// Allow forwarding UDP/443 (QUIC) on v1.1 UDP streams (default `false`; v1.1 P1-2).
+    #[serde(default)]
+    pub allow_udp_443: bool,
+    /// Global node cap on concurrent v1.1 UDP streams/sockets (default 2,048; v1.1 P0-5).
+    #[serde(default = "default_udp_max_global_streams")]
+    pub udp_max_global_streams: usize,
+    /// Per-user cap on concurrent v1.1 UDP streams (default 64; v1.1 P0-5).
+    #[serde(default = "default_udp_max_user_streams")]
+    pub udp_max_user_streams: usize,
     /// Optional pre-signed 76-byte `PROFILE_PUSH` payload pushed after carrier setup (K9).
     /// `kite-server` NEVER holds an Ed25519 signing key.
     #[serde(default)]
@@ -116,6 +137,18 @@ fn default_true() -> bool {
 }
 fn default_connect_timeout_ms() -> u64 {
     kite_core::DEFAULT_CONNECT_TIMEOUT_MS
+}
+fn default_max_connections() -> usize {
+    4_096
+}
+fn default_listen_backlog() -> u32 {
+    1_024
+}
+fn default_udp_max_global_streams() -> usize {
+    2_048
+}
+fn default_udp_max_user_streams() -> usize {
+    64
 }
 
 /// Compute SHA-256 fingerprint of a 32-byte user secret for safe equality checks without storing raw secrets.

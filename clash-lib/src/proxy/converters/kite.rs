@@ -3,6 +3,7 @@
 use std::net::Ipv6Addr;
 use std::path::PathBuf;
 
+use kite_core::tls_profile::ClientFingerprint;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
 
@@ -116,6 +117,23 @@ impl TryFrom<&OutboundKite> for Handler {
         let mut root_certs = RootCertStore::empty();
         root_certs.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
+        let udp = s.udp.unwrap_or(false);
+        let allow_udp_443 = s.allow_udp_443.unwrap_or(false);
+        let client_fingerprint = match s.client_fingerprint.as_deref() {
+            Some(raw) => ClientFingerprint::parse(raw).ok_or_else(|| {
+                crate::Error::InvalidConfig(format!(
+                    "kite invalid `client-fingerprint`: `{raw}` (expected auto, chrome, safari, or rustls)"
+                ))
+            })?,
+            None => {
+                if udp {
+                    ClientFingerprint::Auto
+                } else {
+                    ClientFingerprint::Rustls
+                }
+            }
+        };
+
         Handler::new(HandlerOptions {
             name: s.common_opts.name.clone(),
             common_opts: HandlerCommonOptions {
@@ -131,6 +149,9 @@ impl TryFrom<&OutboundKite> for Handler {
             user_id,
             user_secret,
             shaping_enabled: s.shaping.unwrap_or(true),
+            udp,
+            allow_udp_443,
+            client_fingerprint,
             root_certs,
             profile_public_keys,
             profile_state_path: s.profile_state_path.as_ref().map(PathBuf::from),
@@ -163,6 +184,9 @@ mod tests {
             shaping: Some(true),
             profile_public_keys: None,
             profile_state_path: None,
+            udp: None,
+            allow_udp_443: None,
+            client_fingerprint: None,
         }
     }
 

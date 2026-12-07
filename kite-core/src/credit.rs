@@ -25,15 +25,15 @@ pub const MAX_STREAM_CREDIT: u32 = 4_194_304;
 /// Uniform initial stream credit for all streams (256 KiB).
 pub const INIT_STREAM_CREDIT: u32 = 262_144;
 
-/// Pure-unidirectional fallback interval (200 ms from `max(last_grant, stream_open)`).
-pub const CREDIT_FALLBACK_INTERVAL: Duration = Duration::from_millis(200);
+/// Pure-unidirectional fallback interval (100 ms from `max(last_grant, stream_open)`).
+pub const CREDIT_FALLBACK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Default steady-state consumption trigger ratio `r` in `[0.35, 0.65]`.
-pub const DEFAULT_TRIGGER_RATIO: f64 = 0.50;
+/// Default steady-state consumption trigger ratio `r` (~25% for high-RTT BDP utilization).
+pub const DEFAULT_TRIGGER_RATIO: f64 = 0.25;
 
-/// Sample a fresh trigger ratio `r ∈ [0.35, 0.65]` after each credit grant (§5.4, P2-2).
+/// Sample a fresh trigger ratio `r ∈ [0.20, 0.30]` after each credit grant (v1.1 P0-4).
 pub fn sample_trigger_ratio() -> f64 {
-    rand::thread_rng().gen_range(0.35..=0.65)
+    rand::thread_rng().gen_range(0.20..=0.30)
 }
 
 /// High-watermark transition reported by process-level memory sampler (P0-2, P1-14).
@@ -50,16 +50,61 @@ pub enum WatermarkTransition {
 /// - `ΣG` (`total_granted_unconsumed`) reflects node-wide granted bytes, matching process-level `memory.current`.
 /// - Hot paths NEVER block on synchronous sysfs reads; a single background sampler updates `memory_current`
 ///   and `high_watermark`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct GlobalCreditBudget {
     total_granted_unconsumed: AtomicU64,
     memory_current: AtomicU64,
     high_watermark: AtomicBool,
+    enter_bytes: AtomicU64,
+    exit_bytes: AtomicU64,
+}
+
+impl Default for GlobalCreditBudget {
+    fn default() -> Self {
+        Self {
+            total_granted_unconsumed: AtomicU64::new(0),
+            memory_current: AtomicU64::new(0),
+            high_watermark: AtomicBool::new(false),
+            enter_bytes: AtomicU64::new(HIGH_WATERMARK_ENTER_BYTES),
+            exit_bytes: AtomicU64::new(HIGH_WATERMARK_EXIT_BYTES),
+        }
+    }
 }
 
 impl GlobalCreditBudget {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Construct a `GlobalCreditBudget` with dynamic or operator-configured hysteresis thresholds (v1.1 P2).
+    pub fn with_thresholds(enter_bytes: u64, exit_bytes: u64) -> Arc<Self> {
+        let enter = enter_bytes.max(64 * 1024 * 1024);
+        let exit = exit_bytes.min(enter.saturating_sub(16 * 1024 * 1024));
+        Arc::new(Self {
+            total_granted_unconsumed: AtomicU64::new(0),
+            memory_current: AtomicU64::new(0),
+            high_watermark: AtomicBool::new(false),
+            enter_bytes: AtomicU64::new(enter),
+            exit_bytes: AtomicU64::new(exit),
+        })
+    }
+
+    #[inline]
+    pub fn enter_threshold_bytes(&self) -> u64 {
+        self.enter_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn exit_threshold_bytes(&self) -> u64 {
+        self.exit_bytes.load(Ordering::Acquire)
+    }
+
+    /// Update dynamic high-watermark thresholds at runtime (e.g. from cgroup `memory.max`).
+    pub fn set_thresholds(&self, enter_bytes: u64, exit_bytes: u64) {
+        let enter = enter_bytes.max(64 * 1024 * 1024);
+        let exit = exit_bytes.min(enter.saturating_sub(16 * 1024 * 1024));
+        self.enter_bytes.store(enter, Ordering::Release);
+        self.exit_bytes.store(exit, Ordering::Release);
     }
 
     #[inline]
@@ -104,14 +149,16 @@ impl GlobalCreditBudget {
         self.high_watermark.load(Ordering::Acquire)
     }
 
-    /// Update cached `memory.current` and hysteresis high-watermark state (`> 550 MiB` enter, `< 480 MiB` exit).
+    /// Update cached `memory.current` and hysteresis high-watermark state (`> enter_bytes` enter, `< exit_bytes` exit).
     pub fn update_memory_sample(&self, bytes: u64) -> WatermarkTransition {
         self.memory_current.store(bytes, Ordering::Release);
         let was_active = self.high_watermark.load(Ordering::Acquire);
-        if !was_active && bytes > HIGH_WATERMARK_ENTER_BYTES {
+        let enter = self.enter_bytes.load(Ordering::Acquire);
+        let exit = self.exit_bytes.load(Ordering::Acquire);
+        if !was_active && bytes > enter {
             self.high_watermark.store(true, Ordering::Release);
             WatermarkTransition::Entered
-        } else if was_active && bytes < HIGH_WATERMARK_EXIT_BYTES {
+        } else if was_active && bytes < exit {
             self.high_watermark.store(false, Ordering::Release);
             WatermarkTransition::Exited
         } else {
@@ -122,7 +169,7 @@ impl GlobalCreditBudget {
     /// Atomically evaluate the §5.4 universal budget gate and reserve `delta` in
     /// process-wide `total_granted_unconsumed` (`ΣG`) using a CAS loop (P1-c).
     ///
-    /// Guarantees concurrent carriers can NEVER overshoot `HIGH_WATERMARK_ENTER_BYTES` (550 MiB).
+    /// Guarantees concurrent carriers can NEVER overshoot `enter_bytes` (default 550 MiB).
     /// Returns `(delta, effective_window)`. When `delta > 0`, `delta` has ALREADY been added to
     /// `total_granted_unconsumed`; caller MUST call `sub_granted(delta)` if committing fails.
     pub fn try_reserve_grant(&self, live_ceiling: u32) -> (u32, u32) {
@@ -133,12 +180,13 @@ impl GlobalCreditBudget {
         loop {
             let mem_cur = self.memory_current.load(Ordering::Acquire);
             let high_wm = self.high_watermark.load(Ordering::Acquire);
+            let enter = self.enter_bytes.load(Ordering::Acquire);
 
             let (delta, eff_win) = if !high_wm
                 && mem_cur
                     .saturating_add(cur)
                     .saturating_add(delta_normal as u64)
-                    < HIGH_WATERMARK_ENTER_BYTES
+                    < enter
             {
                 (delta_normal, MAX_STREAM_CREDIT)
             } else {
@@ -280,11 +328,12 @@ impl RecvCreditLedger {
     /// Whether a steady-state credit replenishment should be triggered now.
     ///
     /// Triggers when:
-    /// - `consumed_unreported >= floor(r * current_live_ceiling)` where `r in [0.35, 0.65]`, OR
-    /// - unidirectional fallback: `consumed_unreported > 0 && (now - max(last_grant, stream_open)) >= 200ms
-    ///   && granted_unconsumed < effective_window / 2`.
+    /// - `consumed_unreported >= floor(r * current_live_ceiling)` where `r ∈ [0.15, 0.65]`
+    ///   (v1.1 default `r ∈ [0.20, 0.30]` for sustained multi-stream BDP), OR
+    /// - unconditional fallback: `consumed_unreported > 0 && (now - max(last_grant, stream_open)) >= 100ms`
+    ///   (eliminates K-7 multi-stream credit stalls regardless of `granted_unconsumed` level).
     pub fn should_replenish(&self, now: Instant, trigger_ratio: f64) -> bool {
-        let r = trigger_ratio.clamp(0.35, 0.65);
+        let r = trigger_ratio.clamp(0.15, 0.65);
         let current_live_ceiling = self.live_ceiling();
         let threshold = ((current_live_ceiling as f64) * r).floor() as u32;
         if self.consumed_unreported > 0 && self.consumed_unreported >= threshold {
@@ -293,7 +342,17 @@ impl RecvCreditLedger {
         let anchor = self.last_grant_at.unwrap_or(self.opened_at).max(self.opened_at);
         self.consumed_unreported > 0
             && now.saturating_duration_since(anchor) >= CREDIT_FALLBACK_INTERVAL
-            && self.granted_unconsumed < (self.effective_window / 2)
+    }
+
+    /// Event-driven next credit fallback deadline (v1.1 P1-3).
+    /// Returns `None` when `consumed_unreported == 0` so idle carriers wake 0 times/sec!
+    #[inline]
+    pub fn next_fallback_deadline(&self) -> Option<Instant> {
+        if self.consumed_unreported == 0 {
+            return None;
+        }
+        let anchor = self.last_grant_at.unwrap_or(self.opened_at).max(self.opened_at);
+        Some(anchor + CREDIT_FALLBACK_INTERVAL)
     }
 
     /// Compute candidate `Delta` under the §5.4 universal atomic budget gate.
@@ -427,11 +486,24 @@ pub fn select_mem_evict_victims(
     memory_current: u64,
     active_streams: &[(u32, u32, u32)], // (stream_id, granted_unconsumed, received_pending)
 ) -> Vec<u32> {
+    select_mem_evict_victims_with_threshold(
+        memory_current,
+        HIGH_WATERMARK_ENTER_BYTES,
+        active_streams,
+    )
+}
+
+/// Dynamic-threshold variant of [`select_mem_evict_victims`] supporting auto-scaled cgroup limits (v1.1 P2).
+pub fn select_mem_evict_victims_with_threshold(
+    memory_current: u64,
+    enter_threshold_bytes: u64,
+    active_streams: &[(u32, u32, u32)],
+) -> Vec<u32> {
     if active_streams.is_empty() {
         return Vec::new();
     }
     let mut sum_g: u64 = active_streams.iter().map(|(_, g, _)| *g as u64).sum();
-    if memory_current.saturating_add(sum_g) < HIGH_WATERMARK_ENTER_BYTES {
+    if memory_current.saturating_add(sum_g) < enter_threshold_bytes {
         return Vec::new();
     }
 
@@ -448,7 +520,7 @@ pub fn select_mem_evict_victims(
         if victims.len() >= batch_limit {
             break;
         }
-        if memory_current.saturating_add(sum_g) < HIGH_WATERMARK_ENTER_BYTES {
+        if memory_current.saturating_add(sum_g) < enter_threshold_bytes {
             break;
         }
         victims.push(id);

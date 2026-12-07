@@ -3,8 +3,8 @@
 
 use crate::{
     AUTH_RESPONSE_JSON_LEN, AUTH_TOKEN_B64_LEN, INFO_AUTH_KEY, INFO_LOC_KEY, INFO_LOC_NONCE,
-    INFO_SRV_MAC, PREFIX_PROFILE_V1, PREFIX_SRV_ACK, PROTOCOL_VERSION, RAW_TOKEN_LEN,
-    SESSION_TOKEN_B64_LEN, SESSION_TOKEN_RAW_LEN, TIMESTAMP_WINDOW_SECS,
+    INFO_SRV_MAC, PREFIX_PROFILE_V1, PREFIX_SRV_ACK, PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1,
+    RAW_TOKEN_LEN, SESSION_TOKEN_B64_LEN, SESSION_TOKEN_RAW_LEN, TIMESTAMP_WINDOW_SECS,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -287,7 +287,7 @@ pub struct SealedAuth {
     pub aad_common: Vec<u8>,
 }
 
-/// Deterministic two-step X25519 KEM + User AEAD sealing (also used by KAT verification).
+/// Deterministic two-step X25519 KEM + User AEAD sealing for Kite v1.0 (`GET`, `Version = 0x01`).
 #[allow(clippy::too_many_arguments)]
 pub fn seal_auth_token_deterministic(
     key_epoch: u8,
@@ -301,9 +301,45 @@ pub fn seal_auth_token_deterministic(
     path_raw: &str,
     tls_binding: &[u8; 32],
 ) -> Result<SealedAuth, CryptoError> {
+    seal_auth_token_deterministic_with_options(
+        key_epoch,
+        server_static_pub,
+        ek_priv_bytes,
+        user_id,
+        user_secret,
+        nonce_auth,
+        timestamp,
+        "GET",
+        authority_norm,
+        path_raw,
+        tls_binding,
+        PROTOCOL_VERSION,
+    )
+}
+
+/// Deterministic X25519 KEM + User AEAD sealing supporting both `Version = 0x01` and `0x02`
+/// and both `"GET"` (`/v1/sync/session`) and `"POST"` (`/v1/sync/channel`, Option B 3-RTT).
+#[allow(clippy::too_many_arguments)]
+pub fn seal_auth_token_deterministic_with_options(
+    key_epoch: u8,
+    server_static_pub: &[u8; 32],
+    ek_priv_bytes: &[u8; 32],
+    user_id: &[u8; 8],
+    user_secret: &[u8; 32],
+    nonce_auth: &[u8; 12],
+    timestamp: u32,
+    method: &str,
+    authority_norm: &str,
+    path_raw: &str,
+    tls_binding: &[u8; 32],
+    protocol_version: u8,
+) -> Result<SealedAuth, CryptoError> {
+    if protocol_version != PROTOCOL_VERSION && protocol_version != PROTOCOL_VERSION_V1_1 {
+        return Err(CryptoError::UnsupportedVersion(protocol_version));
+    }
     let ek_pub = x25519_public_from_secret(ek_priv_bytes);
     let kem_ss = x25519_checked(ek_priv_bytes, server_static_pub)?;
-    let aad_common = build_aad_common("GET", authority_norm, path_raw, tls_binding);
+    let aad_common = build_aad_common(method, authority_norm, path_raw, tls_binding);
 
     // Step 1: KEM User Locator (Zeroizing guards guarantee cleanup on early `?` return)
     let mut salt_loc = Vec::with_capacity(64);
@@ -356,7 +392,7 @@ pub fn seal_auth_token_deterministic(
     k_srv.copy_from_slice(&k_srv_v);
 
     let mut plaintext = [0u8; 7];
-    plaintext[0] = PROTOCOL_VERSION;
+    plaintext[0] = protocol_version;
     plaintext[1] = 0x00;
     plaintext[2..6].copy_from_slice(&timestamp.to_be_bytes());
     plaintext[6] = 0x00; // P = 0
@@ -395,7 +431,8 @@ pub fn seal_auth_token_deterministic(
     })
 }
 
-/// Production randomized client-side auth sealing.
+/// Production randomized client-side auth sealing for Kite v1.0 (`GET`, `Version = 0x01`).
+#[allow(clippy::too_many_arguments)]
 pub fn seal_auth_token(
     key_epoch: u8,
     server_static_pub: &[u8; 32],
@@ -406,11 +443,40 @@ pub fn seal_auth_token(
     path_raw: &str,
     tls_binding: &[u8; 32],
 ) -> Result<SealedAuth, CryptoError> {
+    seal_auth_token_with_options(
+        key_epoch,
+        server_static_pub,
+        user_id,
+        user_secret,
+        timestamp,
+        "GET",
+        authority_norm,
+        path_raw,
+        tls_binding,
+        PROTOCOL_VERSION,
+    )
+}
+
+/// Production randomized client-side auth sealing supporting `Version = 0x01` / `0x02`
+/// and `"GET"` / `"POST"` (Option B 3-RTT).
+#[allow(clippy::too_many_arguments)]
+pub fn seal_auth_token_with_options(
+    key_epoch: u8,
+    server_static_pub: &[u8; 32],
+    user_id: &[u8; 8],
+    user_secret: &[u8; 32],
+    timestamp: u32,
+    method: &str,
+    authority_norm: &str,
+    path_raw: &str,
+    tls_binding: &[u8; 32],
+    protocol_version: u8,
+) -> Result<SealedAuth, CryptoError> {
     let mut ek_priv = [0u8; 32];
     let mut nonce_auth = [0u8; 12];
     OsRng.fill_bytes(&mut ek_priv);
     OsRng.fill_bytes(&mut nonce_auth);
-    let res = seal_auth_token_deterministic(
+    let res = seal_auth_token_deterministic_with_options(
         key_epoch,
         server_static_pub,
         &ek_priv,
@@ -418,9 +484,11 @@ pub fn seal_auth_token(
         user_secret,
         &nonce_auth,
         timestamp,
+        method,
         authority_norm,
         path_raw,
         tls_binding,
+        protocol_version,
     );
     ek_priv.zeroize();
     res
@@ -429,6 +497,8 @@ pub fn seal_auth_token(
 /// Verified server-side auth outcome.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct OpenedAuth {
+    #[zeroize(skip)]
+    pub version: u8,
     #[zeroize(skip)]
     pub user_id: [u8; 8],
     #[zeroize(skip)]
@@ -440,10 +510,19 @@ pub struct OpenedAuth {
     pub aad_common: Vec<u8>,
 }
 
-/// Matched constant-work Step 1 KEM + 2× HKDF-Expand + ChaCha20-Poly1305 AEAD decrypt
-/// executed on `T7-OFF` AND `Kite-ON` (`UnknownKeyEpoch`) so every failing 123-char token
-/// performs the exact same cryptographic steps as a known-epoch AEAD failure (P1-e / F5).
+/// Matched constant-work Step 1 KEM + 2× HKDF-Expand + ChaCha20-Poly1305 AEAD decrypt (`GET`).
 pub fn run_matched_dummy_step1_kem(
+    raw_92: &[u8],
+    authority_norm: &str,
+    path_raw: &str,
+    tls_binding: &[u8; 32],
+) {
+    run_matched_dummy_step1_kem_with_method("GET", raw_92, authority_norm, path_raw, tls_binding);
+}
+
+/// Matched constant-work Step 1 KEM + 2× HKDF-Expand + ChaCha20-Poly1305 AEAD decrypt for any HTTP method.
+pub fn run_matched_dummy_step1_kem_with_method(
+    method: &str,
     raw_92: &[u8],
     authority_norm: &str,
     path_raw: &str,
@@ -462,7 +541,7 @@ pub fn run_matched_dummy_step1_kem(
         return;
     };
 
-    let aad_common = build_aad_common("GET", authority_norm, path_raw, tls_binding);
+    let aad_common = build_aad_common(method, authority_norm, path_raw, tls_binding);
 
     let mut salt_loc = Vec::with_capacity(64);
     salt_loc.extend_from_slice(tls_binding);
@@ -494,9 +573,38 @@ pub fn run_matched_dummy_step1_kem(
     let _ = std::hint::black_box(res);
 }
 
-/// Server-side two-step X25519 KEM + User AEAD verification.
+/// Server-side two-step X25519 KEM + User AEAD verification (`GET`, accepts `0x01` & `0x02`).
 /// Caller MUST enforce the 4-stage anti-DoS pipeline before invoking this function.
 pub fn open_auth_token<FKey, FUser>(
+    token_123: &str,
+    authority_norm: &str,
+    path_raw: &str,
+    tls_binding: &[u8; 32],
+    now_unix: u64,
+    lookup_server_priv: FKey,
+    lookup_user_secret: FUser,
+) -> Result<OpenedAuth, CryptoError>
+where
+    FKey: Fn(u8) -> Option<[u8; 32]>,
+    FUser: Fn(&[u8; 8]) -> Option<[u8; 32]>,
+{
+    open_auth_token_with_method(
+        "GET",
+        token_123,
+        authority_norm,
+        path_raw,
+        tls_binding,
+        now_unix,
+        lookup_server_priv,
+        lookup_user_secret,
+    )
+}
+
+/// Server-side X25519 KEM + User AEAD verification supporting `"GET"` (`0x01`/`0x02`)
+/// and Option B 3-RTT `"POST"` (`0x02` only).
+#[allow(clippy::too_many_arguments)]
+pub fn open_auth_token_with_method<FKey, FUser>(
+    method: &str,
     token_123: &str,
     authority_norm: &str,
     path_raw: &str,
@@ -529,7 +637,13 @@ where
         None => {
             // P1-e / F5: Execute the exact same full Step 1 KEM + 2× HKDF-Expand + AEAD work
             // as T7-OFF and known-epoch AEAD failures.
-            run_matched_dummy_step1_kem(&raw, authority_norm, path_raw, tls_binding);
+            run_matched_dummy_step1_kem_with_method(
+                method,
+                &raw,
+                authority_norm,
+                path_raw,
+                tls_binding,
+            );
             return Err(CryptoError::UnknownKeyEpoch);
         }
     };
@@ -537,7 +651,7 @@ where
     srv_priv.zeroize();
     let kem_ss = kem_ss?;
 
-    let aad_common = build_aad_common("GET", authority_norm, path_raw, tls_binding);
+    let aad_common = build_aad_common(method, authority_norm, path_raw, tls_binding);
 
     // Step 1 decrypt (Zeroizing guards guarantee cleanup on early `?` return)
     let mut salt_loc = Vec::with_capacity(64);
@@ -617,8 +731,14 @@ where
     if pt.len() != 7 {
         return Err(CryptoError::InvalidLength);
     }
-    if pt[0] != PROTOCOL_VERSION {
-        return Err(CryptoError::UnsupportedVersion(pt[0]));
+    let version = pt[0];
+    let version_ok = if method == "POST" {
+        version == PROTOCOL_VERSION_V1_1
+    } else {
+        version == PROTOCOL_VERSION || version == PROTOCOL_VERSION_V1_1
+    };
+    if !version_ok {
+        return Err(CryptoError::UnsupportedVersion(version));
     }
     if pt[1] != 0x00 {
         return Err(CryptoError::NonZeroFlags(pt[1]));
@@ -633,6 +753,7 @@ where
     }
 
     Ok(OpenedAuth {
+        version,
         user_id,
         key_epoch,
         timestamp,
@@ -641,15 +762,25 @@ where
     })
 }
 
-/// Compute 43-char Base64URL `server_mac` using independent `K_srv`.
+/// Compute 43-char Base64URL `server_mac` using independent `K_srv` for Kite v1.0 (`Version = 0x01`).
 pub fn compute_server_mac(
+    k_srv: &[u8; 32],
+    aad_common: &[u8],
+    session_token_43: &str,
+) -> ([u8; 32], String) {
+    compute_server_mac_for_version(PROTOCOL_VERSION, k_srv, aad_common, session_token_43)
+}
+
+/// Compute 43-char Base64URL `server_mac` explicitly binding `negotiated_version` (`0x01` or `0x02`).
+pub fn compute_server_mac_for_version(
+    version: u8,
     k_srv: &[u8; 32],
     aad_common: &[u8],
     session_token_43: &str,
 ) -> ([u8; 32], String) {
     let mut mac = <HmacSha256 as Mac>::new_from_slice(k_srv).expect("HMAC accepts any key length");
     mac.update(PREFIX_SRV_ACK);
-    mac.update(&[PROTOCOL_VERSION]);
+    mac.update(&[version]);
     mac.update(aad_common);
     mac.update(session_token_43.as_bytes());
     let res = mac.finalize().into_bytes();
@@ -659,8 +790,19 @@ pub fn compute_server_mac(
     (raw, b64)
 }
 
-/// Verify 43-char `server_mac` in constant time.
+/// Verify 43-char `server_mac` in constant time for Kite v1.0 (`Version = 0x01`).
 pub fn verify_server_mac(
+    k_srv: &[u8; 32],
+    aad_common: &[u8],
+    session_token_43: &str,
+    sig_43: &str,
+) -> Result<(), CryptoError> {
+    verify_server_mac_for_version(PROTOCOL_VERSION, k_srv, aad_common, session_token_43, sig_43)
+}
+
+/// Verify 43-char `server_mac` in constant time binding `version` (`0x01` or `0x02`).
+pub fn verify_server_mac_for_version(
+    version: u8,
     k_srv: &[u8; 32],
     aad_common: &[u8],
     session_token_43: &str,
@@ -669,12 +811,43 @@ pub fn verify_server_mac(
     if sig_43.len() != SESSION_TOKEN_B64_LEN {
         return Err(CryptoError::InvalidServerMac);
     }
-    let (_, expected) = compute_server_mac(k_srv, aad_common, session_token_43);
+    let (_, expected) = compute_server_mac_for_version(version, k_srv, aad_common, session_token_43);
     if bool::from(expected.as_bytes().ct_eq(sig_43.as_bytes())) {
         Ok(())
     } else {
         Err(CryptoError::InvalidServerMac)
     }
+}
+
+/// Encode Option B 3-RTT neutral `ETag` response header: `"\"<token_43>.<sig_43>\""`.
+pub fn encode_one_step_etag(session_token_43: &str, server_mac_43: &str) -> Result<String, CryptoError> {
+    if session_token_43.len() != SESSION_TOKEN_B64_LEN || server_mac_43.len() != SESSION_TOKEN_B64_LEN {
+        return Err(CryptoError::InvalidLength);
+    }
+    Ok(format!("\"{session_token_43}.{server_mac_43}\""))
+}
+
+/// Strictly parse Option B 3-RTT `ETag` response header: `"\"<token_43>.<sig_43>\""`.
+pub fn decode_one_step_etag(header_val: &str) -> Result<(SessionToken, String), CryptoError> {
+    let inner = header_val
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .ok_or(CryptoError::InvalidAuthResponseJson)?;
+    if inner.len() != SESSION_TOKEN_B64_LEN + 1 + SESSION_TOKEN_B64_LEN || !inner.is_ascii() {
+        return Err(CryptoError::InvalidAuthResponseJson);
+    }
+    let bytes = inner.as_bytes();
+    if bytes[SESSION_TOKEN_B64_LEN] != b'.' {
+        return Err(CryptoError::InvalidAuthResponseJson);
+    }
+    let token_str = &inner[..SESSION_TOKEN_B64_LEN];
+    let sig_str = &inner[SESSION_TOKEN_B64_LEN + 1..];
+    let token = SessionToken::from_ascii_43(token_str)?;
+    let sig_decoded = decode_strict_b64url(sig_str)?;
+    if sig_decoded.len() != 32 {
+        return Err(CryptoError::InvalidAuthResponseJson);
+    }
+    Ok((token, sig_str.to_string()))
 }
 
 /// Build the exact canonical 121-byte UTF-8 `200 OK` JSON response.

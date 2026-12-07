@@ -47,7 +47,8 @@ impl TryFrom<&OutboundVmess> for Handler {
             transport: s
                 .network
                 .clone()
-                .map(|x| match x.as_str() {
+                .map(|x| match x.to_ascii_lowercase().as_str() {
+                    "tcp" => Ok(None),
                     "ws" => s
                         .ws_opts
                         .as_ref()
@@ -55,7 +56,7 @@ impl TryFrom<&OutboundVmess> for Handler {
                             let client: WsClient = (x, &s.common_opts)
                                 .try_into()
                                 .expect("invalid ws options");
-                            TransportLayer::Ws(client)
+                            Some(TransportLayer::Ws(client))
                         })
                         .ok_or(Error::InvalidConfig(
                             "ws_opts is required for ws".to_owned(),
@@ -67,7 +68,7 @@ impl TryFrom<&OutboundVmess> for Handler {
                             let client: H2Client = (x, &s.common_opts)
                                 .try_into()
                                 .expect("invalid h2 options");
-                            TransportLayer::H2(client)
+                            Some(TransportLayer::H2(client))
                         })
                         .ok_or(Error::InvalidConfig(
                             "h2_opts is required for h2".to_owned(),
@@ -80,7 +81,7 @@ impl TryFrom<&OutboundVmess> for Handler {
                                 (s.server_name.clone(), x, &s.common_opts)
                                     .try_into()
                                     .expect("invalid grpc options");
-                            TransportLayer::Grpc(client)
+                            Some(TransportLayer::Grpc(client))
                         })
                         .ok_or(Error::InvalidConfig(
                             "grpc_opts is required for grpc".to_owned(),
@@ -94,13 +95,14 @@ impl TryFrom<&OutboundVmess> for Handler {
                                     "invalid xhttp options: {e}"
                                 ))
                             })?;
-                        Ok(TransportLayer::Xhttp(client))
+                        Ok(Some(TransportLayer::Xhttp(client)))
                     }
                     _ => Err(Error::InvalidConfig(format!(
                         "unsupported network: {x}"
                     ))),
                 })
-                .transpose()?,
+                .transpose()?
+                .flatten(),
             tls: if s.tls.unwrap_or_default() {
                 let client = TlsClient::new(
                     s.skip_cert_verify.unwrap_or_default(),
@@ -130,7 +132,8 @@ impl TryFrom<&OutboundVmess> for Handler {
                     ),
                     s.network
                         .as_ref()
-                        .map(|x| match x.as_str() {
+                        .map(|x| match x.to_ascii_lowercase().as_str() {
+                            "tcp" => Ok(vec![]),
                             "ws" => Ok(vec!["http/1.1".to_owned()]),
                             "http" => Ok(vec![]),
                             "h2" | "grpc" | "xhttp" | "splithttp" => {
@@ -192,5 +195,34 @@ mod tests {
             handler.is_ok(),
             "VMess handler with xhttp network should parse successfully"
         );
+    }
+
+    #[test]
+    fn test_vmess_network_tcp_accepted_and_invalid_rejected() {
+        crate::setup_default_crypto_provider();
+        let ok_cfg = OutboundVmess {
+            common_opts: CommonConfigOptions {
+                name: "vmess-tcp".to_string(),
+                server: "example.com".to_string(),
+                port: 443,
+                ..Default::default()
+            },
+            uuid: "test-uuid".to_string(),
+            alter_id: 0,
+            cipher: Some("auto".to_string()),
+            udp: Some(true),
+            tls: Some(true),
+            skip_cert_verify: Some(true),
+            server_name: Some("example.com".to_string()),
+            network: Some("tcp".to_string()),
+            ..Default::default()
+        };
+        assert!(Handler::try_from(&ok_cfg).is_ok());
+
+        let bad_cfg = OutboundVmess {
+            network: Some("invalid-net".to_string()),
+            ..ok_cfg
+        };
+        assert!(Handler::try_from(&bad_cfg).is_err());
     }
 }

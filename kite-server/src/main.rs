@@ -14,8 +14,9 @@ use tracing_subscriber::EnvFilter;
 use kite_core::transport::build_server_tls_config_with_resolver;
 use kite_server::cert_reload::{ReloadableCertResolver, load_certified_key_from_pem};
 use kite_server::cgroup::{
-    DEFAULT_EVICT_COOLDOWN, fresh_memory_provider_for_resolved,
-    resolve_memory_cgroup_path_checked, spawn_memory_monitor_with_freshness,
+    DEFAULT_EVICT_COOLDOWN, derive_dynamic_watermarks_from_cgroup,
+    fresh_memory_provider_for_resolved, resolve_memory_cgroup_path_checked,
+    spawn_memory_monitor_with_freshness,
 };
 use kite_server::config::{
     CredentialStore, ServerFileConfig, StaticServerSettings, parse_profile_push_payload,
@@ -25,6 +26,7 @@ use kite_server::controller::{
     ControllerSecret, ControllerState, bind_controller_listener, run_controller,
 };
 use kite_server::server::{KiteServerOptions, run_server};
+use kite_server::udp_proxy::UdpNodeLimits;
 
 // P2-2: Lock jemalloc with background page decay/purge on Linux so cgroup memory.current
 // reliably drops below 480 MiB to exit high-watermark.
@@ -173,6 +175,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     opts.kite_enabled = file_cfg.kite_enabled;
     opts.shaping_enabled = file_cfg.shaping_enabled;
     opts.connect_timeout = Duration::from_millis(file_cfg.connect_timeout_ms);
+    opts.max_connections = file_cfg.max_connections.max(1);
+    opts.udp_limits = UdpNodeLimits::new(
+        file_cfg.udp_max_global_streams,
+        file_cfg.udp_max_user_streams,
+        file_cfg.allow_udp_443,
+    );
+
+    // v1.1 P2: Configure high-watermark thresholds (explicit TOML > cgroup memory.max 65%/55% > 550/480 MiB)
+    if let (Some(enter_mb), Some(exit_mb)) = (
+        file_cfg.high_watermark_enter_mb,
+        file_cfg.high_watermark_exit_mb,
+    ) {
+        opts.global_budget
+            .set_thresholds(enter_mb * 1024 * 1024, exit_mb * 1024 * 1024);
+    } else if let Some(ref cg_path) = cgroup_path {
+        if let Some((enter, exit)) = derive_dynamic_watermarks_from_cgroup(cg_path) {
+            opts.global_budget.set_thresholds(enter, exit);
+            tracing::info!(
+                enter_mb = enter / (1024 * 1024),
+                exit_mb = exit / (1024 * 1024),
+                "derived dynamic high-watermark thresholds from cgroup memory.max"
+            );
+        }
+    }
 
     // P0-2 + P1-14 + P2-12 + F2: Single process-level cgroup v2 memory sampler driving node-wide
     // high-watermark & MemEvict, retaining last valid sample for budget gate while ONLY evicting
@@ -208,12 +234,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let listener = TcpListener::bind(&file_cfg.listen_addr).await?;
+    // v1.1 P2: Bind TCP listener with configurable backlog >= 1024 via socket2
+    let backlog = file_cfg.listen_backlog.max(1_024) as i32;
+    let domain = if _parsed_listen.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let sock = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&_parsed_listen.into())?;
+    sock.listen(backlog)?;
+    let listener = TcpListener::from_std(sock.into())?;
+
     tracing::info!(
         listen = %file_cfg.listen_addr,
+        backlog = backlog,
+        max_connections = opts.max_connections,
         kite_enabled = opts.kite_enabled,
         shaping_enabled = opts.shaping_enabled,
-        "kite-server listening (TLS 1.3 ring, ALPN h2 only)"
+        high_wm_enter_mb = opts.global_budget.enter_threshold_bytes() / (1024 * 1024),
+        high_wm_exit_mb = opts.global_budget.exit_threshold_bytes() / (1024 * 1024),
+        "kite-server v1.1 listening (TLS 1.3 ring, ALPN h2 only)"
     );
     run_server(listener, opts).await?;
     Ok(())

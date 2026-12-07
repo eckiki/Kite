@@ -13,9 +13,9 @@
 //!    and locally persists `persisted_ver` keyed by `authority_norm` via unique temp file
 //!    on a blocking thread (P1-17, P2-8).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -26,14 +26,20 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use erased_serde::Serialize as ErasedSerialize;
+use futures::{Sink, Stream};
 use kite_core::crypto::normalize_authority;
 use kite_core::frame::{TargetAddr, validate_fqdn};
 use kite_core::scheduler::{TierManifest, baseline_tier_manifest_hash};
+use kite_core::tls_profile::ClientFingerprint;
 use kite_core::transport::{
-    KiteClientCarrier, KiteClientConfig, KiteStream, ProfileAppliedCallback,
-    StreamSlotReservation, TransportError, build_client_tls_config,
+    KiteClientCarrier, KiteClientConfig, KiteConnectOptions, KiteStream, KiteUdpStream,
+    ProfileAppliedCallback, StreamSlotReservation, TransportError, build_client_tls_config,
+};
+use kite_core::udp::{
+    MAX_ACTIVE_UDP_STREAMS_PER_CARRIER, UdpPacket as KiteUdpPacket, canonicalize_ip,
 };
 use kite_core::validator::{DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER, ProfileVerifyContext};
+use kite_core::{PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1};
 use rustls::RootCertStore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
@@ -42,20 +48,30 @@ use tracing::{debug, warn};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::app::dispatcher::{
-    BoxedInstrumentedDatagram, BoxedInstrumentedStream, InstrumentedStream,
-    InstrumentedStreamWrapper,
+    BoxedInstrumentedDatagram, BoxedInstrumentedStream, InstrumentedDatagram,
+    InstrumentedDatagramWrapper, InstrumentedStream, InstrumentedStreamWrapper,
 };
 use crate::app::dns::ThreadSafeDNSResolver;
 use crate::impl_default_connector;
+use crate::proxy::datagram::{UdpPacket as ClashUdpPacket, sink_closed};
 use crate::proxy::utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector};
 use crate::proxy::{
-    AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse, ProxyStream,
+    AnyOutboundDatagram, AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
+    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyStream,
 };
 use crate::session::{Session, SocksAddr};
 
 /// Connect timeout for establishing a physical Kite carrier (P1-13: prevents blackhole hang).
 const CARRIER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Reap excess zero-stream idle carriers after 60s while retaining 1 warm carrier per key (v1.1 K-4).
+const IDLE_CARRIER_REAP_AFTER: Duration = Duration::from_secs(60);
+
+/// Soft per-carrier concurrency threshold before scaling out to parallel carriers (v1.1 P0-4).
+const PARALLEL_CARRIER_SOFT_TARGET: usize = 16;
+
+/// Maximum parallel carriers automatically scaled out per pool key before saturating 128/carrier.
+const MAX_SOFT_PARALLEL_CARRIERS: usize = 4;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -101,6 +117,217 @@ impl AsyncWrite for SyncKiteStream {
 }
 
 impl ProxyStream for SyncKiteStream {}
+
+/// Bounded per-UDP-stream reverse lookup table restoring original Fake-IP / domain `SocksAddr`
+/// on multi-target replies from server (`AddrType = 0x01/0x04`) (v1.1 P1-1).
+const FAKE_IP_REVERSE_CAP: usize = 256;
+
+struct FakeIpReverseMap {
+    initial_dst: Option<(u16, SocksAddr)>,
+    by_ip_port: HashMap<(IpAddr, u16), SocksAddr>,
+    by_port: HashMap<u16, SocksAddr>,
+    order: VecDeque<(IpAddr, u16)>,
+}
+
+impl FakeIpReverseMap {
+    fn new(initial_dst: Option<SocksAddr>) -> Self {
+        let init = initial_dst.map(|sa| (sa.port(), sa));
+        let mut by_port = HashMap::new();
+        if let Some((port, ref sa)) = init {
+            by_port.insert(port, sa.clone());
+        }
+        Self {
+            initial_dst: init,
+            by_ip_port: HashMap::new(),
+            by_port,
+            order: VecDeque::new(),
+        }
+    }
+
+    fn record_outbound(&mut self, logical_dst: &SocksAddr, resolved_ip: Option<IpAddr>) {
+        let port = logical_dst.port();
+        if port == 0 {
+            return;
+        }
+        if let Some(ip) = resolved_ip {
+            let ip = canonicalize_ip(ip);
+            self.by_ip_port.insert((ip, port), logical_dst.clone());
+            self.order.push_back((ip, port));
+            while self.by_ip_port.len() > FAKE_IP_REVERSE_CAP {
+                if let Some(old) = self.order.pop_front() {
+                    self.by_ip_port.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.by_port.insert(port, logical_dst.clone());
+    }
+
+    fn restore_src_addr(&self, wire_addr: &TargetAddr, wire_port: u16) -> SocksAddr {
+        let wire_sa = match wire_addr {
+            TargetAddr::Ipv4(v4) => {
+                let ip = IpAddr::V4(*v4);
+                if let Some(orig) = self.by_ip_port.get(&(ip, wire_port)) {
+                    return orig.clone();
+                }
+                SocksAddr::Ip(SocketAddr::new(ip, wire_port))
+            }
+            TargetAddr::Ipv6(v6) => {
+                let ip = canonicalize_ip(IpAddr::V6(*v6));
+                if let Some(orig) = self.by_ip_port.get(&(ip, wire_port)) {
+                    return orig.clone();
+                }
+                SocksAddr::Ip(SocketAddr::new(ip, wire_port))
+            }
+            TargetAddr::Fqdn(d) => SocksAddr::Domain(d.clone(), wire_port),
+        };
+
+        if let Some(mapped) = self.by_port.get(&wire_port) {
+            if matches!(mapped, SocksAddr::Domain(_, _)) {
+                return mapped.clone();
+            }
+        }
+        if let Some((init_port, ref init_sa)) = self.initial_dst {
+            if init_port == wire_port && matches!(init_sa, SocksAddr::Domain(_, _)) {
+                return init_sa.clone();
+            }
+        }
+        wire_sa
+    }
+}
+
+/// Kite v1.1 (`Version = 0x02`) `OutboundDatagram` adapter for `clash-rs` (P1-1, P1-2, P1-4).
+pub struct KiteOutboundDatagram {
+    stream: Mutex<KiteUdpStream>,
+    local_src_addr: SocksAddr,
+    allow_udp_443: bool,
+    reverse_map: Mutex<FakeIpReverseMap>,
+    pub dropped_packets: AtomicU64,
+}
+
+impl KiteOutboundDatagram {
+    fn new(
+        stream: KiteUdpStream,
+        local_src_addr: SocksAddr,
+        initial_dst: Option<SocksAddr>,
+        allow_udp_443: bool,
+    ) -> Self {
+        Self {
+            stream: Mutex::new(stream),
+            local_src_addr,
+            allow_udp_443,
+            reverse_map: Mutex::new(FakeIpReverseMap::new(initial_dst)),
+            dropped_packets: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Stream for KiteOutboundDatagram {
+    type Item = ClashUdpPacket;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut guard = self.stream.lock().unwrap();
+        match guard.poll_recv_packet(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Some((pkt, _wire_len)))) => {
+                let src_addr = self
+                    .reverse_map
+                    .lock()
+                    .unwrap()
+                    .restore_src_addr(&pkt.addr, pkt.port);
+                Poll::Ready(Some(ClashUdpPacket::new(
+                    pkt.payload.to_vec(),
+                    src_addr,
+                    self.local_src_addr.clone(),
+                )))
+            }
+            Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) => Poll::Ready(None),
+        }
+    }
+}
+
+impl Sink<ClashUdpPacket> for KiteOutboundDatagram {
+    type Error = io::Error;
+
+    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: ClashUdpPacket) -> Result<(), Self::Error> {
+        let port = item.dst_addr.port();
+        if port == 0 {
+            self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if port == 443 && !self.allow_udp_443 {
+            self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+
+        let (target_addr, resolved_ip) = match &item.dst_addr {
+            SocksAddr::Ip(sa) => {
+                let ip = canonicalize_ip(sa.ip());
+                let ta = match ip {
+                    IpAddr::V4(v4) => TargetAddr::Ipv4(v4),
+                    IpAddr::V6(v6) => TargetAddr::Ipv6(v6),
+                };
+                (ta, Some(ip))
+            }
+            SocksAddr::Domain(host, _) => {
+                if let Ok(ip) = host.parse::<IpAddr>() {
+                    let ip = canonicalize_ip(ip);
+                    let ta = match ip {
+                        IpAddr::V4(v4) => TargetAddr::Ipv4(v4),
+                        IpAddr::V6(v6) => TargetAddr::Ipv6(v6),
+                    };
+                    (ta, Some(ip))
+                } else if validate_fqdn(host) {
+                    (TargetAddr::Fqdn(host.clone()), None)
+                } else {
+                    self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+        };
+
+        self.reverse_map
+            .lock()
+            .unwrap()
+            .record_outbound(&item.dst_addr, resolved_ip);
+
+        let kite_pkt = KiteUdpPacket {
+            addr: target_addr,
+            port,
+            payload: Bytes::from(item.data),
+        };
+        let guard = self.stream.lock().unwrap();
+        match guard.try_send_packet(&kite_pkt) {
+            Ok(dropped) => {
+                if dropped > 0 {
+                    self.dropped_packets
+                        .fetch_add(dropped as u64, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            Err(TransportError::UdpCodec(_)) => {
+                self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(e) => Err(sink_closed(io::ErrorKind::BrokenPipe, e.to_string())),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let mut guard = self.stream.lock().unwrap();
+        guard.reset(kite_core::frame::ErrCode::Refused);
+        Poll::Ready(Ok(()))
+    }
+}
 
 /// Zeroized 32-byte user secret wrapper stored inside `HandlerOptions`.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -157,7 +384,7 @@ pub fn save_persisted_profile_ver(
     Ok(())
 }
 
-/// Options for the Kite v1.0 outbound handler.
+/// Options for the Kite v1.0 / v1.1 outbound handler.
 pub struct HandlerOptions {
     pub name: String,
     pub common_opts: HandlerCommonOptions,
@@ -170,6 +397,12 @@ pub struct HandlerOptions {
     pub user_id: [u8; 8],
     pub user_secret: ZeroizedSecret32,
     pub shaping_enabled: bool,
+    /// Enable Kite v1.1 (`Version = 0x02`) native UDP + 3-RTT Option B auth (default `false` -> `0x01`; P0-7).
+    pub udp: bool,
+    /// Allow forwarding UDP/443 (QUIC) on Kite v1.1 UDP streams (default `false`; P1-2).
+    pub allow_udp_443: bool,
+    /// Client TLS & HTTP/2 fingerprint profile (`Auto`/`Chrome`/`Safari`/`Rustls`).
+    pub client_fingerprint: ClientFingerprint,
     pub root_certs: RootCertStore,
     /// Optional Pure Ed25519 `(primary, backup)` public keys for `PROFILE_PUSH` (`0x9`).
     pub profile_public_keys: Option<([u8; 32], Option<[u8; 32]>)>,
@@ -177,19 +410,24 @@ pub struct HandlerOptions {
     pub profile_state_path: Option<PathBuf>,
 }
 
-/// Pool key segregating carriers by unambiguous hop chain `(connector_chain, iface, so_mark)`
-/// so relay/interface/mark routes NEVER collide even if proxy names contain delimiters (P1-f, F6).
+/// Pool key segregating carriers by unambiguous `(connector_chain, iface, so_mark, protocol_version)`
+/// so relay/interface/mark/version routes NEVER collide (P1-f, F6, v1.1 P0-7).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CarrierPoolKey {
     connector_chain: Vec<String>,
     iface: Option<String>,
     so_mark: Option<String>,
+    protocol_version: u8,
 }
 
 impl CarrierPoolKey {
     /// Returns `Some(key)` when `connector` exposes a stable hop chain (`DirectConnector`,
     /// `ProxyConnector` chains), or `None` for anonymous connectors (which bypass pooling).
-    fn from_session(sess: &Session, connector: &dyn RemoteConnector) -> Option<Self> {
+    fn from_session(
+        sess: &Session,
+        connector: &dyn RemoteConnector,
+        protocol_version: u8,
+    ) -> Option<Self> {
         let connector_chain = connector.stable_pool_chain()?;
         let iface = sess.iface.as_ref().map(|i| format!("{i:?}"));
         let so_mark = sess.so_mark.as_ref().map(|m| format!("{m:?}"));
@@ -197,6 +435,7 @@ impl CarrierPoolKey {
             connector_chain,
             iface,
             so_mark,
+            protocol_version,
         })
     }
 }
@@ -260,12 +499,32 @@ impl KiteCarrierPool {
             list.retain(|entry| {
                 !entry.carrier.is_closed() && entry.carrier.drain_deadline().is_none()
             });
+            // v1.1 K-4: Reclaim excess zero-stream carriers idle > 60s while retaining 1 warm carrier.
+            if list.len() > 1 {
+                let mut kept_one_idle = false;
+                list.retain(|entry| {
+                    let active = entry.carrier.active_and_reserved_streams();
+                    if active == 0 && entry.carrier.last_activity().elapsed() >= IDLE_CARRIER_REAP_AFTER
+                    {
+                        if !kept_one_idle {
+                            kept_one_idle = true;
+                            true
+                        } else {
+                            entry.carrier.close_idle();
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                });
+            }
             !list.is_empty()
         });
     }
 
-    /// Atomically find a healthy carrier for `key` with `< max_per_carrier` active+reserved streams
-    /// and reserve 1 stream slot on it (F1).
+    /// Atomically pick the least-loaded healthy carrier for `key` and reserve 1 stream slot (F1, P0-4).
+    /// When all existing carriers hold `>= PARALLEL_CARRIER_SOFT_TARGET` streams and carrier count
+    /// `< MAX_SOFT_PARALLEL_CARRIERS`, returns `None` so caller opens a parallel carrier!
     fn try_acquire_slot(
         &self,
         key: &CarrierPoolKey,
@@ -274,12 +533,162 @@ impl KiteCarrierPool {
         let mut guard = self.slots.lock().unwrap();
         Self::purge_dead_slots(&mut guard);
         let list = guard.get(key)?;
-        for entry in list {
+        if list.is_empty() {
+            return None;
+        }
+
+        // Select least-loaded carrier first for even throughput across parallel carriers
+        let mut indices: Vec<(usize, usize)> = list
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i, e.carrier.active_and_reserved_streams()))
+            .collect();
+        indices.sort_by_key(|&(_, load)| load);
+
+        let min_load = indices[0].1;
+        if min_load >= PARALLEL_CARRIER_SOFT_TARGET && list.len() < MAX_SOFT_PARALLEL_CARRIERS {
+            return None;
+        }
+
+        for (idx, _) in indices {
+            let entry = &list[idx];
             if let Some(res) = entry.carrier.try_reserve_stream_slot(max_per_carrier) {
                 return Some((entry.clone(), res));
             }
         }
         None
+    }
+
+    /// Atomically pick the least-loaded healthy carrier for `key` and reserve 1 UDP stream slot
+    /// enforcing BOTH `max_total` (`128`) AND `max_udp` (`32`) per carrier (v1.1 P0-5).
+    fn try_acquire_udp_slot(
+        &self,
+        key: &CarrierPoolKey,
+        max_total: usize,
+        max_udp: usize,
+    ) -> Option<(PooledCarrierEntry, StreamSlotReservation)> {
+        let mut guard = self.slots.lock().unwrap();
+        Self::purge_dead_slots(&mut guard);
+        let list = guard.get(key)?;
+        if list.is_empty() {
+            return None;
+        }
+        let mut indices: Vec<(usize, usize)> = list
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (i, e.carrier.active_and_reserved_udp_streams()))
+            .collect();
+        indices.sort_by_key(|&(_, load)| load);
+        for (idx, _) in indices {
+            let entry = &list[idx];
+            if let Some(res) = entry
+                .carrier
+                .try_reserve_udp_stream_slot(max_total, max_udp)
+            {
+                return Some((entry.clone(), res));
+            }
+        }
+        None
+    }
+
+    /// Acquire a UDP stream slot enforcing `max_total = 128` and `max_udp = 32` per carrier,
+    /// cleanly overflowing to a fresh carrier via singleflight when existing carriers hit 32 UDP streams!
+    async fn acquire_udp_slot_with_dialer<F, Fut>(
+        &self,
+        key: &CarrierPoolKey,
+        max_total: usize,
+        max_udp: usize,
+        total_timeout: Duration,
+        dial_fn: F,
+    ) -> io::Result<(PooledCarrierEntry, StreamSlotReservation)>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = io::Result<KiteClientCarrier>>,
+    {
+        let deadline = TokioInstant::now() + total_timeout;
+
+        loop {
+            if let Some(pair) = self.try_acquire_udp_slot(key, max_total, max_udp) {
+                return Ok(pair);
+            }
+
+            enum Role<'a> {
+                Leader(InFlightDialGuard<'a>),
+                Waiter(watch::Receiver<DialWatchResult>),
+                Acquired(PooledCarrierEntry, StreamSlotReservation),
+            }
+
+            let role = {
+                let mut in_flight = self.in_flight_dials.lock().unwrap();
+                if let Some((entry, res)) = self.try_acquire_udp_slot(key, max_total, max_udp) {
+                    Role::Acquired(entry, res)
+                } else if let Some(rx) = in_flight.get(key) {
+                    Role::Waiter(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    in_flight.insert(key.clone(), rx);
+                    Role::Leader(InFlightDialGuard {
+                        pool: self,
+                        key: key.clone(),
+                        tx: Some(tx),
+                    })
+                }
+            };
+
+            match role {
+                Role::Acquired(entry, res) => return Ok((entry, res)),
+                Role::Waiter(mut rx) => {
+                    let wait_res = timeout_at(deadline, rx.wait_for(|v| v.is_some())).await;
+                    match wait_res {
+                        Err(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "kite carrier connect timed out (15s)",
+                            ));
+                        }
+                        Ok(Err(_)) => continue,
+                        Ok(Ok(guard)) => match guard.as_ref() {
+                            Some(Ok(_)) => continue,
+                            Some(Err(msg)) => return Err(io::Error::other(msg.clone())),
+                            None => continue,
+                        },
+                    }
+                }
+                Role::Leader(dial_guard) => {
+                    let dial_res = match timeout_at(deadline, dial_fn()).await {
+                        Ok(r) => r,
+                        Err(_) => Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "kite carrier connect timed out (15s)",
+                        )),
+                    };
+                    match dial_res {
+                        Ok(carrier) => {
+                            let res = carrier.try_reserve_udp_stream_slot(max_total, max_udp);
+                            let entry = self.install(key.clone(), carrier);
+                            dial_guard.finish(Ok(entry.generation));
+                            if let Some(res) = res {
+                                return Ok((entry, res));
+                            }
+                            self.invalidate_if_gen(key, entry.generation);
+                            continue;
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            dial_guard.finish(Err(msg));
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reap excess idle zero-stream carriers across all pool keys (v1.1 K-4).
+    #[allow(dead_code)]
+    fn reap_idle(&self) {
+        let mut guard = self.slots.lock().unwrap();
+        Self::purge_dead_slots(&mut guard);
     }
 
     fn install(&self, key: CarrierPoolKey, carrier: KiteClientCarrier) -> PooledCarrierEntry {
@@ -587,6 +996,15 @@ impl Handler {
         }
     }
 
+    #[inline]
+    fn protocol_version(&self) -> u8 {
+        if self.opts.udp {
+            PROTOCOL_VERSION_V1_1
+        } else {
+            PROTOCOL_VERSION
+        }
+    }
+
     /// Dial one fresh physical Kite carrier (raw dial + TLS + auth + channel; caller applies timeout).
     async fn dial_fresh_carrier_raw(
         &self,
@@ -605,7 +1023,19 @@ impl Handler {
             .await?;
 
         let (profile_ctx, profile_cb) = self.build_profile_verify_context();
-        KiteClientCarrier::connect_over_stream_with_profile_hook(
+        let proto_ver = self.protocol_version();
+        let manifest = if proto_ver == PROTOCOL_VERSION_V1_1 {
+            TierManifest::v1_1_low_overhead()
+        } else {
+            TierManifest::baseline_v1()
+        };
+        let connect_opts = KiteConnectOptions {
+            protocol_version: proto_ver,
+            one_step_auth: proto_ver == PROTOCOL_VERSION_V1_1,
+            fingerprint: self.opts.client_fingerprint,
+            on_profile_applied: profile_cb,
+        };
+        KiteClientCarrier::connect_over_stream_with_options(
             raw_tcp,
             KiteClientConfig {
                 server_addr: format!("{}:{}", self.opts.server, self.opts.port),
@@ -616,11 +1046,11 @@ impl Handler {
                 user_id: self.opts.user_id,
                 user_secret: self.opts.user_secret.0,
                 tls_config: Arc::clone(&self.tls_config),
-                manifest: TierManifest::baseline_v1(),
+                manifest,
                 shaping_enabled: self.opts.shaping_enabled,
                 profile_ctx,
             },
-            profile_cb,
+            connect_opts,
         )
         .await
         .map_err(|e| io::Error::other(format!("kite carrier connect failed: {e}")))
@@ -664,6 +1094,23 @@ impl Handler {
             )
             .await
     }
+    async fn acquire_udp_carrier_slot(
+        &self,
+        key: &CarrierPoolKey,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: &dyn RemoteConnector,
+    ) -> io::Result<(PooledCarrierEntry, StreamSlotReservation)> {
+        self.pool
+            .acquire_udp_slot_with_dialer(
+                key,
+                DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
+                MAX_ACTIVE_UDP_STREAMS_PER_CARRIER,
+                CARRIER_CONNECT_TIMEOUT,
+                || self.dial_fresh_carrier_raw(sess, resolver.clone(), connector),
+            )
+            .await
+    }
 }
 
 #[async_trait]
@@ -681,8 +1128,8 @@ impl OutboundHandler for Handler {
     }
 
     async fn support_udp(&self) -> bool {
-        // Kite v1.0 is strictly 100% pure TCP (§1.1, §2).
-        false
+        // v1.1 P0-7: Defaults to `false` (Version 0x01) unless explicitly enabled (`udp: true` -> Version 0x02).
+        self.opts.udp
     }
 
     async fn connect_stream(
@@ -707,25 +1154,97 @@ impl OutboundHandler for Handler {
 
     async fn connect_datagram(
         &self,
-        _sess: &Session,
-        _resolver: ThreadSafeDNSResolver,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "kite v1.0 is pure-TCP only and does not support UDP/datagrams",
-        ))
+        let dialer = self.connector.read().await;
+        self.connect_datagram_with_connector(
+            sess,
+            resolver,
+            dialer
+                .as_ref()
+                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
+                .as_ref(),
+        )
+        .await
     }
 
     async fn connect_datagram_with_connector(
         &self,
-        _sess: &Session,
-        _resolver: ThreadSafeDNSResolver,
-        _connector: &dyn RemoteConnector,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedDatagram> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "kite v1.0 is pure-TCP only and does not support UDP/datagrams",
-        ))
+        if !self.opts.udp {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "kite outbound has udp=false (Version 0x01 pure-TCP mode)",
+            ));
+        }
+
+        let (target_addr, target_port) = Self::resolve_target_addr(sess, &resolver).await?;
+        if target_port == 443 && !self.opts.allow_udp_443 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "kite v1.1 rejects UDP/443 (QUIC) by default; set allow-udp-443: true to enable",
+            ));
+        }
+
+        let proto_ver = self.protocol_version();
+        let kite_udp = if let Some(pool_key) =
+            CarrierPoolKey::from_session(sess, connector, proto_ver)
+        {
+            let (entry, reservation) = self
+                .acquire_udp_carrier_slot(&pool_key, sess, resolver.clone(), connector)
+                .await?;
+            match entry
+                .carrier
+                .open_udp_stream_with_reservation(
+                    reservation,
+                    target_addr.clone(),
+                    target_port,
+                    Bytes::new(),
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(TransportError::CarrierClosed) => {
+                    self.pool.invalidate_if_gen(&pool_key, entry.generation);
+                    let (fresh, fresh_res) = self
+                        .acquire_udp_carrier_slot(&pool_key, sess, resolver, connector)
+                        .await?;
+                    fresh
+                        .carrier
+                        .open_udp_stream_with_reservation(
+                            fresh_res,
+                            target_addr,
+                            target_port,
+                            Bytes::new(),
+                        )
+                        .await
+                        .map_err(|e| io::Error::other(format!("kite open_udp_stream failed: {e}")))?
+                }
+                Err(e) => {
+                    return Err(io::Error::other(format!("kite open_udp_stream failed: {e}")));
+                }
+            }
+        } else {
+            let carrier = self.dial_fresh_carrier(sess, resolver, connector).await?;
+            carrier
+                .open_udp_stream(target_addr, target_port, Bytes::new())
+                .await
+                .map_err(|e| io::Error::other(format!("kite open_udp_stream failed: {e}")))?
+        };
+
+        let dgram: AnyOutboundDatagram = Box::new(KiteOutboundDatagram::new(
+            kite_udp,
+            SocksAddr::Ip(sess.source),
+            Some(sess.destination.clone()),
+            self.opts.allow_udp_443,
+        ));
+        let wrapped = InstrumentedDatagramWrapper::new(dgram);
+        wrapped.append_to_chain(self.name()).await;
+        Ok(Box::new(wrapped))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -741,7 +1260,9 @@ impl OutboundHandler for Handler {
         // Enforce P2-7 Fake-IP & P1-4 target validation locally BEFORE touching any carrier
         let (target_addr, target_port) = Self::resolve_target_addr(sess, &resolver).await?;
 
-        let kite_stream = if let Some(pool_key) = CarrierPoolKey::from_session(sess, connector) {
+        let proto_ver = self.protocol_version();
+        let kite_stream =
+            if let Some(pool_key) = CarrierPoolKey::from_session(sess, connector, proto_ver) {
             let (entry, reservation) = self
                 .acquire_carrier_slot(&pool_key, sess, resolver.clone(), connector)
                 .await?;
@@ -895,6 +1416,9 @@ mod tests {
             user_id: [1, 2, 3, 4, 5, 6, 7, 8],
             user_secret: ZeroizedSecret32([0x22u8; 32]),
             shaping_enabled: true,
+            udp: false,
+            allow_udp_443: false,
+            client_fingerprint: ClientFingerprint::Rustls,
             root_certs: RootCertStore::empty(),
             profile_public_keys: Some((primary, Some(backup))),
             profile_state_path: Some(state_file.clone()),
@@ -982,8 +1506,10 @@ mod tests {
         // 1. Two distinct DirectConnector instances produce the EXACT same stable chain key
         let d1 = DirectConnector::new();
         let d2 = DirectConnector::new();
-        let k_d1 = CarrierPoolKey::from_session(&sess, &d1).expect("direct must pool");
-        let k_d2 = CarrierPoolKey::from_session(&sess, &d2).expect("direct must pool");
+        let k_d1 = CarrierPoolKey::from_session(&sess, &d1, PROTOCOL_VERSION)
+            .expect("direct must pool");
+        let k_d2 = CarrierPoolKey::from_session(&sess, &d2, PROTOCOL_VERSION)
+            .expect("direct must pool");
         assert_eq!(k_d1, k_d2);
         assert_eq!(k_d1.connector_chain, vec!["direct".to_string()]);
 
@@ -997,9 +1523,12 @@ mod tests {
         let pc_a2 = ProxyConnector::new(hop_a2, Box::new(DirectConnector::new()));
         let pc_b = ProxyConnector::new(hop_b, Box::new(DirectConnector::new()));
 
-        let k_a1 = CarrierPoolKey::from_session(&sess, &pc_a1).expect("relay A must pool");
-        let k_a2 = CarrierPoolKey::from_session(&sess, &pc_a2).expect("relay A must pool");
-        let k_b = CarrierPoolKey::from_session(&sess, &pc_b).expect("relay B must pool");
+        let k_a1 = CarrierPoolKey::from_session(&sess, &pc_a1, PROTOCOL_VERSION)
+            .expect("relay A must pool");
+        let k_a2 = CarrierPoolKey::from_session(&sess, &pc_a2, PROTOCOL_VERSION)
+            .expect("relay A must pool");
+        let k_b = CarrierPoolKey::from_session(&sess, &pc_b, PROTOCOL_VERSION)
+            .expect("relay B must pool");
 
         assert_eq!(k_a1, k_a2);
         assert_eq!(
@@ -1021,8 +1550,8 @@ mod tests {
                 Box::new(DirectConnector::new()),
             )),
         );
-        let k_tricky = CarrierPoolKey::from_session(&sess, &tricky_single).unwrap();
-        let k_two_hop = CarrierPoolKey::from_session(&sess, &two_hop).unwrap();
+        let k_tricky = CarrierPoolKey::from_session(&sess, &tricky_single, PROTOCOL_VERSION).unwrap();
+        let k_two_hop = CarrierPoolKey::from_session(&sess, &two_hop, PROTOCOL_VERSION).unwrap();
         assert_ne!(
             k_tricky, k_two_hop,
             "F6: delimiter-bearing proxy name MUST NOT collide with 2-hop relay chain"
@@ -1030,12 +1559,12 @@ mod tests {
 
         // 4. Anonymous connector with no stable_pool_chain() returns None (never pooled)
         let anon = AnonymousConnector;
-        assert!(CarrierPoolKey::from_session(&sess, &anon).is_none());
+        assert!(CarrierPoolKey::from_session(&sess, &anon, PROTOCOL_VERSION).is_none());
         let pc_anon = ProxyConnector::new(
             Arc::new(DirectHandler::new("relay-over-anon")),
             Box::new(AnonymousConnector),
         );
-        assert!(CarrierPoolKey::from_session(&sess, &pc_anon).is_none());
+        assert!(CarrierPoolKey::from_session(&sess, &pc_anon, PROTOCOL_VERSION).is_none());
     }
 
     #[tokio::test]
@@ -1045,6 +1574,7 @@ mod tests {
             connector_chain: vec!["direct".to_string()],
             iface: None,
             so_mark: None,
+            protocol_version: PROTOCOL_VERSION,
         };
         let dial_calls = Arc::new(AtomicU32::new(0));
 
@@ -1104,6 +1634,7 @@ mod tests {
             connector_chain: vec!["direct".to_string()],
             iface: None,
             so_mark: None,
+            protocol_version: PROTOCOL_VERSION,
         };
         let dial_count = Arc::new(AtomicU32::new(0));
         let server_carriers = Arc::new(Mutex::new(Vec::<KiteServerCarrier>::new()));
@@ -1248,10 +1779,76 @@ mod tests {
                 .expect("F1: 200 concurrent streams timed out")
                 .unwrap();
         }
+        let dials = dial_count.load(Ordering::SeqCst);
+        assert!(
+            (2..=4).contains(&dials),
+            "F1 + P0-4: 200 concurrent streams MUST cleanly scale & overflow across 2..=4 parallel carriers, got {dials}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_v1_1_udp_default_false_and_fake_ip_reverse_map() {
+        // 1. Default `udp: false` keeps Version = 0x01 and support_udp() == false (P0-7)
+        let h_v1 = Handler::new(HandlerOptions {
+            name: "kite-v1".to_string(),
+            common_opts: HandlerCommonOptions::default(),
+            server: "sync.example.com".to_string(),
+            port: 443,
+            sni: "sync.example.com".to_string(),
+            authority: "sync.example.com".to_string(),
+            key_epoch: 1,
+            server_public_key: [0x11u8; 32],
+            user_id: [1, 2, 3, 4, 5, 6, 7, 8],
+            user_secret: ZeroizedSecret32([0x22u8; 32]),
+            shaping_enabled: true,
+            udp: false,
+            allow_udp_443: false,
+            client_fingerprint: ClientFingerprint::Rustls,
+            root_certs: RootCertStore::empty(),
+            profile_public_keys: None,
+            profile_state_path: None,
+        })
+        .unwrap();
+        assert!(!h_v1.support_udp().await);
+        assert_eq!(h_v1.protocol_version(), PROTOCOL_VERSION);
+
+        // 2. Explicit `udp: true` switches to Version = 0x02 and support_udp() == true
+        let h_v2 = Handler::new(HandlerOptions {
+            name: "kite-v2".to_string(),
+            common_opts: HandlerCommonOptions::default(),
+            server: "sync.example.com".to_string(),
+            port: 443,
+            sni: "sync.example.com".to_string(),
+            authority: "sync.example.com".to_string(),
+            key_epoch: 1,
+            server_public_key: [0x11u8; 32],
+            user_id: [1, 2, 3, 4, 5, 6, 7, 8],
+            user_secret: ZeroizedSecret32([0x22u8; 32]),
+            shaping_enabled: true,
+            udp: true,
+            allow_udp_443: false,
+            client_fingerprint: ClientFingerprint::Auto,
+            root_certs: RootCertStore::empty(),
+            profile_public_keys: None,
+            profile_state_path: None,
+        })
+        .unwrap();
+        assert!(h_v2.support_udp().await);
+        assert_eq!(h_v2.protocol_version(), PROTOCOL_VERSION_V1_1);
+
+        // 3. P1-1 Fake-IP multi-target reverse map restores logical domain on IPv4/IPv6 replies
+        let mut rmap = FakeIpReverseMap::new(Some(SocksAddr::Domain("dns.google".to_string(), 53)));
+        rmap.record_outbound(
+            &SocksAddr::Domain("stun.example.com".to_string(), 3478),
+            None,
+        );
         assert_eq!(
-            dial_count.load(Ordering::SeqCst),
-            2,
-            "F1: 200 concurrent streams MUST cleanly overflow across exactly 2 carriers (128 + 72)"
+            rmap.restore_src_addr(&TargetAddr::Ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)), 53),
+            SocksAddr::Domain("dns.google".to_string(), 53)
+        );
+        assert_eq!(
+            rmap.restore_src_addr(&TargetAddr::Ipv4(std::net::Ipv4Addr::new(93, 184, 216, 34)), 3478),
+            SocksAddr::Domain("stun.example.com".to_string(), 3478)
         );
     }
 }

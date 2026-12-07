@@ -397,6 +397,12 @@ pub struct OutboundKite {
     pub profile_public_keys: Option<Vec<String>>,
     /// Optional local JSON state file path for persisting `persisted_ver` per `authority_norm` (K9).
     pub profile_state_path: Option<String>,
+    /// Enable Kite v1.1 (`Version = 0x02`) native UDP-over-TCP & 3-RTT auth (defaults to `false` -> v1.0 `0x01`; P0-7).
+    pub udp: Option<bool>,
+    /// Allow forwarding UDP/443 (QUIC) over Kite v1.1 UDP streams (defaults to `false`; P1-2).
+    pub allow_udp_443: Option<bool>,
+    /// Client TLS/H2 fingerprint profile (`"auto"`, `"chrome"`, `"safari"`, `"rustls"`).
+    pub client_fingerprint: Option<String>,
 }
 
 impl std::fmt::Debug for OutboundKite {
@@ -412,6 +418,9 @@ impl std::fmt::Debug for OutboundKite {
             .field("shaping", &self.shaping)
             .field("profile_public_keys", &self.profile_public_keys)
             .field("profile_state_path", &self.profile_state_path)
+            .field("udp", &self.udp)
+            .field("allow_udp_443", &self.allow_udp_443)
+            .field("client_fingerprint", &self.client_fingerprint)
             .finish()
     }
 }

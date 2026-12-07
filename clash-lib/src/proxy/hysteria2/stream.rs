@@ -19,6 +19,7 @@ pub struct HystStream {
 }
 
 impl HystStream {
+    #[allow(dead_code)]
     pub fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
         Self {
             send,

@@ -197,8 +197,8 @@ async fn test_p0_1_backpressure_bounded_send_buffer() {
         "P0-1: server write MUST block on backpressure when client stalls reading (no unbounded RAM!)"
     );
 
-    // Verify bounded cap constant is sane (P0-B: 64 KiB per-stream send buffer)
-    assert_eq!(MAX_STREAM_SEND_BUF, 64 * 1024);
+    // Verify bounded cap constant is sane (v1.1 P0-4: 128 KiB per-stream send buffer)
+    assert_eq!(MAX_STREAM_SEND_BUF, 128 * 1024);
 
     // Now client reads all 2 MiB -> sends STREAM_CREDIT -> server writer wakes and completes!
     let mut got = 0usize;
