@@ -14,7 +14,8 @@ use tracing_subscriber::EnvFilter;
 use kite_core::transport::build_server_tls_config_with_resolver;
 use kite_server::cert_reload::{ReloadableCertResolver, load_certified_key_from_pem};
 use kite_server::cgroup::{
-    memory_provider_for_resolved, resolve_memory_cgroup_path_checked, spawn_memory_monitor,
+    DEFAULT_EVICT_COOLDOWN, fresh_memory_provider_for_resolved,
+    resolve_memory_cgroup_path_checked, spawn_memory_monitor_with_freshness,
 };
 use kite_server::config::{
     CredentialStore, ServerFileConfig, StaticServerSettings, parse_profile_push_payload,
@@ -173,14 +174,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     opts.shaping_enabled = file_cfg.shaping_enabled;
     opts.connect_timeout = Duration::from_millis(file_cfg.connect_timeout_ms);
 
-    // P0-2 + P1-14 + P2-12: Single process-level cgroup v2 memory sampler driving node-wide
-    // high-watermark & MemEvict, retaining last valid sample on transient sysfs read errors.
-    let mem_reader = memory_provider_for_resolved(cgroup_path);
-    let _mem_monitor = spawn_memory_monitor(
+    // P0-2 + P1-14 + P2-12 + F2: Single process-level cgroup v2 memory sampler driving node-wide
+    // high-watermark & MemEvict, retaining last valid sample for budget gate while ONLY evicting
+    // on fresh samples with a 1s cooldown between eviction batches.
+    let mem_reader = fresh_memory_provider_for_resolved(cgroup_path);
+    let _mem_monitor = spawn_memory_monitor_with_freshness(
         Arc::clone(&opts.global_budget),
         Arc::clone(&opts.stats),
         mem_reader,
         Duration::from_millis(100),
+        DEFAULT_EVICT_COOLDOWN,
     );
 
     if let Some((ctrl_listener, ctrl_secret)) = controller_listener {

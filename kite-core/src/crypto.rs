@@ -440,6 +440,60 @@ pub struct OpenedAuth {
     pub aad_common: Vec<u8>,
 }
 
+/// Matched constant-work Step 1 KEM + 2× HKDF-Expand + ChaCha20-Poly1305 AEAD decrypt
+/// executed on `T7-OFF` AND `Kite-ON` (`UnknownKeyEpoch`) so every failing 123-char token
+/// performs the exact same cryptographic steps as a known-epoch AEAD failure (P1-e / F5).
+pub fn run_matched_dummy_step1_kem(
+    raw_92: &[u8],
+    authority_norm: &str,
+    path_raw: &str,
+    tls_binding: &[u8; 32],
+) {
+    if raw_92.len() != RAW_TOKEN_LEN {
+        return;
+    }
+    let key_epoch = raw_92[0];
+    let mut ek_pub = [0u8; 32];
+    ek_pub.copy_from_slice(&raw_92[1..33]);
+    let enc_user_id = &raw_92[33..57];
+
+    let dummy_priv = [0x42u8; 32];
+    let Ok(ss) = x25519_checked(&dummy_priv, &ek_pub) else {
+        return;
+    };
+
+    let aad_common = build_aad_common("GET", authority_norm, path_raw, tls_binding);
+
+    let mut salt_loc = Vec::with_capacity(64);
+    salt_loc.extend_from_slice(tls_binding);
+    salt_loc.extend_from_slice(&ek_pub);
+    let prk_loc = Zeroizing::new(hkdf_extract(&salt_loc, &ss.0));
+
+    let mut info_loc_key = Vec::with_capacity(INFO_LOC_KEY.len() + 1);
+    info_loc_key.extend_from_slice(INFO_LOC_KEY);
+    info_loc_key.push(key_epoch);
+    let k_loc_v = Zeroizing::new(hkdf_expand(&prk_loc, &info_loc_key, 32));
+
+    let mut info_loc_nonce = Vec::with_capacity(INFO_LOC_NONCE.len() + 1);
+    info_loc_nonce.extend_from_slice(INFO_LOC_NONCE);
+    info_loc_nonce.push(key_epoch);
+    let nonce_loc_v = Zeroizing::new(hkdf_expand(&prk_loc, &info_loc_nonce, 12));
+
+    let mut aad_loc = Vec::with_capacity(aad_common.len() + 1);
+    aad_loc.extend_from_slice(&aad_common);
+    aad_loc.push(key_epoch);
+
+    let cipher_loc = ChaCha20Poly1305::new(Key::from_slice(&k_loc_v));
+    let res = cipher_loc.decrypt(
+        Nonce::from_slice(&nonce_loc_v),
+        Payload {
+            msg: enc_user_id,
+            aad: &aad_loc,
+        },
+    );
+    let _ = std::hint::black_box(res);
+}
+
 /// Server-side two-step X25519 KEM + User AEAD verification.
 /// Caller MUST enforce the 4-stage anti-DoS pipeline before invoking this function.
 pub fn open_auth_token<FKey, FUser>(
@@ -473,16 +527,9 @@ where
     let mut srv_priv = match lookup_server_priv(key_epoch) {
         Some(k) => k,
         None => {
-            // P1-e: Perform the same dummy X25519 + HKDF work as T7-OFF on unknown KeyEpoch
-            // so Kite-ON and T7-OFF execute matched cryptographic paths for unknown epochs.
-            let dummy_priv = [0x42u8; 32];
-            if let Ok(ss) = x25519_checked(&dummy_priv, &ek_pub) {
-                let mut salt_loc = Vec::with_capacity(64);
-                salt_loc.extend_from_slice(tls_binding);
-                salt_loc.extend_from_slice(&ek_pub);
-                let prk = Zeroizing::new(hkdf_extract(&salt_loc, &ss.0));
-                std::hint::black_box(&*prk);
-            }
+            // P1-e / F5: Execute the exact same full Step 1 KEM + 2× HKDF-Expand + AEAD work
+            // as T7-OFF and known-epoch AEAD failures.
+            run_matched_dummy_step1_kem(&raw, authority_norm, path_raw, tls_binding);
             return Err(CryptoError::UnknownKeyEpoch);
         }
     };

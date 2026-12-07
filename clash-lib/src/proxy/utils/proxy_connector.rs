@@ -46,9 +46,9 @@ pub trait RemoteConnector: Send + Sync + Debug {
         packet_mark: Option<SocketMark>,
     ) -> std::io::Result<AnyOutboundDatagram>;
 
-    /// Stable logical identity for physical carrier pooling (e.g. `"direct"` or `"proxy:<chain>"`).
+    /// Unambiguous ordered hop chain for physical carrier pooling (F6).
     /// Returns `None` for custom/anonymous connectors that must NOT share a pooled carrier.
-    fn stable_pool_id(&self) -> Option<String> {
+    fn stable_pool_chain(&self) -> Option<Vec<String>> {
         None
     }
 }
@@ -130,8 +130,8 @@ impl RemoteConnector for DirectConnector {
         Ok(Box::new(dgram))
     }
 
-    fn stable_pool_id(&self) -> Option<String> {
-        Some("direct".to_string())
+    fn stable_pool_chain(&self) -> Option<Vec<String>> {
+        Some(vec!["direct".to_string()])
     }
 }
 
@@ -224,8 +224,9 @@ impl RemoteConnector for ProxyConnector {
         Ok(Box::new(stream))
     }
 
-    fn stable_pool_id(&self) -> Option<String> {
-        let parent = self.connector.stable_pool_id()?;
-        Some(format!("proxy:{}>{}", self.proxy.name(), parent))
+    fn stable_pool_chain(&self) -> Option<Vec<String>> {
+        let mut chain = self.connector.stable_pool_chain()?;
+        chain.push(self.proxy.name().to_string());
+        Some(chain)
     }
 }

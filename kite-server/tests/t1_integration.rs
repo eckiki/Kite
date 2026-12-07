@@ -1271,6 +1271,24 @@ async fn t7_unauthenticated_equivalence_and_log_redaction() {
     assert_eq!(unk_off, vec![401, 401, 401, 429, 429]);
     assert_eq!(unk_on, vec![401, 401, 401, 429, 429]);
 
+    // Case 6c (F5): Known KeyEpoch (0x01) with valid non-low-order X25519 ek_pub + invalid ciphertext
+    // MUST execute identical Step 1 KEM + 2x HKDF-Expand + ChaCha20-Poly1305 AEAD and return identical
+    // [401, 401, 401, 429, 429] on BOTH T7-OFF and Kite-ON!
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let mut known_ep_raw = [0x77u8; 92];
+    known_ep_raw[0] = 0x01; // known server epoch
+    let valid_ek_pub = x25519_public_from_secret(&[0x44u8; 32]);
+    known_ep_raw[1..33].copy_from_slice(&valid_ek_pub);
+    let known_ep_b64 = {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(known_ep_raw)
+    };
+    assert_eq!(known_ep_b64.len(), 123);
+    let known_off = probe_seq(addr_off, known_ep_b64.clone()).await;
+    let known_on = probe_seq(addr_on, known_ep_b64).await;
+    assert_eq!(known_off, vec![401, 401, 401, 429, 429]);
+    assert_eq!(known_on, vec![401, 401, 401, 429, 429]);
+
     // Case 7: Unified logger redaction check (zero secret leakage)
     let mut hm = HeaderMap::new();
     hm.insert("authorization", HeaderValue::from_static("Bearer TOPSECRET123"));

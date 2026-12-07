@@ -38,7 +38,8 @@ use kite_core::transport::{
 use kite_core::validator::ProfileVerifyContext;
 use kite_server::cert_reload::ReloadableCertResolver;
 use kite_server::cgroup::{
-    memory_provider_for_config, parse_proc_self_cgroup_v2, poll_memory_budget_once,
+    EvictionCooldown, MemorySample, memory_provider_for_config, parse_proc_self_cgroup_v2,
+    poll_memory_budget_once, poll_memory_budget_with_cooldown,
 };
 use kite_server::config::{
     CredentialStore, ServerFileConfig, StaticServerSettings, UserCredential,
@@ -1500,4 +1501,152 @@ async fn test_p1_d_and_p2_8_revocation_race_and_profile_disable_rollback_guard()
         stats.list_connections().connections.is_empty(),
         "P1-d: zero active connections may remain for revoked user"
     );
+}
+
+#[tokio::test]
+async fn test_f2_stale_cgroup_read_never_evicts_and_cooldown_throttles() {
+    // F2:
+    // 1. Entering high-watermark on a FRESH sample evicts 1 heaviest stream (out of 3).
+    // 2. Subsequent STALE read (fresh: false, retaining high cached bytes) NEVER evicts,
+    //    while keeping budget.memory_current() high for the conservative budget gate.
+    // 3. Subsequent FRESH read within the 1s cooldown NEVER evicts.
+    // 4. Subsequent FRESH read AFTER the 1s cooldown evicts the next heaviest stream.
+    let (_cert_pem, _key_pem, cert_der, key_der, roots) = generate_pem_cert("sync.example.com");
+    let srv_tls = build_server_tls_config(vec![cert_der], key_der).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+
+    let ep1_priv = [0x95u8; 32];
+    let ep1_pub = x25519_public_from_secret(&ep1_priv);
+    let uid = [0x51u8; 8];
+    let usec = [0x61u8; 32];
+    let mut eps = HashMap::new();
+    eps.insert(1u8, ep1_priv);
+    let mut users = HashMap::new();
+    users.insert(uid, UserCredential::new("alice".into(), usec));
+    let creds = Arc::new(CredentialStore {
+        key_epochs: eps,
+        users,
+    });
+
+    // Silent TCP sink so streams stay open
+    let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = sink_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+    let mut srv_opts = KiteServerOptions::new(srv_tls, creds);
+    srv_opts.allow_loopback_for_tests = true;
+    srv_opts.shaping_enabled = false;
+    let budget = Arc::clone(&srv_opts.global_budget);
+    let stats = Arc::clone(&srv_opts.stats);
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    let carrier = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 1,
+        server_static_pub: ep1_pub,
+        user_id: uid,
+        user_secret: usec,
+        tls_config: cli_tls,
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await
+    .unwrap();
+
+    let mut streams = Vec::new();
+    for _ in 0..3 {
+        let mut s = carrier
+            .open_stream(
+                TargetAddr::Ipv4(Ipv4Addr::LOCALHOST),
+                sink_addr.port(),
+                Bytes::new(),
+            )
+            .await
+            .unwrap();
+        s.write_all(b"hi").await.unwrap();
+        streams.push(s);
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(stats.snapshot_all_carrier_streams().len(), 3);
+
+    let hw_bytes = kite_core::HIGH_WATERMARK_ENTER_BYTES + 1;
+    let mut cooldown = EvictionCooldown::default_1s();
+    let t0 = Instant::now();
+
+    // 1. Fresh high-watermark sample -> evicts 1 stream (incremental P0-C)
+    let ev1 = poll_memory_budget_with_cooldown(
+        &budget,
+        &stats,
+        MemorySample {
+            bytes: hw_bytes,
+            fresh: true,
+        },
+        &mut cooldown,
+        t0,
+    );
+    assert_eq!(ev1, 1, "F2: first fresh high-watermark sample should evict 1 stream");
+    assert!(budget.is_high_watermark());
+
+    // 2. Stale sample (transient sysfs read failure) even AFTER 2s -> MUST evict 0!
+    let ev_stale = poll_memory_budget_with_cooldown(
+        &budget,
+        &stats,
+        MemorySample {
+            bytes: hw_bytes,
+            fresh: false,
+        },
+        &mut cooldown,
+        t0 + Duration::from_secs(2),
+    );
+    assert_eq!(ev_stale, 0, "F2: stale cgroup read MUST NEVER trigger eviction");
+    assert_eq!(
+        budget.memory_current(),
+        hw_bytes,
+        "F2: budget gate retains conservative cached memory_current on stale read"
+    );
+
+    // 3. Fresh sample within 1s cooldown (t0 + 200ms) -> MUST evict 0!
+    let ev_cool = poll_memory_budget_with_cooldown(
+        &budget,
+        &stats,
+        MemorySample {
+            bytes: hw_bytes,
+            fresh: true,
+        },
+        &mut cooldown,
+        t0 + Duration::from_millis(200),
+    );
+    assert_eq!(ev_cool, 0, "F2: fresh sample inside 1s cooldown MUST NOT evict again");
+
+    // 4. Fresh sample AFTER 1s cooldown (t0 + 1,100ms) -> evicts next 1 stream!
+    let ev2 = poll_memory_budget_with_cooldown(
+        &budget,
+        &stats,
+        MemorySample {
+            bytes: hw_bytes,
+            fresh: true,
+        },
+        &mut cooldown,
+        t0 + Duration::from_millis(1_100),
+    );
+    assert_eq!(ev2, 1, "F2: fresh sample after 1s cooldown should evict next stream");
+    drop(streams);
 }

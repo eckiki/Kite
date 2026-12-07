@@ -30,7 +30,7 @@ use zeroize::Zeroize;
 use kite_core::credit::GlobalCreditBudget;
 use kite_core::crypto::{
     SessionToken, compute_server_mac, decode_strict_b64url, encode_auth_response_json,
-    hkdf_extract, normalize_authority, open_auth_token, x25519_checked,
+    normalize_authority, open_auth_token, run_matched_dummy_step1_kem,
 };
 use kite_core::frame::{ErrCode, PROFILE_PUSH_PAYLOAD_LEN};
 use kite_core::scheduler::TierManifest;
@@ -430,20 +430,16 @@ fn send_simple_response(
     }
 }
 
-/// Matched constant-work dummy KEM op executed on `T7-OFF` when a 123-char Base64URL token
-/// reaches Stage 4 so timing & rate-limit behavior match `Kite-ON` failed auth (P1-1).
-fn run_t7_off_matched_dummy_kem(raw_92: &[u8], tls_binding: &[u8; 32]) {
-    if raw_92.len() == RAW_TOKEN_LEN {
-        let dummy_priv = [0x42u8; 32];
-        let mut ek_pub = [0u8; 32];
-        ek_pub.copy_from_slice(&raw_92[1..33]);
-        if let Ok(ss) = x25519_checked(&dummy_priv, &ek_pub) {
-            let mut salt = [0u8; 64];
-            salt[..32].copy_from_slice(tls_binding);
-            salt[32..].copy_from_slice(&ek_pub);
-            let _ = std::hint::black_box(hkdf_extract(&salt, &ss.0));
-        }
-    }
+/// Matched constant-work Step 1 KEM + 2× HKDF-Expand + ChaCha20-Poly1305 AEAD decrypt executed
+/// on `T7-OFF` when a 123-char Base64URL token reaches Stage 4 so timing & work match `Kite-ON`
+/// known-epoch AND unknown-epoch failed auth identically (P1-1, P1-e, F5).
+fn run_t7_off_matched_dummy_kem(
+    raw_92: &[u8],
+    authority_norm: &str,
+    path_raw: &str,
+    tls_binding: &[u8; 32],
+) {
+    run_matched_dummy_step1_kem(raw_92, authority_norm, path_raw, tls_binding);
 }
 
 /// Atomically check cap and record one auth failure under `conn_ctx` lock (P1-e).
@@ -540,9 +536,9 @@ async fn handle_http_request(
             return;
         };
 
-        // P1-1 / P1-e: On T7-OFF, execute matched dummy KEM work + atomic failure check identically to Kite-ON fail!
+        // P1-1 / P1-e / F5: On T7-OFF, execute identical Step 1 KEM+Expand+AEAD + atomic failure check!
         if !opts.kite_enabled {
-            run_t7_off_matched_dummy_kem(&raw_92, &tls_binding);
+            run_t7_off_matched_dummy_kem(&raw_92, &authority_norm, &path_raw, &tls_binding);
             let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                 too_many_requests_response(&method, &path_raw, &headers)
             } else {

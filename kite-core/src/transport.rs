@@ -560,20 +560,38 @@ pub fn pack_state_b_chunk_with_lens(
     Ok(Some((out.freeze(), meta)))
 }
 
-/// P1-g: Pack queued business frames into one State A RTCD slot of target size `slot_bytes`,
-/// padding any remainder with `pad_len` folding or `CHAFF_NOISE` when not in high-watermark.
+/// P1-g / F4: Pack queued business frames into one State A RTCD slot of target size `slot_bytes`:
+/// - First takes any pre-queued frames in `data_queue` (e.g., newly admitted `STREAM_OPEN`s) that fit.
+/// - Then pulls fresh `STREAM_DATA`/`STREAM_FIN` directly from active streams' `StreamSendBuffer`s
+///   truncated to the exact remaining slot budget so NO business response frame exceeds `slot_bytes`!
+/// - Pads any remaining gap with `pad_len` folding or `CHAFF_NOISE` when not in high-watermark.
+#[allow(clippy::too_many_arguments)]
 fn pack_state_a_slot(
+    shared: &Arc<Mutex<SharedCarrierState>>,
     data_queue: &mut VecDeque<RawFrame>,
     data_queue_bytes: &mut usize,
+    control_queue: &mut VecDeque<QueuedControlFrame>,
+    progress: &mut WriteProgressTracker,
+    rr_cursor: &mut usize,
     slot_bytes: usize,
     high_watermark: bool,
+    now: Instant,
 ) -> Vec<RawFrame> {
     let mut taken: Vec<RawFrame> = Vec::new();
     let mut total = 0usize;
 
+    // 1. Drain any already-queued frames (e.g. STREAM_OPEN) that fit within `slot_bytes`.
     while let Some(front) = data_queue.front() {
         let len = front.encoded_len();
-        if !taken.is_empty() && total + len > slot_bytes {
+        if total + len > slot_bytes {
+            // Only pop an oversized pre-existing frame if nothing else fits, avoiding deadlock
+            // on large BUNDLE_OPEN while keeping normal responses strictly bounded below.
+            if taken.is_empty() && front.frame_type == FrameType::StreamOpen {
+                let frame = data_queue.pop_front().unwrap();
+                *data_queue_bytes = data_queue_bytes.saturating_sub(len);
+                total += len;
+                taken.push(frame);
+            }
             break;
         }
         let frame = data_queue.pop_front().unwrap();
@@ -585,6 +603,24 @@ fn pack_state_a_slot(
         }
     }
 
+    // 2. F4: Pull STREAM_DATA / STREAM_FIN directly from StreamSendBuffers capped to `slot_bytes - total`
+    //    so oversized responses (e.g. 8 KiB) are cleanly chunked into <= slot_bytes frames with valid Seq!
+    if total < slot_bytes {
+        let pulled = pull_stream_frames_bounded(
+            shared,
+            slot_bytes - total,
+            control_queue,
+            progress,
+            rr_cursor,
+            now,
+        );
+        for f in pulled {
+            total += f.encoded_len();
+            taken.push(f);
+        }
+    }
+
+    // 3. Pad any remaining space in the RTCD slot with pad_len folding or CHAFF_NOISE when !high_wm
     if !high_watermark && total < slot_bytes {
         let rem = slot_bytes - total;
         if rem >= BASE_HEADER_LEN {
@@ -727,10 +763,11 @@ impl StreamSendBuffer {
 
 /// Internal control commands sent to the carrier writer task.
 enum WriterCmd {
-    /// Client open request (pre-validated before entering PendingAdmissionQueue; P1-4).
+    /// Client open request (pre-validated before entering PendingAdmissionQueue; P1-4, F1).
     OpenStream {
         open: StreamOpenPayload,
         encoded_payload: Bytes,
+        reservation: Option<StreamSlotReservation>,
         reply: oneshot::Sender<
             Result<
                 (
@@ -796,10 +833,43 @@ impl ConnectionAbortHandle {
     }
 }
 
+/// RAII reservation of one active stream slot on a `KiteClientCarrier` (F1).
+///
+/// Atomically accounts for an in-flight `open_stream` before admission so concurrent client
+/// callers exceeding 128 streams cleanly overflow to a second carrier without racing!
+pub struct StreamSlotReservation {
+    shared: Arc<Mutex<SharedCarrierState>>,
+    active: bool,
+}
+
+impl StreamSlotReservation {
+    fn consume_locked(&mut self, st: &mut SharedCarrierState) {
+        if self.active {
+            self.active = false;
+            st.pending_stream_reservations = st.pending_stream_reservations.saturating_sub(1);
+        }
+    }
+}
+
+impl Drop for StreamSlotReservation {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut st = self.shared.lock().unwrap();
+            st.pending_stream_reservations = st.pending_stream_reservations.saturating_sub(1);
+        }
+    }
+}
+
 struct SharedCarrierState {
     validator: CarrierValidator,
     stream_sinks: HashMap<u32, mpsc::UnboundedSender<StreamEvent>>,
     stream_send_bufs: HashMap<u32, Arc<Mutex<StreamSendBuffer>>>,
+    /// In-flight client `StreamSlotReservation` count not yet inserted into `validator.active_streams` (F1).
+    pending_stream_reservations: usize,
+    /// Max pending un-admitted OPENs allowed before overflowing to another carrier when shaping is ON (F1).
+    max_pending_opens: usize,
+    shaping_enabled: bool,
     /// Process-wide (node-level) `ΣG` & cached cgroup memory budget (P0-2, P1-14).
     /// Note (P2-16): For client-side carriers, `memory_current` remains 0 because cgroup
     /// budget governance applies to the 1C1G server node.
@@ -1098,6 +1168,9 @@ impl KiteClientCarrier {
             validator: CarrierValidator::new(EndpointRole::Client, profile_ctx),
             stream_sinks: HashMap::new(),
             stream_send_bufs: HashMap::new(),
+            pending_stream_reservations: 0,
+            max_pending_opens: manifest.max_pending_admission,
+            shaping_enabled,
             global_budget,
             conn_abort,
         }));
@@ -1147,6 +1220,38 @@ impl KiteClientCarrier {
         }
     }
 
+    /// Atomically reserve one logical stream slot up to `max_active_streams` (F1).
+    /// Returns `None` if carrier is closed, draining, exhausted, or at capacity.
+    pub fn try_reserve_stream_slot(&self, max_active_streams: usize) -> Option<StreamSlotReservation> {
+        if self.cmd_tx.is_closed() {
+            return None;
+        }
+        let mut st = self.shared.lock().unwrap();
+        if st.validator.drain_deadline.is_some() || st.validator.stream_id_exhausted {
+            return None;
+        }
+        let used = st.validator.active_streams.len() + st.pending_stream_reservations;
+        if used >= max_active_streams {
+            return None;
+        }
+        // F1: When shaping is ON, don't pack more simultaneous un-admitted OPENs onto one carrier
+        // than its PendingAdmissionQueue capacity (64); overflow excess concurrent opens cleanly!
+        if st.shaping_enabled && st.pending_stream_reservations >= st.max_pending_opens {
+            return None;
+        }
+        st.pending_stream_reservations += 1;
+        Some(StreamSlotReservation {
+            shared: Arc::clone(&self.shared),
+            active: true,
+        })
+    }
+
+    /// Number of currently active plus reserved-pending logical streams on this carrier (F1).
+    pub fn active_and_reserved_streams(&self) -> usize {
+        let st = self.shared.lock().unwrap();
+        st.validator.active_streams.len() + st.pending_stream_reservations
+    }
+
     /// Open a new logical TCP stream over this physical Kite carrier.
     /// P1-4: Validates & encodes `STREAM_OPEN` payload BEFORE claiming any `StreamID`!
     pub async fn open_stream(
@@ -1154,6 +1259,29 @@ impl KiteClientCarrier {
         addr: TargetAddr,
         port: u16,
         initial_payload: Bytes,
+    ) -> Result<KiteStream, TransportError> {
+        self.open_stream_internal(addr, port, initial_payload, None)
+            .await
+    }
+
+    /// Open a new logical TCP stream consuming a previously acquired `StreamSlotReservation` (F1).
+    pub async fn open_stream_with_reservation(
+        &self,
+        reservation: StreamSlotReservation,
+        addr: TargetAddr,
+        port: u16,
+        initial_payload: Bytes,
+    ) -> Result<KiteStream, TransportError> {
+        self.open_stream_internal(addr, port, initial_payload, Some(reservation))
+            .await
+    }
+
+    async fn open_stream_internal(
+        &self,
+        addr: TargetAddr,
+        port: u16,
+        initial_payload: Bytes,
+        reservation: Option<StreamSlotReservation>,
     ) -> Result<KiteStream, TransportError> {
         let open = StreamOpenPayload {
             addr,
@@ -1175,6 +1303,7 @@ impl KiteClientCarrier {
             .send(WriterCmd::OpenStream {
                 open,
                 encoded_payload,
+                reservation,
                 reply: tx,
             })
             .map_err(|_| TransportError::CarrierClosed)?;
@@ -1296,6 +1425,9 @@ impl KiteServerCarrier {
             validator: CarrierValidator::new(EndpointRole::Server, None),
             stream_sinks: HashMap::new(),
             stream_send_bufs: HashMap::new(),
+            pending_stream_reservations: 0,
+            max_pending_opens: manifest.max_pending_admission,
+            shaping_enabled,
             global_budget,
             conn_abort,
         }));
@@ -1992,6 +2124,7 @@ struct StateARuntime {
 type PendingOpenEntry = (
     StreamOpenPayload,
     Bytes,
+    Option<StreamSlotReservation>,
     oneshot::Sender<
         Result<
             (
@@ -2088,23 +2221,27 @@ async fn run_carrier_writer(
         let high_wm = shared.lock().unwrap().global_budget.is_high_watermark();
 
         // 2. Pull newly buffered payload/FIN from active streams' bounded StreamSendBuffers
-        // up to send_credit AND bounded by MAX_CARRIER_DATA_QUEUE_BYTES with round-robin fairness (P0-B)
-        pull_stream_send_buffers(
-            &shared,
-            &mut data_queue,
-            &mut data_queue_bytes,
-            &mut control_queue,
-            &mut progress,
-            &mut rr_cursor,
-            now,
-        );
+        // up to send_credit AND bounded by MAX_CARRIER_DATA_QUEUE_BYTES with round-robin fairness (P0-B).
+        // F4: While in State A (shaping enabled), hold bytes in StreamSendBuffer so each RTCD slot
+        // pulls directly up to its exact remaining `slot.bytes` cap (<= 6,144 B downlink)!
+        if !shaping_enabled || !matches!(scheduler.state, ShapingState::StateA { .. }) {
+            pull_stream_send_buffers(
+                &shared,
+                &mut data_queue,
+                &mut data_queue_bytes,
+                &mut control_queue,
+                &mut progress,
+                &mut rr_cursor,
+                now,
+            );
+        }
 
         // 3. Expire any client PendingAdmissionQueue items past 1,500 ms (local-only failure, unnumbered)
-        for (_, _, reply) in pending_opens.expire(now) {
+        for (_, _, _res, reply) in pending_opens.expire(now) {
             let _ = reply.send(Err(TransportError::AdmissionRejected));
         }
 
-        // 4. Handle State A / State B / State C transitions and admission (P1-2, P1-g, P0-3)
+        // 4. Handle State A / State B / State C transitions and admission (P1-2, P1-g, P0-3, F3, F4)
         if !shaping_enabled {
             // Ablation-OFF: admit all pending opens immediately in State C
             while let Some(entry) = pending_opens.pop_front() {
@@ -2123,7 +2260,11 @@ async fn run_carrier_writer(
             match scheduler.state {
                 ShapingState::StateC => {
                     let has_open_trigger = !pending_opens.is_empty();
-                    let eligible_for_b_bytes = if state_a_emit_queue.is_empty() {
+                    // F3: Do NOT transition StateC -> StateB while a half-written State C frame tail
+                    // (`in_flight`) or State A emit queue is still draining, guaranteeing 100% of
+                    // State B non-control business H2 DATA frames are exactly 16,375 B!
+                    let eligible_for_b_bytes = if state_a_emit_queue.is_empty() && in_flight.is_none()
+                    {
                         data_queue_bytes
                     } else {
                         0
@@ -2178,16 +2319,21 @@ async fn run_carrier_writer(
                                     now,
                                 );
                             }
-                            // P1-g: Emit first RTCD slot pacing queued business bytes (+ optional CHAFF)
+                            // P1-g / F4: Emit first RTCD slot pacing business bytes strictly <= slot.bytes
                             let slot = match role {
                                 EndpointRole::Client => manifest.sample_uplink_slot(&mut rng),
                                 EndpointRole::Server => manifest.sample_downlink_slot(&mut rng),
                             };
                             let slot_frames = pack_state_a_slot(
+                                &shared,
                                 &mut data_queue,
                                 &mut data_queue_bytes,
+                                &mut control_queue,
+                                &mut progress,
+                                &mut rr_cursor,
                                 slot.bytes,
                                 high_wm,
+                                now,
                             );
                             state_a_emit_queue.extend(slot_frames);
                             if !high_wm {
@@ -2206,10 +2352,15 @@ async fn run_carrier_writer(
                                 EndpointRole::Server => manifest.sample_downlink_slot(&mut rng),
                             };
                             let slot_frames = pack_state_a_slot(
+                                &shared,
                                 &mut data_queue,
                                 &mut data_queue_bytes,
+                                &mut control_queue,
+                                &mut progress,
+                                &mut rr_cursor,
                                 slot.bytes,
                                 high_wm,
+                                now,
                             );
                             state_a_emit_queue.extend(slot_frames);
                             rt.next_slot_at = now + rt.tail_dt;
@@ -2237,6 +2388,16 @@ async fn run_carrier_writer(
                                 });
                             } else {
                                 state_a_rt = None;
+                                // F4: Immediately pull any residual StreamSendBuffer bytes on StateA -> StateC exit
+                                pull_stream_send_buffers(
+                                    &shared,
+                                    &mut data_queue,
+                                    &mut data_queue_bytes,
+                                    &mut control_queue,
+                                    &mut progress,
+                                    &mut rr_cursor,
+                                    now,
+                                );
                             }
                         }
                     }
@@ -2921,7 +3082,150 @@ fn pull_stream_send_buffers(
     }
 }
 
-/// Irrevocably claim `StreamID` right before encoding an already-validated `STREAM_OPEN` (P1-4, P2-14).
+/// F4: Pull `STREAM_DATA` and `STREAM_FIN` frames directly from active streams' `StreamSendBuffer`s
+/// with total encoded bytes strictly `<= max_encoded_bytes` (so each State A RTCD slot cleanly
+/// chunks oversized responses to `<= slot.bytes` without splitting already-sequenced frames!).
+fn pull_stream_frames_bounded(
+    shared: &Arc<Mutex<SharedCarrierState>>,
+    max_encoded_bytes: usize,
+    control_queue: &mut VecDeque<QueuedControlFrame>,
+    progress: &mut WriteProgressTracker,
+    rr_cursor: &mut usize,
+    now: Instant,
+) -> Vec<RawFrame> {
+    let mut out = Vec::new();
+    let mut rem = max_encoded_bytes;
+    if rem < BASE_HEADER_LEN {
+        return out;
+    }
+
+    let mut st = shared.lock().unwrap();
+    let mut sids: Vec<u32> = st.stream_send_bufs.keys().copied().collect();
+    if sids.is_empty() {
+        return out;
+    }
+    sids.sort_unstable();
+    let n_streams = sids.len();
+    let mut seq_exhausted_sids = Vec::new();
+    let mut exhausted_set: HashSet<u32> = HashSet::new();
+
+    loop {
+        let mut made_progress = false;
+        let start = *rr_cursor % n_streams;
+
+        for offset in 0..n_streams {
+            if rem < BASE_HEADER_LEN {
+                break;
+            }
+            let idx = (start + offset) % n_streams;
+            let sid = sids[idx];
+            if exhausted_set.contains(&sid) {
+                continue;
+            }
+            let Some(sb_arc) = st.stream_send_bufs.get(&sid).cloned() else {
+                continue;
+            };
+            let Some(active) = st.validator.active_streams.get_mut(&sid) else {
+                continue;
+            };
+
+            let mut sb = sb_arc.lock().unwrap();
+            let mut woke_writer = false;
+
+            if rem > BASE_HEADER_LEN {
+                if let Some(mut chunk) = sb.chunks.pop_front() {
+                    let avail = active.send_credit.send_credit as usize;
+                    let max_payload = (rem - BASE_HEADER_LEN).min(MAX_STREAM_DATA_CHUNK);
+                    if avail == 0 || max_payload == 0 {
+                        sb.chunks.push_front(chunk);
+                    } else {
+                        let take = chunk.len().min(avail).min(max_payload);
+                        let piece = chunk.split_to(take);
+                        if !chunk.is_empty() {
+                            sb.chunks.push_front(chunk);
+                        }
+                        sb.buffered_bytes = sb.buffered_bytes.saturating_sub(piece.len());
+                        woke_writer = true;
+
+                        if active.send_credit.try_consume(piece.len() as u32) {
+                            match active.take_send_seq() {
+                                Ok(seq) => {
+                                    let frame = make_stream_data_frame(sid, seq, piece, 0);
+                                    let flen = frame.encoded_len();
+                                    rem = rem.saturating_sub(flen);
+                                    out.push(frame);
+                                    made_progress = true;
+                                    *rr_cursor = (idx + 1) % n_streams;
+                                }
+                                Err(ErrCode::SeqExhausted) => {
+                                    exhausted_set.insert(sid);
+                                    seq_exhausted_sids.push(sid);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !exhausted_set.contains(&sid)
+                && rem >= BASE_HEADER_LEN
+                && sb.chunks.is_empty()
+                && sb.fin_requested
+                && !sb.fin_queued
+                && !active.local_fin_sent
+            {
+                sb.fin_queued = true;
+                match active.take_send_seq() {
+                    Ok(seq) => {
+                        let frame = make_stream_fin_frame(sid, seq);
+                        rem = rem.saturating_sub(frame.encoded_len());
+                        out.push(frame);
+                        made_progress = true;
+                    }
+                    Err(ErrCode::SeqExhausted) => {
+                        exhausted_set.insert(sid);
+                        seq_exhausted_sids.push(sid);
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            if woke_writer && sb.buffered_bytes < MAX_STREAM_SEND_BUF {
+                if let Some(w) = sb.write_waker.take() {
+                    w.wake();
+                }
+            }
+        }
+
+        if !made_progress || rem < BASE_HEADER_LEN {
+            break;
+        }
+    }
+
+    for sid in seq_exhausted_sids {
+        st.remove_active_stream_accounted(sid);
+        if let Some(tx) = st.stream_sinks.remove(&sid) {
+            let _ = tx.send(StreamEvent::Rst(ErrCode::SeqExhausted));
+        }
+        if let Some(sb) = st.stream_send_bufs.remove(&sid) {
+            sb.lock()
+                .unwrap()
+                .close_with_error(io::ErrorKind::ConnectionReset);
+        }
+        if control_queue.is_empty() {
+            progress.anchor_control_queued(now);
+        }
+        control_queue.push_back(QueuedControlFrame {
+            stream_id: sid,
+            frame: make_stream_rst_frame(sid, ErrCode::SeqExhausted),
+        });
+    }
+
+    out
+}
+
+/// Irrevocably claim `StreamID` right before encoding an already-validated `STREAM_OPEN` (P1-4, P2-14, F1).
 fn admit_client_open(
     entry: PendingOpenEntry,
     shared: &Arc<Mutex<SharedCarrierState>>,
@@ -2930,7 +3234,7 @@ fn admit_client_open(
     queued_open_sids: &mut HashSet<u32>,
     now: Instant,
 ) {
-    let (open, pre_encoded, reply) = entry;
+    let (open, pre_encoded, mut reservation, reply) = entry;
     let res = {
         let mut st = shared.lock().unwrap();
         match st
@@ -2938,6 +3242,10 @@ fn admit_client_open(
             .claim_client_stream_id(open.initial_payload.len() as u32, now)
         {
             Some(Ok(sid)) => {
+                // F1: Atomically convert pending reservation into active_streams membership under lock
+                if let Some(ref mut r) = reservation {
+                    r.consume_locked(&mut st);
+                }
                 // Track newly opened stream's initial receive grant in global ΣG
                 st.global_budget.add_granted(INIT_STREAM_CREDIT as u64);
                 // P2-14: Construct RawFrame directly from already-validated `pre_encoded` (zero .expect!)
@@ -3045,13 +3353,26 @@ fn handle_writer_cmd(
         WriterCmd::OpenStream {
             open,
             encoded_payload,
+            reservation,
             reply,
         } => {
-            let approx = BASE_HEADER_LEN + encoded_payload.len();
-            if let Err((_, _, r)) =
-                pending_opens.push((open, encoded_payload, reply), approx, now)
-            {
-                let _ = r.send(Err(TransportError::AdmissionRejected));
+            if !scheduler.shaping_enabled {
+                // Ablation-OFF: admit directly without artificial 64-entry State A admission queue cap (F1)
+                admit_client_open(
+                    (open, encoded_payload, reservation, reply),
+                    shared,
+                    data_queue,
+                    data_queue_bytes,
+                    queued_open_sids,
+                    now,
+                );
+            } else {
+                let approx = BASE_HEADER_LEN + encoded_payload.len();
+                if let Err((_, _, _res, r)) =
+                    pending_opens.push((open, encoded_payload, reservation, reply), approx, now)
+                {
+                    let _ = r.send(Err(TransportError::AdmissionRejected));
+                }
             }
         }
         WriterCmd::ServerOpenReceived => {
