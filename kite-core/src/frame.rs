@@ -563,6 +563,18 @@ pub fn make_carrier_drain_frame(deadline_ms: u32) -> RawFrame {
     }
 }
 
+pub fn make_profile_push_frame(payload_76: [u8; PROFILE_PUSH_PAYLOAD_LEN]) -> RawFrame {
+    RawFrame {
+        frame_type: FrameType::ProfilePush,
+        flags: 0,
+        stream_id: 0,
+        stream_seq: 0,
+        ext_type: None,
+        payload: Bytes::copy_from_slice(&payload_76),
+        pad_len: 0,
+    }
+}
+
 pub fn make_chaff_frame(len: usize) -> RawFrame {
     RawFrame {
         frame_type: FrameType::ChaffNoise,

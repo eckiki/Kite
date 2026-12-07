@@ -79,7 +79,7 @@ fn test_credentials() -> (Arc<CredentialStore>, u8, [u8; 32], [u8; 8], [u8; 32])
     users.insert(user_id, user_secret);
 
     (
-        Arc::new(CredentialStore { key_epochs, users }),
+        Arc::new(CredentialStore::from_raw_maps(key_epochs, users)),
         1u8,
         srv_pub,
         user_id,

@@ -321,6 +321,57 @@ pub struct OutboundAnytls {
     pub tls_key: Option<String>,
 }
 
+/// Deserialize `OutboundKite.user_id` accepting BOTH YAML string and YAML integer (C6).
+/// When a 16-hex-char `user-id` happens to consist purely of decimal digits, YAML parses it
+/// as an integer; this formats it back to a 16-character zero-padded string.
+fn deserialize_kite_user_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct StringOrIntVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for StringOrIntVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("a 16-character hex string or non-negative integer")
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(v.to_owned())
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(v)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(format!("{v:016}"))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v < 0 {
+                return Err(E::custom("kite user-id cannot be negative"));
+            }
+            Ok(format!("{v:016}"))
+        }
+    }
+
+    deserializer.deserialize_any(StringOrIntVisitor)
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundKite {
@@ -328,7 +379,8 @@ pub struct OutboundKite {
     pub common_opts: CommonConfigOptions,
     /// Server static X25519 public key (64 hex chars = 32 bytes).
     pub server_public_key: String,
-    /// 8-byte user ID (16 hex chars).
+    /// 8-byte user ID (16 hex chars); accepts string or integer when all-numeric in YAML (C6).
+    #[serde(deserialize_with = "deserialize_kite_user_id")]
     pub user_id: String,
     /// 32-byte user secret (64 hex chars).
     pub user_secret: String,
@@ -340,6 +392,11 @@ pub struct OutboundKite {
     pub authority: Option<String>,
     /// Enable State A/B/C traffic shaping (defaults to true).
     pub shaping: Option<bool>,
+    /// Optional Pure Ed25519 verifying public keys `[primary]` or `[primary, backup]`
+    /// (each 64 hex chars = 32 bytes) for `PROFILE_PUSH` (`0x9`) verification (K9).
+    pub profile_public_keys: Option<Vec<String>>,
+    /// Optional local JSON state file path for persisting `persisted_ver` per `authority_norm` (K9).
+    pub profile_state_path: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
@@ -1210,5 +1267,36 @@ shaping: true
         assert_eq!(cfg.common_opts.port, 443);
         assert_eq!(cfg.key_epoch, Some(1));
         assert_eq!(cfg.shaping, Some(true));
+    }
+
+    #[test]
+    fn test_kite_deserialize_numeric_user_id_and_profile_keys() {
+        // C6: unquoted all-numeric 16-char user-id parsed by YAML as integer
+        let yaml = r#"
+name: kite-numeric-uid
+type: kite
+server: sync.example.com
+port: 443
+server-public-key: d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff66
+user-id: 102030405060708
+user-secret: 505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f
+profile-public-keys:
+  - cd14b37f956e953194ff7fb73b3d81dcc561d61a7538094b7c3e1a643ee5f3aa
+profile-state-path: /tmp/kite_profile_state.json
+"#;
+        let config: OutboundProxyProtocol =
+            serde_yaml::from_str(yaml).expect("should parse numeric user-id");
+        let OutboundProxyProtocol::Kite(cfg) = config else {
+            panic!("expected kite config");
+        };
+        assert_eq!(cfg.user_id, "0102030405060708");
+        assert_eq!(
+            cfg.profile_public_keys.as_ref().map(|v| v.len()),
+            Some(1)
+        );
+        assert_eq!(
+            cfg.profile_state_path.as_deref(),
+            Some("/tmp/kite_profile_state.json")
+        );
     }
 }

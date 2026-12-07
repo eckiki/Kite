@@ -27,9 +27,9 @@ use crate::crypto::{
     verify_server_mac,
 };
 use crate::frame::{
-    ErrCode, FrameError, FrameType, RawFrame, StreamOpenPayload, TargetAddr, make_chaff_frame,
-    make_stream_credit_frame, make_stream_data_frame, make_stream_fin_frame,
-    make_stream_open_frame, make_stream_rst_frame,
+    ErrCode, FrameError, FrameType, PROFILE_PUSH_PAYLOAD_LEN, RawFrame, StreamOpenPayload,
+    TargetAddr, make_chaff_frame, make_profile_push_frame, make_stream_credit_frame,
+    make_stream_data_frame, make_stream_fin_frame, make_stream_open_frame, make_stream_rst_frame,
 };
 use crate::scheduler::{PendingAdmissionQueue, ShapingState, TierManifest, TrafficScheduler};
 use crate::validator::{CarrierValidator, EndpointRole, ProfileVerifyContext, ValidationAction};
@@ -486,6 +486,8 @@ enum WriterCmd {
     SendCredit { stream_id: u32, delta: u32 },
     /// Connection-level `CARRIER_DRAIN`.
     SendDrain { deadline_ms: u32 },
+    /// Server-to-client pre-signed 76-byte `PROFILE_PUSH` frame (`0x9`).
+    SendProfilePush { payload: [u8; PROFILE_PUSH_PAYLOAD_LEN] },
     /// Purge all queued frames (including CREDIT) for a stream after receiving peer `STREAM_RST`.
     PurgeStreamOnPeerRst { stream_id: u32 },
     /// Notify writer that `send_credit` increased for `stream_id` so credit-blocked chunks can flush.
@@ -493,6 +495,9 @@ enum WriterCmd {
     /// Immediately terminate carrier with 0 new output bytes (Step 1 / Step 3 fatal).
     FatalAbort,
 }
+
+/// Optional callback invoked on the client when a verified `PROFILE_PUSH` advances `persisted_ver`.
+pub type ProfileAppliedCallback = Arc<dyn Fn(u32, u16) + Send + Sync>;
 
 #[derive(Debug)]
 pub(crate) enum StreamEvent {
@@ -544,7 +549,17 @@ impl KiteClientCarrier {
     pub async fn connect(cfg: KiteClientConfig) -> Result<Self, TransportError> {
         let tcp = TcpStream::connect(&cfg.server_addr).await?;
         let _ = tcp.set_nodelay(true);
-        Self::connect_over_stream(tcp, cfg).await
+        Self::connect_over_stream_with_profile_hook(tcp, cfg, None).await
+    }
+
+    /// Connect with an optional callback invoked whenever a verified `PROFILE_PUSH` updates `persisted_ver`.
+    pub async fn connect_with_profile_hook(
+        cfg: KiteClientConfig,
+        on_profile_applied: Option<ProfileAppliedCallback>,
+    ) -> Result<Self, TransportError> {
+        let tcp = TcpStream::connect(&cfg.server_addr).await?;
+        let _ = tcp.set_nodelay(true);
+        Self::connect_over_stream_with_profile_hook(tcp, cfg, on_profile_applied).await
     }
 
     /// Establish a Kite carrier over an already-connected `AsyncRead + AsyncWrite` stream
@@ -552,6 +567,18 @@ impl KiteClientCarrier {
     pub async fn connect_over_stream<S>(
         io: S,
         cfg: KiteClientConfig,
+    ) -> Result<Self, TransportError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::connect_over_stream_with_profile_hook(io, cfg, None).await
+    }
+
+    /// Establish a Kite carrier over an already-connected stream with a `PROFILE_PUSH` persistence hook.
+    pub async fn connect_over_stream_with_profile_hook<S>(
+        io: S,
+        cfg: KiteClientConfig,
+        on_profile_applied: Option<ProfileAppliedCallback>,
     ) -> Result<Self, TransportError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -662,7 +689,14 @@ impl KiteClientCarrier {
         let reader_shared = Arc::clone(&shared);
         let reader_cmd = cmd_tx.clone();
         tokio::spawn(async move {
-            run_carrier_reader(recv_stream, reader_shared, reader_cmd, None).await;
+            run_carrier_reader(
+                recv_stream,
+                reader_shared,
+                reader_cmd,
+                None,
+                on_profile_applied,
+            )
+            .await;
         });
 
         let writer_shared = Arc::clone(&shared);
@@ -717,6 +751,27 @@ impl KiteClientCarrier {
     pub fn drain(&self, deadline_ms: u32) {
         let _ = self.cmd_tx.send(WriterCmd::SendDrain { deadline_ms });
     }
+
+    /// Return the active drain deadline if a local or peer `CARRIER_DRAIN` has been observed.
+    pub fn drain_deadline(&self) -> Option<Instant> {
+        self.shared.lock().unwrap().validator.drain_deadline
+    }
+
+    /// Return the current persisted `PROFILE_PUSH` version if a verification context is configured.
+    pub fn persisted_profile_ver(&self) -> Option<u32> {
+        self.shared
+            .lock()
+            .unwrap()
+            .validator
+            .profile_ctx
+            .as_ref()
+            .map(|c| c.persisted_ver)
+    }
+
+    /// Returns true if the carrier writer task has terminated.
+    pub fn is_closed(&self) -> bool {
+        self.cmd_tx.is_closed()
+    }
 }
 
 /// Server-side active carrier runner for a verified `POST /v1/sync/channel` stream.
@@ -755,7 +810,14 @@ impl KiteServerCarrier {
         let reader_shared = Arc::clone(&shared);
         let reader_cmd = cmd_tx.clone();
         tokio::spawn(async move {
-            run_carrier_reader(recv_stream, reader_shared, reader_cmd, Some(incoming_tx)).await;
+            run_carrier_reader(
+                recv_stream,
+                reader_shared,
+                reader_cmd,
+                Some(incoming_tx),
+                None,
+            )
+            .await;
         });
 
         let writer_shared = Arc::clone(&shared);
@@ -790,6 +852,23 @@ impl KiteServerCarrier {
 
     pub fn drain(&self, deadline_ms: u32) {
         let _ = self.cmd_tx.send(WriterCmd::SendDrain { deadline_ms });
+    }
+
+    /// Emit `CARRIER_DRAIN(deadline_ms)` on this server carrier (K4 kick/shutdown path).
+    pub fn send_drain(&self, deadline_ms: u32) {
+        self.drain(deadline_ms);
+    }
+
+    /// Emit a pre-signed 76-byte `PROFILE_PUSH` (`0x9`) frame on this server carrier (K9).
+    pub fn send_profile_push(&self, payload_76: [u8; PROFILE_PUSH_PAYLOAD_LEN]) {
+        let _ = self
+            .cmd_tx
+            .send(WriterCmd::SendProfilePush { payload: payload_76 });
+    }
+
+    /// Immediately terminate the server carrier writer task without emitting further frames.
+    pub fn abort(&self) {
+        let _ = self.cmd_tx.send(WriterCmd::FatalAbort);
     }
 }
 
@@ -996,6 +1075,7 @@ async fn run_carrier_reader(
     shared: Arc<Mutex<SharedCarrierState>>,
     cmd_tx: mpsc::UnboundedSender<WriterCmd>,
     incoming_tx: Option<mpsc::UnboundedSender<IncomingKiteStream>>,
+    on_profile_applied: Option<ProfileAppliedCallback>,
 ) {
     let mut reader = H2FrameReader::new(recv_stream);
     loop {
@@ -1102,11 +1182,15 @@ async fn run_carrier_reader(
                     ValidationAction::StreamCredit { stream_id, .. } => {
                         let _ = cmd_tx.send(WriterCmd::CreditUpdated { stream_id });
                     }
+                    ValidationAction::ProfileApplied(pp) => {
+                        if let Some(cb) = &on_profile_applied {
+                            cb(pp.profile_ver, pp.tier_id);
+                        }
+                    }
                     ValidationAction::SilentDrop
                     | ValidationAction::StreamData { .. }
                     | ValidationAction::StreamFin { .. }
-                    | ValidationAction::CarrierDrain { .. }
-                    | ValidationAction::ProfileApplied(_) => {}
+                    | ValidationAction::CarrierDrain { .. } => {}
                 }
             }
             Ok(None) => {
@@ -1597,6 +1681,12 @@ fn handle_writer_cmd(
             control_queue.push_back(QueuedControlFrame {
                 stream_id: 0,
                 frame: crate::frame::make_carrier_drain_frame(deadline_ms),
+            });
+        }
+        WriterCmd::SendProfilePush { payload } => {
+            control_queue.push_back(QueuedControlFrame {
+                stream_id: 0,
+                frame: make_profile_push_frame(payload),
             });
         }
         WriterCmd::PurgeStreamOnPeerRst { stream_id } => {

@@ -1,4 +1,4 @@
-//! Kite v1.0 pure-TCP HTTP/2 outbound handler for `clash-rs` (§1.2, P2-7).
+//! Kite v1.0 pure-TCP HTTP/2 outbound handler for `clash-rs` (§1.2, P2-7, K9).
 //!
 //! Hard client integration contracts:
 //! 1. Physical-connection-level `KiteCarrierPool`: `GET /v1/sync/session` and
@@ -9,26 +9,33 @@
 //!    REJECTED LOCALLY and NEVER dialed to the Kite server.
 //! 3. Pure TCP only: `support_udp() -> false`, `connect_datagram -> Err(Unsupported)`.
 //! 4. Explicit `rustls` `ring` provider + TLS 1.3 only + ALPN `["h2"]`.
+//! 5. Phase 2 `PROFILE_PUSH` (`0x9`): verifies Pure Ed25519 primary/backup public keys
+//!    and locally persists `persisted_ver` keyed by `authority_norm`.
 
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use erased_serde::Serialize as ErasedSerialize;
+use kite_core::crypto::normalize_authority;
 use kite_core::frame::TargetAddr;
-use kite_core::scheduler::TierManifest;
+use kite_core::scheduler::{TierManifest, baseline_tier_manifest_hash};
 use kite_core::transport::{
-    KiteClientCarrier, KiteClientConfig, KiteStream, build_client_tls_config,
+    KiteClientCarrier, KiteClientConfig, KiteStream, ProfileAppliedCallback,
+    build_client_tls_config,
 };
+use kite_core::validator::ProfileVerifyContext;
 use rustls::RootCertStore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
-use tracing::debug;
+use tracing::{debug, warn};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::app::dispatcher::{
@@ -91,6 +98,45 @@ impl ProxyStream for SyncKiteStream {}
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct ZeroizedSecret32(pub [u8; 32]);
 
+/// Load persisted `PROFILE_PUSH` version for `authority_norm` from local JSON state file.
+pub fn load_persisted_profile_ver(state_path: &Path, authority_norm: &str) -> u32 {
+    let Ok(raw) = std::fs::read_to_string(state_path) else {
+        return 0;
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, u32>>(&raw) else {
+        return 0;
+    };
+    map.get(authority_norm).copied().unwrap_or(0)
+}
+
+/// Atomically persist `PROFILE_PUSH` version for `authority_norm` into local JSON state file.
+pub fn save_persisted_profile_ver(
+    state_path: &Path,
+    authority_norm: &str,
+    ver: u32,
+) -> io::Result<()> {
+    let mut map: HashMap<String, u32> = std::fs::read_to_string(state_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let cur = map.get(authority_norm).copied().unwrap_or(0);
+    if ver <= cur {
+        return Ok(());
+    }
+    map.insert(authority_norm.to_string(), ver);
+
+    if let Some(parent) = state_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = state_path.with_extension("tmp");
+    let json = serde_json::to_vec_pretty(&map).map_err(io::Error::other)?;
+    std::fs::write(&tmp_path, json)?;
+    std::fs::rename(&tmp_path, state_path)?;
+    Ok(())
+}
+
 /// Options for the Kite v1.0 outbound handler.
 pub struct HandlerOptions {
     pub name: String,
@@ -105,12 +151,13 @@ pub struct HandlerOptions {
     pub user_secret: ZeroizedSecret32,
     pub shaping_enabled: bool,
     pub root_certs: RootCertStore,
+    /// Optional Pure Ed25519 `(primary, backup)` public keys for `PROFILE_PUSH` (`0x9`).
+    pub profile_public_keys: Option<([u8; 32], Option<[u8; 32]>)>,
+    /// Optional JSON file path for persisting `persisted_ver` per `authority_norm`.
+    pub profile_state_path: Option<PathBuf>,
 }
 
 /// Private per-handler physical-connection pool (`KiteCarrierPool`, §1.2 P2-7).
-/// Holds at most one active physical TLS 1.3 + H2 carrier at a time, automatically
-/// re-establishing on error so `GET /v1/sync/session` and `POST /v1/sync/channel`
-/// are ALWAYS bound to the exact same physical `TlsStream`.
 struct KiteCarrierPool {
     active: AsyncMutex<Option<KiteClientCarrier>>,
 }
@@ -125,6 +172,9 @@ impl KiteCarrierPool {
 
 pub struct Handler {
     opts: HandlerOptions,
+    authority_norm: String,
+    persisted_profile_ver: Arc<AtomicU32>,
+    profile_persist_lock: Arc<Mutex<()>>,
     tls_config: Arc<rustls::ClientConfig>,
     pool: KiteCarrierPool,
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
@@ -147,12 +197,69 @@ impl Handler {
     pub fn new(opts: HandlerOptions) -> Result<Self, crate::Error> {
         let tls_config = build_client_tls_config(opts.root_certs.clone())
             .map_err(|e| crate::Error::InvalidConfig(format!("kite TLS config error: {e}")))?;
+        let authority_norm = normalize_authority(&opts.authority)
+            .map_err(|e| crate::Error::InvalidConfig(format!("kite invalid authority: {e}")))?;
+
+        let initial_ver = opts
+            .profile_state_path
+            .as_deref()
+            .map(|p| load_persisted_profile_ver(p, &authority_norm))
+            .unwrap_or(0);
+
         Ok(Self {
             opts,
+            authority_norm,
+            persisted_profile_ver: Arc::new(AtomicU32::new(initial_ver)),
+            profile_persist_lock: Arc::new(Mutex::new(())),
             tls_config,
             pool: KiteCarrierPool::new(),
             connector: Default::default(),
         })
+    }
+
+    /// Build `ProfileVerifyContext` + persistence callback if `profile_public_keys` is configured (K9).
+    fn build_profile_verify_context(
+        &self,
+    ) -> (Option<ProfileVerifyContext>, Option<ProfileAppliedCallback>) {
+        let Some((primary_pub, backup_pub)) = self.opts.profile_public_keys else {
+            return (None, None);
+        };
+        let mut known_tiers = HashMap::new();
+        known_tiers.insert(1u16, baseline_tier_manifest_hash());
+
+        let persisted_ver = self.persisted_profile_ver.load(Ordering::Acquire);
+        let ctx = ProfileVerifyContext {
+            authority_norm: self.authority_norm.clone(),
+            primary_pub,
+            backup_pub,
+            known_tiers,
+            persisted_ver,
+            disabled: false,
+        };
+
+        let ver_atomic = Arc::clone(&self.persisted_profile_ver);
+        let lock = Arc::clone(&self.profile_persist_lock);
+        let state_path = self.opts.profile_state_path.clone();
+        let authority_norm = self.authority_norm.clone();
+        let cb: ProfileAppliedCallback = Arc::new(move |new_ver, _tier_id| {
+            let _g = lock.lock().unwrap();
+            let cur = ver_atomic.load(Ordering::Acquire);
+            if new_ver > cur {
+                ver_atomic.store(new_ver, Ordering::Release);
+                if let Some(path) = &state_path
+                    && let Err(e) = save_persisted_profile_ver(path, &authority_norm, new_ver)
+                {
+                    warn!(
+                        error = %e,
+                        authority = %authority_norm,
+                        ver = new_ver,
+                        "kite: failed to persist PROFILE_PUSH version"
+                    );
+                }
+            }
+        });
+
+        (Some(ctx), Some(cb))
     }
 
     /// Resolve `Session.destination` into `(TargetAddr, port)` enforcing P2-7:
@@ -194,7 +301,9 @@ impl Handler {
         connector: &dyn RemoteConnector,
     ) -> io::Result<KiteClientCarrier> {
         let mut guard = self.pool.active.lock().await;
-        if let Some(existing) = guard.as_ref() {
+        if let Some(existing) = guard.as_ref()
+            && !existing.is_closed()
+        {
             return Ok(existing.clone());
         }
 
@@ -208,7 +317,8 @@ impl Handler {
             )
             .await?;
 
-        let carrier = KiteClientCarrier::connect_over_stream(
+        let (profile_ctx, profile_cb) = self.build_profile_verify_context();
+        let carrier = KiteClientCarrier::connect_over_stream_with_profile_hook(
             raw_tcp,
             KiteClientConfig {
                 server_addr: format!("{}:{}", self.opts.server, self.opts.port),
@@ -221,8 +331,9 @@ impl Handler {
                 tls_config: Arc::clone(&self.tls_config),
                 manifest: TierManifest::baseline_v1(),
                 shaping_enabled: self.opts.shaping_enabled,
-                profile_ctx: None,
+                profile_ctx,
             },
+            profile_cb,
         )
         .await
         .map_err(|e| io::Error::other(format!("kite carrier connect failed: {e}")))?;
@@ -385,5 +496,63 @@ mod tests {
             .unwrap();
         assert_eq!(addr, TargetAddr::Fqdn("example.com".to_string()));
         assert_eq!(port, 443);
+    }
+
+    #[test]
+    fn test_profile_push_context_and_persisted_ver_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("kite_profile_state.json");
+
+        assert_eq!(
+            load_persisted_profile_ver(&state_file, "sync.example.com"),
+            0
+        );
+        save_persisted_profile_ver(&state_file, "sync.example.com", 3).unwrap();
+        assert_eq!(
+            load_persisted_profile_ver(&state_file, "sync.example.com"),
+            3
+        );
+        // Never rolls back to lower version
+        save_persisted_profile_ver(&state_file, "sync.example.com", 2).unwrap();
+        assert_eq!(
+            load_persisted_profile_ver(&state_file, "sync.example.com"),
+            3
+        );
+
+        let primary = [0xAAu8; 32];
+        let backup = [0xBBu8; 32];
+        let handler = Handler::new(HandlerOptions {
+            name: "kite-prof".to_string(),
+            common_opts: HandlerCommonOptions::default(),
+            server: "sync.example.com".to_string(),
+            port: 443,
+            sni: "sync.example.com".to_string(),
+            authority: "SYNC.EXAMPLE.COM:443".to_string(),
+            key_epoch: 1,
+            server_public_key: [0x11u8; 32],
+            user_id: [1, 2, 3, 4, 5, 6, 7, 8],
+            user_secret: ZeroizedSecret32([0x22u8; 32]),
+            shaping_enabled: true,
+            root_certs: RootCertStore::empty(),
+            profile_public_keys: Some((primary, Some(backup))),
+            profile_state_path: Some(state_file.clone()),
+        })
+        .unwrap();
+
+        let (ctx_opt, cb_opt) = handler.build_profile_verify_context();
+        let ctx = ctx_opt.expect("profile_ctx must be wired when profile_public_keys is set");
+        assert_eq!(ctx.authority_norm, "sync.example.com");
+        assert_eq!(ctx.primary_pub, primary);
+        assert_eq!(ctx.backup_pub, Some(backup));
+        assert_eq!(ctx.persisted_ver, 3);
+
+        // Callback advances both in-memory atomic and disk JSON file
+        cb_opt.unwrap()(5, 1);
+        assert_eq!(
+            load_persisted_profile_ver(&state_file, "sync.example.com"),
+            5
+        );
+        let (ctx2, _) = handler.build_profile_verify_context();
+        assert_eq!(ctx2.unwrap().persisted_ver, 5);
     }
 }

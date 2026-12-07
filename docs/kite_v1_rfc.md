@@ -106,6 +106,7 @@ kite-workspace/
 ### 3.4 伪首部规范化、通道认领与无分叉路由
 * 重复 `:authority`（或任何重复 H2 伪首部）按 RFC 9113 §8.1.1 由 `h2` 层判 malformed，双侧回 `RST_STREAM(PROTOCOL_ERROR)`；冲突 `Host` 或重复 `Authorization` 双侧应用层回 `400 Bad Request`；合法 `:authority` ASCII 小写、保留 IPv6 方括号、仅剥离末尾 `:443` 作为全局唯一 `authority_norm`。
 * 服务端连接私有状态（禁全局 Map）：`UNAUTH → AUTHED(UserID, Zeroizing<SessionToken_43B>) → CHANNEL_ACTIVE → CLOSED`。命中 `POST /v1/sync/channel` 后，在轮询 `recv_stream.data().await` 前立即 `respond.send_response(200, false)` 建立全双工流。
+  * **实现注记（运维登记表边界）**：服务端在连接完成认证并进入 `CHANNEL_ACTIVE` 后，可在进程内登记活跃载体的只读统计信息（连接 ID、用户名、来源 IP、活跃流数）与主动关闭句柄（供本地回环管理面统计与踢人），并在载体结束时立即注销；该登记表**绝不参与任何认证或会话认领判定**，认证状态严格保持为物理连接私有，不违反上述“禁全局 session map”约束。
 * 开/关两侧路由表完全相同；未命中 `GET`/`POST` **不剥离任何头**原样交同进程 `Cover`；统一日志组件双侧强制脱敏 `Authorization` 与 `Cookie`。
 
 ---

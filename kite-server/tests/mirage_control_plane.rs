@@ -1,0 +1,936 @@
+//! Mirage control plane (K1–K8) and Phase 2 `PROFILE_PUSH` (K9) integration test suite.
+//!
+//! Covers all 6 Phase 1 groups + Phase 2 K9:
+//! 1. K5: Loopback-only controller binding, constant-time Bearer 401/200, 443 Cover isolation
+//! 2. K1 + K4: Hot reload via `PUT /configs` (new user + new KeyEpoch works, removed user kicked
+//!    within < 1s with CARRIER_DRAIN, bad TOML / changed listen_addr returns 400 & retains old)
+//! 3. K2: 64 MiB download + upload (incl. InitialPayload) exact payload accounting & read-and-zero
+//! 4. K3 + K4: `/connections` (`metadata.inboundUser`, `metadata.sourceIP`) + `DELETE /connections/{id}`
+//! 5. K6: Mismatched cert/key reload rejected via `keys_match()`, old cert continues serving
+//! 6. K7: Systemd scope cgroup v2 path derivation & high-watermark trigger from `memory.current`
+//! 7. K9: End-to-end `PROFILE_PUSH` (server pushes pre-signed 76B 0x9, client verifies & persists)
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use arc_swap::ArcSwap;
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use rcgen::{CertificateParams, DnType, KeyPair};
+use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+
+use kite_core::credit::HighWatermarkState;
+use kite_core::crypto::{sign_profile_push, x25519_public_from_secret};
+use kite_core::frame::TargetAddr;
+use kite_core::scheduler::{TierManifest, baseline_tier_manifest_hash};
+use kite_core::transport::{
+    KiteClientCarrier, KiteClientConfig, build_client_tls_config, build_h2_client_builder,
+    build_server_tls_config, build_server_tls_config_with_resolver,
+};
+use kite_core::validator::ProfileVerifyContext;
+use kite_server::cert_reload::ReloadableCertResolver;
+use kite_server::cgroup::{memory_provider_for_config, parse_proc_self_cgroup_v2};
+use kite_server::config::{CredentialStore, ServerFileConfig, UserCredential};
+use kite_server::controller::{
+    ControllerSecret, ControllerState, bind_controller_listener, run_controller,
+};
+use kite_server::server::{KiteServerOptions, run_server};
+use kite_server::stats::{ConnectionsResponse, UserTrafficStats};
+
+/// Generate a self-signed cert+key pair returning both PEM strings and rustls DER/RootCertStore.
+fn generate_pem_cert(
+    cn: &str,
+) -> (
+    String,
+    String,
+    CertificateDer<'static>,
+    PrivateKeyDer<'static>,
+    RootCertStore,
+) {
+    let mut params = CertificateParams::new(vec![cn.to_string()]).unwrap();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, cn.to_string());
+    let kp = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&kp).unwrap();
+    let cert_pem = cert.pem();
+    let key_pem = kp.serialize_pem();
+    let cert_der = CertificateDer::from(cert.der().to_vec());
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(kp.serialize_der()));
+    let mut roots = RootCertStore::empty();
+    roots.add(cert_der.clone()).unwrap();
+    (cert_pem, key_pem, cert_der, key_der, roots)
+}
+
+/// Minimal HTTP/1.1 client for talking to the loopback controller.
+async fn http1_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: &[u8],
+) -> (u16, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("valid HTTP/1.1 response");
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let resp_body = raw[split + 4..].to_vec();
+    (status, resp_body)
+}
+
+#[tokio::test]
+async fn test_k5_controller_loopback_auth_and_443_isolation() {
+    // 1. Non-loopback controller address MUST be rejected at startup
+    let non_loopback: SocketAddr = "0.0.0.0:0".parse().unwrap();
+    assert!(
+        bind_controller_listener(non_loopback).await.is_err(),
+        "0.0.0.0 MUST be rejected by controller binder"
+    );
+    let public_ip: SocketAddr = "192.0.2.1:9090".parse().unwrap();
+    assert!(
+        bind_controller_listener(public_ip).await.is_err(),
+        "non-loopback IP MUST be rejected by controller binder"
+    );
+
+    // 2. Start loopback controller + public Kite H2 server separately
+    let (_, _, cert_der, key_der, roots) = generate_pem_cert("sync.example.com");
+    let srv_tls = build_server_tls_config(vec![cert_der], key_der).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+
+    let mut creds = CredentialStore::default();
+    creds.key_epochs.insert(1, [0x11u8; 32]);
+    let creds_swap = Arc::new(ArcSwap::from_pointee(creds));
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+    let srv_opts = KiteServerOptions::new_with_swap(srv_tls, Arc::clone(&creds_swap));
+    let stats = Arc::clone(&srv_opts.stats);
+    let profile_swap = Arc::clone(&srv_opts.profile_push_payload);
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    let ctrl_listener = bind_controller_listener("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ctrl_addr = ctrl_listener.local_addr().unwrap();
+    let ctrl_state = ControllerState {
+        secret: Arc::new(ControllerSecret("super-secret-token".to_string())),
+        config_path: Arc::new(Mutex::new(PathBuf::from("nonexistent.toml"))),
+        listen_addr: kite_addr.to_string(),
+        credentials: creds_swap,
+        profile_push_payload: profile_swap,
+        cert_resolver: None,
+        stats,
+    };
+    tokio::spawn(async move {
+        let _ = run_controller(ctrl_listener, ctrl_state).await;
+    });
+
+    // 3. Missing / wrong Bearer -> 401; valid Bearer -> 200
+    let (s_no_auth, _) = http1_request(ctrl_addr, "GET", "/version", None, &[]).await;
+    assert_eq!(s_no_auth, 401);
+    let (s_bad_auth, _) =
+        http1_request(ctrl_addr, "GET", "/version", Some("wrong-secret"), &[]).await;
+    assert_eq!(s_bad_auth, 401);
+
+    let (s_ok, body) =
+        http1_request(ctrl_addr, "GET", "/version", Some("super-secret-token"), &[]).await;
+    assert_eq!(s_ok, 200);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["protocol"], "kite");
+    assert_eq!(v["wire_version"], 1);
+
+    // 4. Probe public Kite 443 H2 server for controller endpoints -> MUST NOT exist (404 Cover)!
+    let tcp = TcpStream::connect(kite_addr).await.unwrap();
+    let tls_s = TlsConnector::from(cli_tls)
+        .connect(ServerName::try_from("sync.example.com").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut h2_cli, h2_conn) = build_h2_client_builder()
+        .handshake::<_, Bytes>(tls_s)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+
+    for (method, path) in [
+        (Method::GET, "/version"),
+        (Method::GET, "/user-stats"),
+        (Method::GET, "/connections"),
+        (Method::PUT, "/configs"),
+        (Method::DELETE, "/connections/kite-1"),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(format!("https://sync.example.com{path}"))
+            .header("authorization", "Bearer super-secret-token")
+            .body(())
+            .unwrap();
+        let (rf, _) = h2_cli.send_request(req, true).unwrap();
+        let resp = rf.await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "public 443 must NEVER expose controller route {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_k1_k4_hot_reload_users_key_epoch_and_removed_user_kick() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cert_path = tmp.path().join("cert.pem");
+    let key_path = tmp.path().join("key.pem");
+    let cfg_path = tmp.path().join("kite-server.toml");
+
+    let (cert_pem, key_pem, _, _, roots) = generate_pem_cert("sync.example.com");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+
+    let ep1_priv = [0x11u8; 32];
+    let ep1_pub = x25519_public_from_secret(&ep1_priv);
+    let ep2_priv = [0x22u8; 32];
+    let ep2_pub = x25519_public_from_secret(&ep2_priv);
+    let alice_uid = [0x01u8; 8];
+    let alice_sec = [0xAAu8; 32];
+    let bob_uid = [0x02u8; 8];
+    let bob_sec = [0xBBu8; 32];
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+
+    let write_toml = |listen: &str, include_alice: bool, include_bob: bool| {
+        let mut s = format!(
+            "listen_addr = \"{listen}\"\ncert_path = {:?}\nkey_path = {:?}\n",
+            cert_path, key_path
+        );
+        s.push_str(&format!(
+            "\n[[key_epochs]]\nepoch = 1\nprivate_key_hex = \"{}\"\n",
+            hex::encode(ep1_priv)
+        ));
+        if include_bob {
+            s.push_str(&format!(
+                "\n[[key_epochs]]\nepoch = 2\nprivate_key_hex = \"{}\"\n",
+                hex::encode(ep2_priv)
+            ));
+        }
+        if include_alice {
+            s.push_str(&format!(
+                "\n[[users]]\nname = \"alice\"\nuser_id_hex = \"{}\"\nsecret_hex = \"{}\"\n",
+                hex::encode(alice_uid),
+                hex::encode(alice_sec)
+            ));
+        }
+        if include_bob {
+            s.push_str(&format!(
+                "\n[[users]]\nname = \"bob\"\nuser_id_hex = \"{}\"\nsecret_hex = \"{}\"\n",
+                hex::encode(bob_uid),
+                hex::encode(bob_sec)
+            ));
+        }
+        std::fs::write(&cfg_path, s).unwrap();
+    };
+
+    write_toml(&kite_addr.to_string(), true, false);
+    let initial_cfg: ServerFileConfig =
+        toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let initial_creds = CredentialStore::from_config(&initial_cfg).unwrap();
+
+    let resolver =
+        ReloadableCertResolver::from_pem_files(cert_path.clone(), key_path.clone()).unwrap();
+    let srv_tls = build_server_tls_config_with_resolver(Arc::clone(&resolver) as _).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+
+    let creds_swap = Arc::new(ArcSwap::from_pointee(initial_creds));
+    let mut srv_opts = KiteServerOptions::new_with_swap(srv_tls, Arc::clone(&creds_swap));
+    srv_opts.allow_loopback_for_tests = true;
+    srv_opts.shaping_enabled = false;
+    let stats = Arc::clone(&srv_opts.stats);
+    let profile_swap = Arc::clone(&srv_opts.profile_push_payload);
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    let ctrl_listener = bind_controller_listener("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ctrl_addr = ctrl_listener.local_addr().unwrap();
+    let secret = "reload-secret";
+    let ctrl_state = ControllerState {
+        secret: Arc::new(ControllerSecret(secret.to_string())),
+        config_path: Arc::new(Mutex::new(cfg_path.clone())),
+        listen_addr: kite_addr.to_string(),
+        credentials: Arc::clone(&creds_swap),
+        profile_push_payload: profile_swap,
+        cert_resolver: Some(resolver),
+        stats: Arc::clone(&stats),
+    };
+    tokio::spawn(async move {
+        let _ = run_controller(ctrl_listener, ctrl_state).await;
+    });
+
+    // Alice connects before reload
+    let alice_carrier = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 1,
+        server_static_pub: ep1_pub,
+        user_id: alice_uid,
+        user_secret: alice_sec,
+        tls_config: Arc::clone(&cli_tls),
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await
+    .unwrap();
+
+    // Error case 1: listen_addr changed -> 400 and old config kept
+    write_toml("127.0.0.1:19999", true, true);
+    let (s_listen, _) = http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]).await;
+    assert_eq!(s_listen, 400);
+    assert!(!alice_carrier.is_closed());
+
+    // Error case 2: broken TOML -> 400 and old config kept
+    std::fs::write(&cfg_path, "not valid = [toml").unwrap();
+    let (s_bad, _) = http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]).await;
+    assert_eq!(s_bad, 400);
+    assert!(!alice_carrier.is_closed());
+
+    // Valid hot reload: remove alice, add bob on KeyEpoch 2
+    write_toml(&kite_addr.to_string(), false, true);
+    let t_reload = Instant::now();
+    let (s_reload, _) = http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]).await;
+    assert_eq!(s_reload, 204);
+
+    // Acceptance #3: deleted user alice MUST receive CARRIER_DRAIN and disconnect within < 1s!
+    let mut disconnected = false;
+    let mut saw_drain = false;
+    while t_reload.elapsed() < Duration::from_millis(950) {
+        if alice_carrier.drain_deadline().is_some() {
+            saw_drain = true;
+        }
+        if alice_carrier.is_closed() {
+            disconnected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(saw_drain, "kicked alice carrier MUST receive CARRIER_DRAIN");
+    assert!(
+        disconnected,
+        "deleted user alice MUST be disconnected within 1 second"
+    );
+
+    // Alice can no longer authenticate
+    let alice_retry = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 1,
+        server_static_pub: ep1_pub,
+        user_id: alice_uid,
+        user_secret: alice_sec,
+        tls_config: Arc::clone(&cli_tls),
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await;
+    assert!(alice_retry.is_err());
+
+    // Bob on new KeyEpoch 2 connects immediately!
+    let bob_carrier = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 2,
+        server_static_pub: ep2_pub,
+        user_id: bob_uid,
+        user_secret: bob_sec,
+        tls_config: cli_tls,
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await
+    .expect("new user bob on KeyEpoch 2 must connect after hot reload");
+    bob_carrier.drain(5_000);
+}
+
+#[tokio::test]
+async fn test_k2_per_user_64mib_download_and_initial_payload_upload_reset() {
+    let (_, _, cert_der, key_der, roots) = generate_pem_cert("sync.example.com");
+    let srv_tls = build_server_tls_config(vec![cert_der], key_der).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+
+    let srv_priv = [0x33u8; 32];
+    let srv_pub = x25519_public_from_secret(&srv_priv);
+    let uid = [0x09u8; 8];
+    let usec = [0x77u8; 32];
+
+    let mut creds = CredentialStore::default();
+    creds.key_epochs.insert(1, srv_priv);
+    creds.users.insert(
+        uid,
+        UserCredential {
+            name: "alice".to_string(),
+            secret: usec,
+        },
+    );
+    let creds_swap = Arc::new(ArcSwap::from_pointee(creds));
+
+    // Target TCP server: reads 5,120 B upload (1,024 B InitialPayload + 4,096 B),
+    // then streams exactly 64 MiB download.
+    const EXPECTED_UPLOAD: usize = 1024 + 4096;
+    const EXPECTED_DOWNLOAD: usize = 64 * 1024 * 1024;
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = target_listener.accept().await {
+            let mut up_buf = vec![0u8; EXPECTED_UPLOAD];
+            sock.read_exact(&mut up_buf).await.unwrap();
+            let chunk = vec![0x42u8; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < EXPECTED_DOWNLOAD {
+                let take = (EXPECTED_DOWNLOAD - sent).min(chunk.len());
+                sock.write_all(&chunk[..take]).await.unwrap();
+                sent += take;
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+    let mut srv_opts = KiteServerOptions::new_with_swap(srv_tls, Arc::clone(&creds_swap));
+    srv_opts.allow_loopback_for_tests = true;
+    // Keep shaping enabled so State B 16,375B padding/CHAFF runs on wire, proving stats exclude it!
+    srv_opts.shaping_enabled = true;
+    let stats = Arc::clone(&srv_opts.stats);
+    let profile_swap = Arc::clone(&srv_opts.profile_push_payload);
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    let ctrl_listener = bind_controller_listener("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ctrl_addr = ctrl_listener.local_addr().unwrap();
+    let secret = "stats-secret";
+    let ctrl_state = ControllerState {
+        secret: Arc::new(ControllerSecret(secret.to_string())),
+        config_path: Arc::new(Mutex::new(PathBuf::from("unused.toml"))),
+        listen_addr: kite_addr.to_string(),
+        credentials: creds_swap,
+        profile_push_payload: profile_swap,
+        cert_resolver: None,
+        stats,
+    };
+    tokio::spawn(async move {
+        let _ = run_controller(ctrl_listener, ctrl_state).await;
+    });
+
+    let carrier = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 1,
+        server_static_pub: srv_pub,
+        user_id: uid,
+        user_secret: usec,
+        tls_config: cli_tls,
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await
+    .unwrap();
+
+    let mut stream = carrier
+        .open_stream(
+            TargetAddr::Ipv4(Ipv4Addr::LOCALHOST),
+            target_addr.port(),
+            Bytes::from(vec![0x11u8; 1024]), // InitialPayload counted in upload!
+        )
+        .await
+        .unwrap();
+    stream.write_all(&vec![0x22u8; 4096]).await.unwrap();
+
+    let mut got = 0usize;
+    let mut rbuf = vec![0u8; 64 * 1024];
+    while got < EXPECTED_DOWNLOAD {
+        let n = stream.read(&mut rbuf).await.unwrap();
+        assert!(n > 0, "unexpected EOF at {got}/{EXPECTED_DOWNLOAD}");
+        got += n;
+    }
+    assert_eq!(got, EXPECTED_DOWNLOAD);
+
+    // Query GET /user-stats -> exact payload bytes (< 1% error; actually 0% error!)
+    let (status, body) = http1_request(ctrl_addr, "GET", "/user-stats", Some(secret), &[]).await;
+    assert_eq!(status, 200);
+    let map: BTreeMap<String, UserTrafficStats> = serde_json::from_slice(&body).unwrap();
+    let alice = map.get("alice").expect("alice entry in /user-stats");
+    assert_eq!(alice.upload, EXPECTED_UPLOAD as u64);
+    assert_eq!(alice.download, EXPECTED_DOWNLOAD as u64);
+
+    // Second GET /user-stats MUST be zeroed after read!
+    let (status2, body2) = http1_request(ctrl_addr, "GET", "/user-stats", Some(secret), &[]).await;
+    assert_eq!(status2, 200);
+    let map2: BTreeMap<String, UserTrafficStats> = serde_json::from_slice(&body2).unwrap();
+    assert!(map2.is_empty(), "counters must reset to 0 after read");
+}
+
+#[tokio::test]
+async fn test_k3_k4_connections_registry_and_delete_kick_sends_drain() {
+    let (_, _, cert_der, key_der, roots) = generate_pem_cert("sync.example.com");
+    let srv_tls = build_server_tls_config(vec![cert_der], key_der).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+
+    let srv_priv = [0x44u8; 32];
+    let srv_pub = x25519_public_from_secret(&srv_priv);
+    let uid = [0x05u8; 8];
+    let usec = [0x88u8; 32];
+
+    let mut creds = CredentialStore::default();
+    creds.key_epochs.insert(1, srv_priv);
+    creds.users.insert(
+        uid,
+        UserCredential {
+            name: "charlie".to_string(),
+            secret: usec,
+        },
+    );
+    let creds_swap = Arc::new(ArcSwap::from_pointee(creds));
+
+    let hold_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold_addr = hold_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = hold_listener.accept().await {
+            let mut b = [0u8; 16];
+            let _ = sock.read(&mut b).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+    let mut srv_opts = KiteServerOptions::new_with_swap(srv_tls, Arc::clone(&creds_swap));
+    srv_opts.allow_loopback_for_tests = true;
+    srv_opts.shaping_enabled = false;
+    let stats = Arc::clone(&srv_opts.stats);
+    let profile_swap = Arc::clone(&srv_opts.profile_push_payload);
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    let ctrl_listener = bind_controller_listener("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ctrl_addr = ctrl_listener.local_addr().unwrap();
+    let secret = "kick-secret";
+    let ctrl_state = ControllerState {
+        secret: Arc::new(ControllerSecret(secret.to_string())),
+        config_path: Arc::new(Mutex::new(PathBuf::from("unused.toml"))),
+        listen_addr: kite_addr.to_string(),
+        credentials: creds_swap,
+        profile_push_payload: profile_swap,
+        cert_resolver: None,
+        stats,
+    };
+    tokio::spawn(async move {
+        let _ = run_controller(ctrl_listener, ctrl_state).await;
+    });
+
+    let carrier = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 1,
+        server_static_pub: srv_pub,
+        user_id: uid,
+        user_secret: usec,
+        tls_config: cli_tls,
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await
+    .unwrap();
+
+    let _s = carrier
+        .open_stream(
+            TargetAddr::Ipv4(Ipv4Addr::LOCALHOST),
+            hold_addr.port(),
+            Bytes::from_static(b"hi"),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // GET /connections aligns metadata.inboundUser & metadata.sourceIP with mirage-rs
+    let (status, body) = http1_request(ctrl_addr, "GET", "/connections", Some(secret), &[]).await;
+    assert_eq!(status, 200);
+    let parsed: ConnectionsResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed.connections.len(), 1);
+    let c = &parsed.connections[0];
+    assert_eq!(c.metadata.inbound_user, "charlie");
+    assert_eq!(c.metadata.source_ip, "127.0.0.1");
+    assert_eq!(c.streams, 1);
+
+    // DELETE /connections/{id} -> sends CARRIER_DRAIN(1000ms) and tears down carrier < 1s
+    let del_path = format!("/connections/{}", c.id);
+    let t0 = Instant::now();
+    let (del_status, _) = http1_request(ctrl_addr, "DELETE", &del_path, Some(secret), &[]).await;
+    assert_eq!(del_status, 204);
+
+    let mut saw_drain = false;
+    let mut closed = false;
+    while t0.elapsed() < Duration::from_millis(950) {
+        if carrier.drain_deadline().is_some() {
+            saw_drain = true;
+        }
+        if carrier.is_closed() {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(saw_drain, "DELETE /connections/{{id}} MUST emit CARRIER_DRAIN");
+    assert!(closed, "kicked carrier MUST close within < 1s");
+
+    // Registry unregisters automatically on carrier exit
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (status2, body2) = http1_request(ctrl_addr, "GET", "/connections", Some(secret), &[]).await;
+    assert_eq!(status2, 200);
+    let parsed2: ConnectionsResponse = serde_json::from_slice(&body2).unwrap();
+    assert!(parsed2.connections.is_empty());
+
+    // Nonexistent connection returns 404
+    let (s404, _) =
+        http1_request(ctrl_addr, "DELETE", "/connections/kite-9999", Some(secret), &[]).await;
+    assert_eq!(s404, 404);
+}
+
+#[tokio::test]
+async fn test_k6_cert_mismatch_reload_retains_old_certificate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cert_path = tmp.path().join("fullchain.pem");
+    let key_path = tmp.path().join("privkey.pem");
+    let cfg_path = tmp.path().join("kite-server.toml");
+
+    let (cert_a_pem, key_a_pem, _, _, roots_a) = generate_pem_cert("sync.example.com");
+    let (cert_b_pem, key_b_pem, _, _, roots_b) = generate_pem_cert("sync.example.com");
+
+    std::fs::write(&cert_path, &cert_a_pem).unwrap();
+    std::fs::write(&key_path, &key_a_pem).unwrap();
+
+    let srv_priv = [0x55u8; 32];
+    let srv_pub = x25519_public_from_secret(&srv_priv);
+    let uid = [0x06u8; 8];
+    let usec = [0x99u8; 32];
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+
+    let toml_str = format!(
+        "listen_addr = \"{kite_addr}\"\ncert_path = {:?}\nkey_path = {:?}\n\n[[key_epochs]]\nepoch = 1\nprivate_key_hex = \"{}\"\n\n[[users]]\nname = \"u1\"\nuser_id_hex = \"{}\"\nsecret_hex = \"{}\"\n",
+        cert_path,
+        key_path,
+        hex::encode(srv_priv),
+        hex::encode(uid),
+        hex::encode(usec)
+    );
+    std::fs::write(&cfg_path, &toml_str).unwrap();
+
+    let resolver =
+        ReloadableCertResolver::from_pem_files(cert_path.clone(), key_path.clone()).unwrap();
+    let srv_tls = build_server_tls_config_with_resolver(Arc::clone(&resolver) as _).unwrap();
+
+    let file_cfg: ServerFileConfig = toml::from_str(&toml_str).unwrap();
+    let creds_swap = Arc::new(ArcSwap::from_pointee(
+        CredentialStore::from_config(&file_cfg).unwrap(),
+    ));
+    let srv_opts = KiteServerOptions::new_with_swap(srv_tls, Arc::clone(&creds_swap));
+    let stats = Arc::clone(&srv_opts.stats);
+    let profile_swap = Arc::clone(&srv_opts.profile_push_payload);
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    let ctrl_listener = bind_controller_listener("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ctrl_addr = ctrl_listener.local_addr().unwrap();
+    let secret = "cert-secret";
+    let ctrl_state = ControllerState {
+        secret: Arc::new(ControllerSecret(secret.to_string())),
+        config_path: Arc::new(Mutex::new(cfg_path)),
+        listen_addr: kite_addr.to_string(),
+        credentials: creds_swap,
+        profile_push_payload: profile_swap,
+        cert_resolver: Some(Arc::clone(&resolver)),
+        stats,
+    };
+    tokio::spawn(async move {
+        let _ = run_controller(ctrl_listener, ctrl_state).await;
+    });
+
+    // Replace ONLY private key with key_b (mismatched with cert_a!)
+    std::fs::write(&key_path, &key_b_pem).unwrap();
+    assert!(
+        resolver.reload().is_err(),
+        "mismatched cert/key MUST fail reload via keys_match()"
+    );
+    let (s_bad, _) = http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]).await;
+    assert_eq!(s_bad, 400, "PUT /configs MUST return 400 on cert/key mismatch");
+
+    // Old cert A MUST still work seamlessly!
+    let c_a = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 1,
+        server_static_pub: srv_pub,
+        user_id: uid,
+        user_secret: usec,
+        tls_config: build_client_tls_config(roots_a).unwrap(),
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await
+    .expect("server MUST keep serving valid cert A after mismatch failure");
+    c_a.drain(5_000);
+
+    // Now write matching cert_b -> PUT /configs succeeds and clients trusting cert B connect!
+    std::fs::write(&cert_path, &cert_b_pem).unwrap();
+    let (s_good, _) = http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]).await;
+    assert_eq!(s_good, 204);
+
+    let c_b = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 1,
+        server_static_pub: srv_pub,
+        user_id: uid,
+        user_secret: usec,
+        tls_config: build_client_tls_config(roots_b).unwrap(),
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await
+    .expect("server MUST serve cert B after valid reload");
+    c_b.drain(5_000);
+}
+
+#[test]
+fn test_k7_cgroup_v2_systemd_scope_derivation_and_high_watermark() {
+    assert_eq!(
+        parse_proc_self_cgroup_v2("0::/system.slice/kite-server.service\n"),
+        Some(PathBuf::from(
+            "/sys/fs/cgroup/system.slice/kite-server.service/memory.current"
+        ))
+    );
+    assert_eq!(
+        parse_proc_self_cgroup_v2("12:memory:/legacy\n0::/user.slice/user-0.slice/session-1.scope\n"),
+        Some(PathBuf::from(
+            "/sys/fs/cgroup/user.slice/user-0.slice/session-1.scope/memory.current"
+        ))
+    );
+    assert_eq!(
+        parse_proc_self_cgroup_v2("0::/\n"),
+        Some(PathBuf::from("/sys/fs/cgroup/memory.current"))
+    );
+    assert_eq!(parse_proc_self_cgroup_v2("1:cpu:/only-v1\n"), None);
+
+    // Simulated systemd scope memory.current reading > 550 MiB enters high-watermark
+    let tmp = tempfile::tempdir().unwrap();
+    let mem_file = tmp.path().join("memory.current");
+    std::fs::write(&mem_file, "600000000\n").unwrap();
+    let provider = memory_provider_for_config(Some(&mem_file));
+    let reading = provider();
+    assert_eq!(reading, 600_000_000);
+
+    let mut wm = HighWatermarkState::new();
+    assert!(wm.update(reading), "600 MB > 550 MiB MUST trigger high-watermark");
+}
+
+#[tokio::test]
+async fn test_k9_profile_push_end_to_end_server_push_and_client_verify_persist() {
+    let (_, _, cert_der, key_der, roots) = generate_pem_cert("sync.example.com");
+    let srv_tls = build_server_tls_config(vec![cert_der], key_der).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+
+    let srv_priv = [0x66u8; 32];
+    let srv_pub = x25519_public_from_secret(&srv_priv);
+    let uid = [0x07u8; 8];
+    let usec = [0xCCu8; 32];
+
+    let mut creds = CredentialStore::default();
+    creds.key_epochs.insert(1, srv_priv);
+    creds.users.insert(
+        uid,
+        UserCredential {
+            name: "prof-user".to_string(),
+            secret: usec,
+        },
+    );
+
+    // Panel pre-signs a 76B PROFILE_PUSH (ProfileVer=2, TierID=1); server NEVER holds Ed25519 privkey!
+    let ed_seed = [0x88u8; 32];
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let manifest_hash = baseline_tier_manifest_hash();
+    let (ed_pub, _sig, payload_76) = sign_profile_push(
+        &ed_seed,
+        2,
+        now_unix,
+        1,
+        "sync.example.com",
+        &manifest_hash,
+    );
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+    let srv_opts = KiteServerOptions::new(srv_tls, Arc::new(creds));
+    srv_opts.profile_push_payload.store(Arc::new(Some(payload_76)));
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    let mut known_tiers = HashMap::new();
+    known_tiers.insert(1u16, manifest_hash);
+    let observed_ver = Arc::new(AtomicU32::new(1));
+    let observed_cb = Arc::clone(&observed_ver);
+
+    let carrier = KiteClientCarrier::connect_with_profile_hook(
+        KiteClientConfig {
+            server_addr: kite_addr.to_string(),
+            server_name: "sync.example.com".to_string(),
+            authority: "SYNC.EXAMPLE.COM:443".to_string(),
+            key_epoch: 1,
+            server_static_pub: srv_pub,
+            user_id: uid,
+            user_secret: usec,
+            tls_config: cli_tls,
+            manifest: TierManifest::baseline_v1(),
+            shaping_enabled: false,
+            profile_ctx: Some(ProfileVerifyContext {
+                authority_norm: "sync.example.com".to_string(),
+                primary_pub: ed_pub,
+                backup_pub: None,
+                known_tiers,
+                persisted_ver: 1,
+                disabled: false,
+            }),
+        },
+        Some(Arc::new(move |new_ver, tier_id| {
+            assert_eq!(tier_id, 1);
+            observed_cb.store(new_ver, Ordering::Release);
+        })),
+    )
+    .await
+    .unwrap();
+
+    // Wait briefly for the 0x9 PROFILE_PUSH frame pushed right after carrier setup
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(2) {
+        if observed_ver.load(Ordering::Acquire) == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        observed_ver.load(Ordering::Acquire),
+        2,
+        "client persistence hook MUST receive verified ProfileVer=2"
+    );
+    assert_eq!(carrier.persisted_profile_ver(), Some(2));
+    assert!(!carrier.is_closed());
+}
+
+#[test]
+fn test_k8_cli_check_valid_and_invalid_configs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cert_path = tmp.path().join("cert.pem");
+    let key_path = tmp.path().join("key.pem");
+    let cfg_path = tmp.path().join("kite-server.toml");
+
+    let (cert_a, key_a, _, _, _) = generate_pem_cert("sync.example.com");
+    let (_, key_b, _, _, _) = generate_pem_cert("sync.example.com");
+    std::fs::write(&cert_path, &cert_a).unwrap();
+    std::fs::write(&key_path, &key_a).unwrap();
+
+    let toml_str = format!(
+        "listen_addr = \"127.0.0.1:443\"\ncert_path = {:?}\nkey_path = {:?}\n\n[[key_epochs]]\nepoch = 1\nprivate_key_hex = \"101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f\"\n\n[[users]]\nuser_id_hex = \"0102030405060708\"\nsecret_hex = \"505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f\"\n",
+        cert_path, key_path
+    );
+    std::fs::write(&cfg_path, &toml_str).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_kite-server");
+    let out_ok = std::process::Command::new(bin)
+        .arg("--check")
+        .arg(&cfg_path)
+        .output()
+        .expect("run kite-server --check");
+    assert!(
+        out_ok.status.success(),
+        "--check should succeed on valid config: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+
+    // Mismatched key MUST fail --check
+    std::fs::write(&key_path, &key_b).unwrap();
+    let out_bad = std::process::Command::new(bin)
+        .arg("--check")
+        .arg(&cfg_path)
+        .output()
+        .expect("run kite-server --check mismatched");
+    assert!(
+        !out_bad.status.success(),
+        "--check MUST fail on mismatched cert/key"
+    );
+}

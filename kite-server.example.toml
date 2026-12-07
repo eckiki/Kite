@@ -6,11 +6,20 @@ cert_path = "/etc/kite/fullchain.pem"
 key_path = "/etc/kite/privkey.pem"
 cert_reload_secs = 300
 
+# Optional explicit cgroup v2 memory.current path (K7).
+# When omitted on Linux, automatically derived from /proc/self/cgroup.
+# memory_cgroup_path = "/sys/fs/cgroup/system.slice/kite-server.service/memory.current"
+
 # Set kite_enabled = false for T7-OFF (Cover-only equivalence baseline)
 kite_enabled = true
 # Set shaping_enabled = false for Ablation-OFF baseline
 shaping_enabled = true
 connect_timeout_ms = 10000
+
+# Optional pre-signed 76-byte PROFILE_PUSH payload pushed after carrier setup (K9).
+# kite-server never holds an Ed25519 private key.
+# [profile_push]
+# payload_hex = "000000016933c34000020001c811dcade2cf3558fed2b70659e898e18d92487e63e2430552e5133a880ffdbdd4dba12247c9dfd7022ce649b987947f7f49d764d5c58c832447a29c8f570f03"
 
 [[key_epochs]]
 epoch = 1
@@ -18,6 +27,8 @@ epoch = 1
 private_key_hex = "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
 
 [[users]]
+# Logical user name for /user-stats, /connections, and kick (defaults to user_id_hex if omitted)
+name = "alice"
 # 8-byte UserID (16 hex chars) + 32-byte UserSecret (64 hex chars)
 user_id_hex = "0102030405060708"
 secret_hex = "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f"

@@ -1,15 +1,22 @@
-//! `kite-server` single-binary entrypoint (1C1G, zero DB, DNS-01 cert hot-reload).
+//! `kite-server` single-binary entrypoint (1C1G, zero DB, DNS-01 cert hot-reload,
+//! optional loopback-only Mirage controller, `--check` config validator).
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
 use kite_core::transport::build_server_tls_config_with_resolver;
-use kite_server::cert_reload::ReloadableCertResolver;
-use kite_server::config::{CredentialStore, ServerFileConfig};
+use kite_server::cert_reload::{ReloadableCertResolver, load_certified_key_from_pem};
+use kite_server::cgroup::memory_provider_for_config;
+use kite_server::config::{CredentialStore, ServerFileConfig, parse_profile_push_payload};
+use kite_server::controller::{
+    ControllerSecret, ControllerState, bind_controller_listener, run_controller,
+};
 use kite_server::server::{KiteServerOptions, run_server};
 
 // P2-2: Lock jemalloc with background page decay/purge on Linux so cgroup memory.current
@@ -17,6 +24,54 @@ use kite_server::server::{KiteServerOptions, run_server};
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL_ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+struct CliArgs {
+    config_path: PathBuf,
+    controller_addr: Option<SocketAddr>,
+    check_only: bool,
+}
+
+fn parse_cli_args() -> Result<CliArgs, String> {
+    let mut args = std::env::args().skip(1);
+    let mut config_path: Option<PathBuf> = None;
+    let mut controller_addr: Option<SocketAddr> = None;
+    let mut check_only = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            "--controller" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--controller requires an <ip:port> argument".to_string())?;
+                let addr: SocketAddr = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --controller address `{raw}`: {e}"))?;
+                controller_addr = Some(addr);
+            }
+            "--config" | "-c" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| format!("{arg} requires a config file path"))?;
+                config_path = Some(PathBuf::from(raw));
+            }
+            other if !other.starts_with('-') => {
+                if config_path.is_none() {
+                    config_path = Some(PathBuf::from(other));
+                } else {
+                    return Err(format!("unexpected argument `{other}`"));
+                }
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+
+    Ok(CliArgs {
+        config_path: config_path.unwrap_or_else(|| PathBuf::from("kite-server.toml")),
+        controller_addr,
+        check_only,
+    })
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -26,15 +81,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let cfg_path = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("kite-server.toml"));
+    let cli = parse_cli_args().map_err(|e| format!("CLI error: {e}"))?;
 
-    let raw = std::fs::read_to_string(&cfg_path)
-        .map_err(|e| format!("failed to read config {}: {e}", cfg_path.display()))?;
+    let raw = std::fs::read_to_string(&cli.config_path)
+        .map_err(|e| format!("failed to read config {}: {e}", cli.config_path.display()))?;
     let file_cfg: ServerFileConfig = toml::from_str(&raw)?;
-    let creds = Arc::new(CredentialStore::from_config(&file_cfg)?);
+    let creds = CredentialStore::from_config(&file_cfg)?;
+    let profile_push = parse_profile_push_payload(&file_cfg)?;
+
+    // Validate listen_addr syntax and cert/key pair match (K6 + K8)
+    let _parsed_listen: SocketAddr = file_cfg
+        .listen_addr
+        .parse()
+        .map_err(|e| format!("invalid listen_addr `{}`: {e}", file_cfg.listen_addr))?;
+    load_certified_key_from_pem(&file_cfg.cert_path, &file_cfg.key_path)?;
+
+    // K8: --check validates config, keys, profile_push, and cert/key match then exits 0
+    if cli.check_only {
+        tracing::info!(
+            config = %cli.config_path.display(),
+            users = creds.users.len(),
+            key_epochs = creds.key_epochs.len(),
+            has_profile_push = profile_push.is_some(),
+            "configuration check passed"
+        );
+        return Ok(());
+    }
+
+    // K5: If --controller is enabled, enforce loopback + KITE_CONTROLLER_SECRET BEFORE starting public listener
+    let controller_listener = if let Some(ctrl_addr) = cli.controller_addr {
+        let secret = std::env::var("KITE_CONTROLLER_SECRET").unwrap_or_default();
+        if secret.is_empty() {
+            return Err(
+                "KITE_CONTROLLER_SECRET must be set and non-empty when --controller is enabled"
+                    .into(),
+            );
+        }
+        let l = bind_controller_listener(ctrl_addr).await?;
+        Some((l, ControllerSecret(secret)))
+    } else {
+        None
+    };
 
     // Out-of-process DNS-01 certificate hot-reloader (NO rustls-acme TLS-ALPN-01!)
     let resolver =
@@ -48,18 +135,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             interval.tick().await;
             if let Err(e) = reload_handle.reload() {
-                tracing::warn!(error = %e, "failed to reload DNS-01 TLS certificate");
+                tracing::warn!(
+                    error = %e,
+                    "failed to reload DNS-01 TLS certificate; keeping previous valid certificate"
+                );
             } else {
                 tracing::info!("reloaded DNS-01 TLS certificate");
             }
         }
     });
 
-    let tls_config = build_server_tls_config_with_resolver(resolver)?;
-    let mut opts = KiteServerOptions::new(tls_config, creds);
+    let tls_config = build_server_tls_config_with_resolver(Arc::clone(&resolver) as _)?;
+    let creds_swap = Arc::new(ArcSwap::from_pointee(creds));
+    let mut opts = KiteServerOptions::new_with_swap(tls_config, Arc::clone(&creds_swap));
+    opts.profile_push_payload.store(Arc::new(profile_push));
     opts.kite_enabled = file_cfg.kite_enabled;
     opts.shaping_enabled = file_cfg.shaping_enabled;
     opts.connect_timeout = Duration::from_millis(file_cfg.connect_timeout_ms);
+    opts.memory_provider = memory_provider_for_config(file_cfg.memory_cgroup_path.as_deref());
+
+    if let Some((ctrl_listener, ctrl_secret)) = controller_listener {
+        let ctrl_local = ctrl_listener.local_addr()?;
+        let ctrl_state = ControllerState {
+            secret: Arc::new(ctrl_secret),
+            config_path: Arc::new(Mutex::new(cli.config_path.clone())),
+            listen_addr: file_cfg.listen_addr.clone(),
+            credentials: Arc::clone(&creds_swap),
+            profile_push_payload: Arc::clone(&opts.profile_push_payload),
+            cert_resolver: Some(Arc::clone(&resolver)),
+            stats: Arc::clone(&opts.stats),
+        };
+        tracing::info!(controller = %ctrl_local, "kite-server loopback controller listening");
+        tokio::spawn(async move {
+            if let Err(e) = run_controller(ctrl_listener, ctrl_state).await {
+                tracing::error!(error = %e, "controller loop exited");
+            }
+        });
+    }
 
     let listener = TcpListener::bind(&file_cfg.listen_addr).await?;
     tracing::info!(
