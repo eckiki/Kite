@@ -45,6 +45,9 @@ pub const MAX_VALID_STREAM_ID: u32 = 0xFFFF_FFFD;
 /// Maximum legal `StreamSeq` (`0xFFFF_FFFE`).
 pub const MAX_VALID_STREAM_SEQ: u32 = 0xFFFF_FFFE;
 
+/// Default hard cap on concurrent active logical streams per server carrier (P0-B).
+pub const DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER: usize = 128;
+
 /// `PROFILE_PUSH` `IssuedAt` lower bound window (30 days in seconds).
 pub const PROFILE_MAX_PAST_SECS: u64 = 30 * 24 * 3600;
 
@@ -196,10 +199,16 @@ pub struct CarrierValidator {
     pub profile_ctx: Option<ProfileVerifyContext>,
     /// True once `expected_next_odd` has passed `0xFFFF_FFFD` (must drain and open new carrier).
     pub stream_id_exhausted: bool,
+    /// Hard upper bound on concurrent active streams accepted on this carrier (P0-B).
+    pub max_active_streams: usize,
 }
 
 impl CarrierValidator {
     pub fn new(role: EndpointRole, profile_ctx: Option<ProfileVerifyContext>) -> Self {
+        let max_active_streams = match role {
+            EndpointRole::Server => DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
+            EndpointRole::Client => usize::MAX,
+        };
         Self {
             role,
             max_seen: 0,
@@ -208,7 +217,13 @@ impl CarrierValidator {
             drain_deadline: None,
             profile_ctx,
             stream_id_exhausted: false,
+            max_active_streams,
         }
+    }
+
+    /// Override the concurrent active stream limit for this carrier (P0-B).
+    pub fn set_max_active_streams(&mut self, max: usize) {
+        self.max_active_streams = max;
     }
 
     /// Client-side irrevocable StreamID claim right before encoding a complete `STREAM_OPEN` header (§5.2).
@@ -461,6 +476,14 @@ impl CarrierValidator {
                 }
                 Err(e) => return ValidationAction::ConnectionFatal(e.to_string()),
             };
+
+            // P0-B: Enforce per-carrier concurrent active stream cap (Step 4 Refused, max_seen already advanced)
+            if self.active_streams.len() >= self.max_active_streams {
+                return ValidationAction::StreamRst {
+                    stream_id: sid,
+                    err_code: ErrCode::Refused,
+                };
+            }
 
             let mut st = ActiveStreamState::new_server(sid, now);
             if !open.initial_payload.is_empty() {

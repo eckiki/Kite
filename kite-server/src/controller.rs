@@ -14,6 +14,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,6 +58,9 @@ pub struct ControllerState {
     pub reload_lock: Arc<Mutex<()>>,
     pub credentials: Arc<ArcSwap<CredentialStore>>,
     pub profile_push_payload: Arc<ArcSwap<Option<[u8; PROFILE_PUSH_PAYLOAD_LEN]>>>,
+    /// P2-8: Highest `ProfileVer` ever accepted during this process lifetime so disabling and
+    /// later re-enabling `[profile_push]` cannot bypass monotonic version enforcement.
+    pub max_seen_profile_ver: Arc<AtomicU32>,
     pub cert_resolver: Option<Arc<ReloadableCertResolver>>,
     pub stats: Arc<StatsAndRegistry>,
 }
@@ -384,16 +388,20 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
     let new_creds = CredentialStore::from_config(&new_cfg)?;
     let new_profile = parse_profile_push_payload(&new_cfg)?;
 
-    // P2-8: Enforce monotonic ProfileVer (`new_ver >= old_ver`) on hot reload
-    if let (Some(old_p), Some(new_p)) = (
-        **state.profile_push_payload.load(),
-        new_profile,
-    ) {
-        let old_ver = profile_push_version(&old_p);
+    // P2-8: Enforce monotonic ProfileVer (`new_ver >= max_seen_profile_ver`) across reloads,
+    // even if `[profile_push]` was temporarily disabled (`None`) and later re-enabled!
+    let active_ver = (**state.profile_push_payload.load())
+        .map(|p| profile_push_version(&p))
+        .unwrap_or(0);
+    let min_allowed_ver = state
+        .max_seen_profile_ver
+        .load(Ordering::Acquire)
+        .max(active_ver);
+    if let Some(new_p) = new_profile {
         let new_ver = profile_push_version(&new_p);
-        if new_ver < old_ver {
+        if new_ver < min_allowed_ver {
             return Err(format!(
-                "profile_push version rollback rejected ({new_ver} < {old_ver})"
+                "profile_push version rollback rejected ({new_ver} < {min_allowed_ver})"
             ));
         }
     }
@@ -413,6 +421,11 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
     // Atomically commit new credentials and profile_push
     state.credentials.store(Arc::new(new_creds));
     state.profile_push_payload.store(Arc::new(new_profile));
+    if let Some(new_p) = new_profile {
+        state
+            .max_seen_profile_ver
+            .fetch_max(profile_push_version(&new_p), Ordering::AcqRel);
+    }
 
     let mut kicked = 0usize;
     for revoked in &revoked_users {

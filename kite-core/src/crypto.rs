@@ -352,7 +352,7 @@ pub fn seal_auth_token_deterministic(
     info_srv_mac.extend_from_slice(INFO_SRV_MAC);
     info_srv_mac.push(key_epoch);
     let k_srv_v = Zeroizing::new(hkdf_expand(&prk_auth, &info_srv_mac, 32));
-    let mut k_srv = [0u8; 32];
+    let mut k_srv = Zeroizing::new([0u8; 32]);
     k_srv.copy_from_slice(&k_srv_v);
 
     let mut plaintext = [0u8; 7];
@@ -390,7 +390,7 @@ pub fn seal_auth_token_deterministic(
     Ok(SealedAuth {
         raw_token,
         auth_token_123,
-        k_srv: SecretBytes32(k_srv),
+        k_srv: SecretBytes32(*k_srv),
         aad_common,
     })
 }
@@ -470,7 +470,22 @@ where
     let nonce_auth = &raw[57..69];
     let auth_body = &raw[69..92];
 
-    let mut srv_priv = lookup_server_priv(key_epoch).ok_or(CryptoError::UnknownKeyEpoch)?;
+    let mut srv_priv = match lookup_server_priv(key_epoch) {
+        Some(k) => k,
+        None => {
+            // P1-e: Perform the same dummy X25519 + HKDF work as T7-OFF on unknown KeyEpoch
+            // so Kite-ON and T7-OFF execute matched cryptographic paths for unknown epochs.
+            let dummy_priv = [0x42u8; 32];
+            if let Ok(ss) = x25519_checked(&dummy_priv, &ek_pub) {
+                let mut salt_loc = Vec::with_capacity(64);
+                salt_loc.extend_from_slice(tls_binding);
+                salt_loc.extend_from_slice(&ek_pub);
+                let prk = Zeroizing::new(hkdf_extract(&salt_loc, &ss.0));
+                std::hint::black_box(&*prk);
+            }
+            return Err(CryptoError::UnknownKeyEpoch);
+        }
+    };
     let kem_ss = x25519_checked(&srv_priv, &ek_pub);
     srv_priv.zeroize();
     let kem_ss = kem_ss?;
@@ -531,7 +546,7 @@ where
     info_srv_mac.extend_from_slice(INFO_SRV_MAC);
     info_srv_mac.push(key_epoch);
     let k_srv_v = Zeroizing::new(hkdf_expand(&prk_auth, &info_srv_mac, 32));
-    let mut k_srv = [0u8; 32];
+    let mut k_srv = Zeroizing::new([0u8; 32]);
     k_srv.copy_from_slice(&k_srv_v);
 
     let mut aad_auth = Vec::with_capacity(aad_common.len() + 1 + enc_user_id.len());
@@ -574,7 +589,7 @@ where
         user_id,
         key_epoch,
         timestamp,
-        k_srv: SecretBytes32(k_srv),
+        k_srv: SecretBytes32(*k_srv),
         aad_common,
     })
 }

@@ -10,6 +10,7 @@
 //!   triggers cross-connection `STREAM_RST(MemEvict)` / high-watermark exit re-evaluation (P0-2).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -109,23 +110,40 @@ pub fn resolve_memory_cgroup_path(explicit: Option<&Path>) -> Option<PathBuf> {
         .flatten()
 }
 
+/// Read current memory usage in bytes from a resolved `memory.current` path,
+/// returning `None` on transient sysfs read or parse errors (P2-12).
+pub fn read_memory_current_opt(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
 /// Read current memory usage in bytes from a resolved `memory.current` path.
 pub fn read_memory_current_from_path(path: &Path) -> u64 {
-    if let Ok(s) = std::fs::read_to_string(path) {
-        if let Ok(v) = s.trim().parse::<u64>() {
-            return v;
-        }
-    }
-    0
+    read_memory_current_opt(path).unwrap_or(0)
+}
+
+/// Build a resilient memory reader closure for an already-resolved cgroup path that retains
+/// the last valid non-zero sample on transient sysfs read failures (P2-12).
+pub fn memory_provider_for_resolved(
+    resolved: Option<PathBuf>,
+) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+    let last_valid = AtomicU64::new(0);
+    Arc::new(move || match &resolved {
+        Some(p) => match read_memory_current_opt(p) {
+            Some(v) => {
+                last_valid.store(v, Ordering::Relaxed);
+                v
+            }
+            None => last_valid.load(Ordering::Relaxed),
+        },
+        None => 0,
+    })
 }
 
 /// Build a memory reader closure backed by explicit or auto-derived cgroup v2 path.
 pub fn memory_provider_for_config(explicit: Option<&Path>) -> Arc<dyn Fn() -> u64 + Send + Sync> {
-    let resolved = resolve_memory_cgroup_path(explicit);
-    Arc::new(move || match &resolved {
-        Some(p) => read_memory_current_from_path(p),
-        None => 0,
-    })
+    memory_provider_for_resolved(resolve_memory_cgroup_path(explicit))
 }
 
 /// Default production memory reader closure.

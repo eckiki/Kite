@@ -504,6 +504,141 @@ async fn t1_2_state_b_16375_full_frame_with_small_window_zero_window_and_interle
 }
 
 #[tokio::test]
+async fn t1_2_end_to_end_state_b_real_carrier_bulk_data() {
+    // T1-2 gap closure: real KiteClientCarrier <-> KiteServerCarrier with shaping_enabled = true,
+    // streaming 256 KiB of real application payload and verifying State B business H2 DATA frames
+    // on the wire are EXACTLY 16,375 B!
+    use kite_core::credit::GlobalCreditBudget;
+    use kite_core::transport::{ConnectionAbortHandle, KiteServerCarrier};
+
+    let (cli_io, srv_io) = tokio::io::duplex(512 * 1024);
+    let (tapped_cli, cli_tx_log, _) = WireTapIo::new(cli_io);
+    let (counting_cli, cli_cnt) = CountingIo::new(tapped_cli);
+    let (counting_srv, srv_cnt) = CountingIo::new(srv_io);
+    let (cli_abort, cli_abort_rx) = ConnectionAbortHandle::new();
+    let (srv_abort, srv_abort_rx) = ConnectionAbortHandle::new();
+
+    let (srv_ready_tx, srv_ready_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut h2_srv = build_h2_server_builder()
+            .handshake::<_, Bytes>(counting_srv)
+            .await
+            .unwrap();
+        let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
+        let send_s = respond.send_response(Response::new(()), false).unwrap();
+        let recv_s = req.into_body();
+        let _ = srv_ready_tx.send((send_s, recv_s));
+        tokio::select! {
+            biased;
+            _ = srv_abort_rx => {}
+            _ = async { while h2_srv.accept().await.is_some() {} } => {}
+        }
+    });
+
+    let (mut h2_cli, h2_conn) = build_h2_client_builder()
+        .handshake::<_, Bytes>(counting_cli)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = cli_abort_rx => {}
+            _ = h2_conn => {}
+        }
+    });
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("https://sync.example.com/v1/sync/channel")
+        .body(())
+        .unwrap();
+    let (resp_fut, cli_send) = h2_cli.send_request(req, false).unwrap();
+    let cli_recv = resp_fut.await.unwrap().into_body();
+    let (srv_send, srv_recv) = srv_ready_rx.await.unwrap();
+
+    let cli_carrier = KiteClientCarrier::from_h2_channel_streams(
+        h2_cli,
+        cli_send,
+        cli_recv,
+        cli_cnt,
+        cli_abort,
+        TierManifest::baseline_v1(),
+        true,
+        None,
+        None,
+        Some(42),
+    );
+    let (_srv_carrier, mut inc_rx) = KiteServerCarrier::spawn_with_budget(
+        srv_send,
+        srv_recv,
+        srv_cnt,
+        srv_abort,
+        TierManifest::baseline_v1(),
+        true,
+        GlobalCreditBudget::new(),
+        Some(42),
+    );
+
+    let mut cli_s = cli_carrier
+        .open_stream(
+            TargetAddr::Ipv4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            443,
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+    let mut srv_inc = inc_rx.recv().await.unwrap();
+
+    // Let State A complete and return to State C before starting bulk State B transfer
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    cli_tx_log.lock().unwrap().clear();
+
+    // Stream 256 KiB of bulk application data -> enters State B!
+    let bulk_len = 256 * 1024usize;
+    let payload = vec![0x5Au8; bulk_len];
+    let reader_task = tokio::spawn(async move {
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 32 * 1024];
+        while got < bulk_len {
+            let n = srv_inc.stream.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            assert!(buf[..n].iter().all(|&b| b == 0x5A));
+            got += n;
+        }
+        (got, srv_inc)
+    });
+    cli_s.write_all(&payload).await.unwrap();
+    cli_s.flush().await.unwrap();
+    let (got, _held_srv_inc) = tokio::time::timeout(Duration::from_secs(5), reader_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, bulk_len);
+
+    // Inspect captured bulk-phase H2 DATA frames
+    let raw_frames = parse_h2_frames(&cli_tx_log.lock().unwrap(), false);
+    let mut full_state_b_frames = 0usize;
+    for (ftype, _flags, sid, data) in raw_frames {
+        if ftype != 0x00 || sid == 0 || data.is_empty() {
+            continue;
+        }
+        let kite_type = FrameType::from_nibble(data[0] >> 4).unwrap();
+        if matches!(
+            kite_type,
+            FrameType::StreamData | FrameType::ChaffNoise
+        ) {
+            if data.len() == STATE_B_H2_DATA_PAYLOAD {
+                full_state_b_frames += 1;
+            }
+        }
+    }
+    assert!(
+        full_state_b_frames >= 12,
+        "T1-2 end-to-end: expected >= 12 exact 16,375 B State B H2 DATA frames for 256 KiB bulk transfer, got {full_state_b_frames}"
+    );
+}
+
+#[tokio::test]
 async fn t1_3_bidirectional_over_8mib_with_concurrent_slow_reader() {
     // P0-2: Transfer > 9 MiB in BOTH directions on Stream 3 (> 8 MiB H2 connection window!)
     // while Stream 1 intentionally reads very slowly. Must complete without deadlock or disconnect!
@@ -632,32 +767,41 @@ async fn t1_3_bidirectional_over_8mib_with_concurrent_slow_reader() {
 
 #[tokio::test]
 async fn t1_4_acme_tls_alpn_probe_matches_group_a() {
-    // P1-4: Probing with ALPN `acme-tls/1` MUST fail identically on Kite server and Group A.
-    let (cert, key, roots) = generate_test_cert("sync.example.com");
-    let srv_tls = build_server_tls_config(vec![cert], key).unwrap();
-
-    // Probe client offering ONLY `acme-tls/1`
-    let mut probe_cfg = (*build_client_tls_config(roots).unwrap()).clone();
-    probe_cfg.alpn_protocols = vec![b"acme-tls/1".to_vec()];
-    let probe_connector = TlsConnector::from(Arc::new(probe_cfg));
-
-    let probe_once = |srv_cfg: Arc<ServerConfig>| {
-        let connector = probe_connector.clone();
-        async move {
-            let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
-            let acceptor = TlsAcceptor::from(srv_cfg);
-            let srv = tokio::spawn(async move { acceptor.accept(srv_io).await.is_ok() });
-            let cli_res = connector
-                .connect(ServerName::try_from("sync.example.com").unwrap(), cli_io)
-                .await;
-            let _ = srv.await;
-            cli_res.map(|s| s.get_ref().1.alpn_protocol().map(|p| p.to_vec()))
-        }
+    // P1-4: Probing with ALPN `acme-tls/1` MUST fail identically on Kite server and an
+    // independently constructed Group A ServerConfig.
+    let (cert_k, key_k, roots_k) = generate_test_cert("sync.example.com");
+    let (cert_a, key_a, roots_a) = generate_test_cert("sync.example.com");
+    let kite_srv_tls = build_server_tls_config(vec![cert_k], key_k).unwrap();
+    let group_a_srv_tls = {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_a], key_a)
+            .unwrap();
+        cfg.alpn_protocols = vec![b"h2".to_vec()];
+        cfg.max_early_data_size = 0;
+        Arc::new(cfg)
     };
 
-    // Both Group A and Kite use build_server_tls_config (ALPN strictly ["h2"])
-    let res_group_a = probe_once(Arc::clone(&srv_tls)).await;
-    let res_kite = probe_once(srv_tls).await;
+    let probe_once = |srv_cfg: Arc<ServerConfig>, roots: RootCertStore| async move {
+        let mut probe_cfg = (*build_client_tls_config(roots).unwrap()).clone();
+        probe_cfg.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+        let probe_connector = TlsConnector::from(Arc::new(probe_cfg));
+
+        let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+        let acceptor = TlsAcceptor::from(srv_cfg);
+        let srv = tokio::spawn(async move { acceptor.accept(srv_io).await.is_ok() });
+        let cli_res = probe_connector
+            .connect(ServerName::try_from("sync.example.com").unwrap(), cli_io)
+            .await;
+        let _ = srv.await;
+        cli_res.map(|s| s.get_ref().1.alpn_protocol().map(|p| p.to_vec()))
+    };
+
+    let res_group_a = probe_once(group_a_srv_tls, roots_a).await;
+    let res_kite = probe_once(kite_srv_tls, roots_k).await;
 
     assert_eq!(res_group_a.is_err(), res_kite.is_err());
     if let (Ok(a), Ok(k)) = (&res_group_a, &res_kite) {
@@ -1110,6 +1254,22 @@ async fn t7_unauthenticated_equivalence_and_log_redaction() {
     let seq_on = probe_seq(addr_on, low_order_b64).await;
     assert_eq!(seq_off, vec![401, 401, 401, 429, 429]);
     assert_eq!(seq_on, vec![401, 401, 401, 429, 429]);
+
+    // Case 6b (P1-e): Unknown KeyEpoch (0x99) 123-char Base64URL tokens execute matched
+    // X25519+HKDF dummy work and return identical status sequences on T7-OFF and Kite-ON!
+    // (Wait 1s so per-IP Stage 4 5/s KEM burst replenishes cleanly between Case 6 and Case 6b.)
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let mut unk_epoch_raw = [0x33u8; 92];
+    unk_epoch_raw[0] = 0x99; // unknown epoch
+    let unk_epoch_b64 = {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(unk_epoch_raw)
+    };
+    assert_eq!(unk_epoch_b64.len(), 123);
+    let unk_off = probe_seq(addr_off, unk_epoch_b64.clone()).await;
+    let unk_on = probe_seq(addr_on, unk_epoch_b64).await;
+    assert_eq!(unk_off, vec![401, 401, 401, 429, 429]);
+    assert_eq!(unk_on, vec![401, 401, 401, 429, 429]);
 
     // Case 7: Unified logger redaction check (zero secret leakage)
     let mut hm = HeaderMap::new();

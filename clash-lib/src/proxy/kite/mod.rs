@@ -176,25 +176,28 @@ pub struct HandlerOptions {
     pub profile_state_path: Option<PathBuf>,
 }
 
-/// Pool key segregating carriers by `(connector, iface, so_mark)` so relay/interface/mark routes
-/// NEVER accidentally reuse a direct physical carrier (P1-13).
+/// Pool key segregating carriers by stable logical `(connector_id, iface, so_mark)` so
+/// relay/interface/mark routes NEVER contaminate each other, while distinct `ProxyConnector`
+/// allocations representing the same relay chain safely reuse one physical carrier (P1-f).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CarrierPoolKey {
-    connector_ptr: usize,
+    connector_id: String,
     iface: Option<String>,
     so_mark: Option<String>,
 }
 
 impl CarrierPoolKey {
-    fn from_session(sess: &Session, connector: &dyn RemoteConnector) -> Self {
-        let connector_ptr = (connector as *const dyn RemoteConnector as *const ()) as usize;
+    /// Returns `Some(key)` when `connector` exposes a stable logical identity (`DirectConnector`,
+    /// `ProxyConnector` chains), or `None` for anonymous connectors (which bypass pooling).
+    fn from_session(sess: &Session, connector: &dyn RemoteConnector) -> Option<Self> {
+        let connector_id = connector.stable_pool_id()?;
         let iface = sess.iface.as_ref().map(|i| format!("{i:?}"));
         let so_mark = sess.so_mark.as_ref().map(|m| format!("{m:?}"));
-        Self {
-            connector_ptr,
+        Some(Self {
+            connector_id,
             iface,
             so_mark,
-        }
+        })
     }
 }
 
@@ -204,14 +207,15 @@ struct PooledCarrierEntry {
     carrier: KiteClientCarrier,
 }
 
-/// Private per-handler physical-connection pool (`KiteCarrierPool`, §1.2 P2-7, P1-13):
-/// - Segregated by `(connector, iface, so_mark)`
+/// Private per-handler physical-connection pool (`KiteCarrierPool`, §1.2 P2-7, P1-13, P1-f, P1-h):
+/// - Segregated by stable logical `(connector_id, iface, so_mark)` (never raw pointers!)
+/// - Automatic dead/draining slot cleanup on access
+/// - Per-key singleflight connect guard coalescing concurrent first connects into 1 carrier
 /// - Generation-based CAS invalidation (never evicts another task's fresh carrier)
-/// - Connect happens outside the pool lock with explicit timeout
-/// - Checks `!is_closed() && drain_deadline().is_none()` before reuse
 struct KiteCarrierPool {
     next_gen: AtomicU64,
     slots: Mutex<HashMap<CarrierPoolKey, PooledCarrierEntry>>,
+    connect_locks: Mutex<HashMap<CarrierPoolKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl KiteCarrierPool {
@@ -219,17 +223,34 @@ impl KiteCarrierPool {
         Self {
             next_gen: AtomicU64::new(1),
             slots: Mutex::new(HashMap::new()),
+            connect_locks: Mutex::new(HashMap::new()),
         }
     }
 
+    fn purge_dead_slots(guard: &mut HashMap<CarrierPoolKey, PooledCarrierEntry>) {
+        guard.retain(|_, entry| {
+            !entry.carrier.is_closed() && entry.carrier.drain_deadline().is_none()
+        });
+    }
+
     fn get_healthy(&self, key: &CarrierPoolKey) -> Option<PooledCarrierEntry> {
-        let guard = self.slots.lock().unwrap();
-        let entry = guard.get(key)?;
-        if !entry.carrier.is_closed() && entry.carrier.drain_deadline().is_none() {
-            Some(entry.clone())
-        } else {
-            None
+        let mut guard = self.slots.lock().unwrap();
+        Self::purge_dead_slots(&mut guard);
+        guard.get(key).cloned()
+    }
+
+    fn connect_lock(&self, key: &CarrierPoolKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.connect_locks.lock().unwrap();
+        // Opportunistically reclaim idle per-key locks when map grows
+        if locks.len() > 16 {
+            let slots = self.slots.lock().unwrap();
+            locks.retain(|k, v| slots.contains_key(k) || Arc::strong_count(v) > 1);
         }
+        Arc::clone(
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     fn install(&self, key: CarrierPoolKey, carrier: KiteClientCarrier) -> PooledCarrierEntry {
@@ -239,6 +260,7 @@ impl KiteCarrierPool {
             carrier,
         };
         let mut guard = self.slots.lock().unwrap();
+        Self::purge_dead_slots(&mut guard);
         guard.insert(key, entry.clone());
         entry
     }
@@ -251,6 +273,7 @@ impl KiteCarrierPool {
         {
             guard.remove(key);
         }
+        Self::purge_dead_slots(&mut guard);
     }
 }
 
@@ -430,19 +453,13 @@ impl Handler {
         }
     }
 
-    /// Obtain a healthy pooled carrier for `key`, or dial a new one OUTSIDE the pool lock
-    /// with an explicit connect timeout (P1-13).
-    async fn get_or_connect_carrier(
+    /// Dial one fresh physical Kite carrier under `CARRIER_CONNECT_TIMEOUT` (15s).
+    async fn dial_fresh_carrier(
         &self,
-        key: &CarrierPoolKey,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<PooledCarrierEntry> {
-        if let Some(existing) = self.pool.get_healthy(key) {
-            return Ok(existing);
-        }
-
+    ) -> io::Result<KiteClientCarrier> {
         let dial_and_handshake = async {
             let raw_tcp: AnyStream = connector
                 .connect_stream(
@@ -476,15 +493,38 @@ impl Handler {
             .map_err(|e| io::Error::other(format!("kite carrier connect failed: {e}")))
         };
 
-        let carrier = timeout(CARRIER_CONNECT_TIMEOUT, dial_and_handshake)
+        timeout(CARRIER_CONNECT_TIMEOUT, dial_and_handshake)
             .await
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::TimedOut,
                     "kite carrier connect timed out (15s)",
                 )
-            })??;
+            })?
+    }
 
+    /// Obtain a healthy pooled carrier for `key`, or coalesce concurrent first connects via
+    /// per-key singleflight guard outside the pool slots lock with 15s connect timeout (P1-13, P1-h).
+    async fn get_or_connect_carrier(
+        &self,
+        key: &CarrierPoolKey,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: &dyn RemoteConnector,
+    ) -> io::Result<PooledCarrierEntry> {
+        if let Some(existing) = self.pool.get_healthy(key) {
+            return Ok(existing);
+        }
+
+        let sf_lock = self.pool.connect_lock(key);
+        let _sf_guard = sf_lock.lock().await;
+
+        // Re-check after acquiring per-key singleflight guard so concurrent callers reuse 1 carrier
+        if let Some(existing) = self.pool.get_healthy(key) {
+            return Ok(existing);
+        }
+
+        let carrier = self.dial_fresh_carrier(sess, resolver, connector).await?;
         Ok(self.pool.install(key.clone(), carrier))
     }
 }
@@ -563,34 +603,42 @@ impl OutboundHandler for Handler {
     ) -> io::Result<BoxedInstrumentedStream> {
         // Enforce P2-7 Fake-IP & P1-4 target validation locally BEFORE touching any carrier
         let (target_addr, target_port) = Self::resolve_target_addr(sess, &resolver).await?;
-        let pool_key = CarrierPoolKey::from_session(sess, connector);
 
-        let entry = self
-            .get_or_connect_carrier(&pool_key, sess, resolver.clone(), connector)
-            .await?;
+        let kite_stream = if let Some(pool_key) = CarrierPoolKey::from_session(sess, connector) {
+            let entry = self
+                .get_or_connect_carrier(&pool_key, sess, resolver.clone(), connector)
+                .await?;
 
-        let kite_stream = match entry
-            .carrier
-            .open_stream(target_addr.clone(), target_port, Bytes::new())
-            .await
-        {
-            Ok(s) => s,
-            Err(TransportError::CarrierClosed) => {
-                // P1-13: Only invalidate on CarrierClosed/drain using generation CAS, then retry once!
-                self.pool.invalidate_if_gen(&pool_key, entry.generation);
-                let fresh = self
-                    .get_or_connect_carrier(&pool_key, sess, resolver, connector)
-                    .await?;
-                fresh
-                    .carrier
-                    .open_stream(target_addr, target_port, Bytes::new())
-                    .await
-                    .map_err(|e| io::Error::other(format!("kite open_stream failed: {e}")))?
+            match entry
+                .carrier
+                .open_stream(target_addr.clone(), target_port, Bytes::new())
+                .await
+            {
+                Ok(s) => s,
+                Err(TransportError::CarrierClosed) => {
+                    // P1-13: Only invalidate on CarrierClosed/drain using generation CAS, then retry once!
+                    self.pool.invalidate_if_gen(&pool_key, entry.generation);
+                    let fresh = self
+                        .get_or_connect_carrier(&pool_key, sess, resolver, connector)
+                        .await?;
+                    fresh
+                        .carrier
+                        .open_stream(target_addr, target_port, Bytes::new())
+                        .await
+                        .map_err(|e| io::Error::other(format!("kite open_stream failed: {e}")))?
+                }
+                Err(e) => {
+                    // Non-fatal error (e.g. local AdmissionRejected or invalid frame): keep healthy carrier!
+                    return Err(io::Error::other(format!("kite open_stream failed: {e}")));
+                }
             }
-            Err(e) => {
-                // Non-fatal error (e.g. local AdmissionRejected or invalid frame): keep healthy carrier!
-                return Err(io::Error::other(format!("kite open_stream failed: {e}")));
-            }
+        } else {
+            // P1-f: Anonymous connector without stable_pool_id() -> dial fresh unpooled carrier
+            let carrier = self.dial_fresh_carrier(sess, resolver, connector).await?;
+            carrier
+                .open_stream(target_addr, target_port, Bytes::new())
+                .await
+                .map_err(|e| io::Error::other(format!("kite open_stream failed: {e}")))?
         };
 
         let boxed: AnyStream = Box::new(SyncKiteStream::new(kite_stream));
@@ -747,5 +795,77 @@ mod tests {
             ..Default::default()
         });
         assert!(sp.outbound(&mut good).is_ok());
+    }
+
+    #[test]
+    fn test_p1_f_stable_pool_key_for_direct_relay_and_anonymous_connectors() {
+        use crate::proxy::direct::Handler as DirectHandler;
+        use crate::proxy::utils::{DirectConnector, ProxyConnector};
+
+        #[derive(Debug)]
+        struct AnonymousConnector;
+
+        #[async_trait]
+        impl RemoteConnector for AnonymousConnector {
+            async fn connect_stream(
+                &self,
+                _resolver: ThreadSafeDNSResolver,
+                _address: &str,
+                _port: u16,
+                _iface: Option<&crate::app::net::OutboundInterface>,
+                _packet_mark: Option<crate::app::net::SocketMark>,
+            ) -> io::Result<AnyStream> {
+                Err(io::Error::other("unused"))
+            }
+
+            async fn connect_datagram(
+                &self,
+                _resolver: ThreadSafeDNSResolver,
+                _src: Option<std::net::SocketAddr>,
+                _destination: SocksAddr,
+                _iface: Option<&crate::app::net::OutboundInterface>,
+                _packet_mark: Option<crate::app::net::SocketMark>,
+            ) -> io::Result<crate::proxy::AnyOutboundDatagram> {
+                Err(io::Error::other("unused"))
+            }
+        }
+
+        let sess = Session::default();
+
+        // 1. Two distinct DirectConnector instances produce the EXACT same stable key
+        let d1 = DirectConnector::new();
+        let d2 = DirectConnector::new();
+        let k_d1 = CarrierPoolKey::from_session(&sess, &d1).expect("direct must pool");
+        let k_d2 = CarrierPoolKey::from_session(&sess, &d2).expect("direct must pool");
+        assert_eq!(k_d1, k_d2);
+        assert_eq!(k_d1.connector_id, "direct");
+
+        // 2. Two distinct heap-allocated ProxyConnector instances wrapping the same relay hop name
+        //    MUST produce the exact same stable key (fixing P1-f pointer-key leak & miss)
+        let hop_a1: crate::proxy::AnyOutboundHandler = Arc::new(DirectHandler::new("relay-hop-a"));
+        let hop_a2: crate::proxy::AnyOutboundHandler = Arc::new(DirectHandler::new("relay-hop-a"));
+        let hop_b: crate::proxy::AnyOutboundHandler = Arc::new(DirectHandler::new("relay-hop-b"));
+
+        let pc_a1 = ProxyConnector::new(hop_a1, Box::new(DirectConnector::new()));
+        let pc_a2 = ProxyConnector::new(hop_a2, Box::new(DirectConnector::new()));
+        let pc_b = ProxyConnector::new(hop_b, Box::new(DirectConnector::new()));
+
+        let k_a1 = CarrierPoolKey::from_session(&sess, &pc_a1).expect("relay A must pool");
+        let k_a2 = CarrierPoolKey::from_session(&sess, &pc_a2).expect("relay A must pool");
+        let k_b = CarrierPoolKey::from_session(&sess, &pc_b).expect("relay B must pool");
+
+        assert_eq!(k_a1, k_a2);
+        assert_eq!(k_a1.connector_id, "proxy:relay-hop-a>direct");
+        assert_ne!(k_a1, k_d1);
+        assert_ne!(k_a1, k_b);
+
+        // 3. Anonymous connector with no stable_pool_id() returns None (never pooled)
+        let anon = AnonymousConnector;
+        assert!(CarrierPoolKey::from_session(&sess, &anon).is_none());
+        let pc_anon = ProxyConnector::new(
+            Arc::new(DirectHandler::new("relay-over-anon")),
+            Box::new(AnonymousConnector),
+        );
+        assert!(CarrierPoolKey::from_session(&sess, &pc_anon).is_none());
     }
 }

@@ -12,7 +12,9 @@ use bytes::{Bytes, BytesMut};
 use http::{Method, Request, Response};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use kite_core::credit::{GlobalCreditBudget, INIT_STREAM_CREDIT, MAX_STREAM_CREDIT};
+use kite_core::credit::{
+    GlobalCreditBudget, INIT_STREAM_CREDIT, MAX_STREAM_CREDIT, select_mem_evict_victims,
+};
 use kite_core::crypto::{CryptoError, decode_auth_response_json, hkdf_expand, normalize_authority};
 use kite_core::frame::{
     ErrCode, FrameType, RawFrame, TargetAddr, make_stream_credit_frame, make_stream_data_frame,
@@ -21,11 +23,14 @@ use kite_core::frame::{
 use kite_core::scheduler::TierManifest;
 use kite_core::ssrf::is_blocked_ip;
 use kite_core::transport::{
-    ConnectionAbortHandle, CountingIo, KiteClientCarrier, KiteServerCarrier, MAX_STREAM_SEND_BUF,
-    WriteProgressTracker, build_h2_client_builder, build_h2_server_builder, pack_state_b_chunk,
+    ConnectionAbortHandle, CountingIo, KiteClientCarrier, KiteServerCarrier,
+    MAX_CARRIER_DATA_QUEUE_BYTES, MAX_STREAM_SEND_BUF, WriteProgressTracker,
+    build_h2_client_builder, build_h2_server_builder, pack_state_b_chunk,
 };
-use kite_core::validator::{CarrierValidator, EndpointRole, ValidationAction};
-use kite_core::STATE_B_H2_DATA_PAYLOAD;
+use kite_core::validator::{
+    CarrierValidator, DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER, EndpointRole, ValidationAction,
+};
+use kite_core::{HIGH_WATERMARK_ENTER_BYTES, STATE_B_H2_DATA_PAYLOAD};
 
 struct TapIo<T> {
     inner: T,
@@ -192,8 +197,8 @@ async fn test_p0_1_backpressure_bounded_send_buffer() {
         "P0-1: server write MUST block on backpressure when client stalls reading (no unbounded RAM!)"
     );
 
-    // Verify bounded cap constant is sane
-    assert_eq!(MAX_STREAM_SEND_BUF, 256 * 1024);
+    // Verify bounded cap constant is sane (P0-B: 64 KiB per-stream send buffer)
+    assert_eq!(MAX_STREAM_SEND_BUF, 64 * 1024);
 
     // Now client reads all 2 MiB -> sends STREAM_CREDIT -> server writer wakes and completes!
     let mut got = 0usize;
@@ -666,5 +671,505 @@ fn test_p1_16_and_p2_14_crypto_and_validator_table() {
             expected_blocked,
             "SSRF mismatch for {ip_str}"
         );
+    }
+}
+
+#[tokio::test]
+async fn test_p0_b_bounded_outbound_memory_and_max_active_streams_cap() {
+    // 1. Default server active-stream cap is 128
+    let default_v = CarrierValidator::new(EndpointRole::Server, None);
+    assert_eq!(default_v.max_active_streams, DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER);
+    assert_eq!(DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER, 128);
+
+    // 2. Exceeding max_active_streams returns Step 4 STREAM_RST(Refused) without killing carrier
+    let (cli, srv, mut inc_rx, _) = make_duplex_carriers(false, None).await;
+    srv.set_max_active_streams(4);
+
+    let mut held_cli = Vec::new();
+    let mut held_srv = Vec::new();
+    for i in 0..4u16 {
+        let s = cli
+            .open_stream(TargetAddr::Fqdn(format!("ok{i}.example.com")), 443, Bytes::new())
+            .await
+            .unwrap();
+        let inc = tokio::time::timeout(Duration::from_secs(2), inc_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        held_cli.push(s);
+        held_srv.push(inc);
+    }
+
+    // 5th concurrent stream MUST be rejected with Refused while carrier remains healthy
+    let mut s5 = cli
+        .open_stream(TargetAddr::Fqdn("over-cap.example.com".into()), 443, Bytes::new())
+        .await
+        .unwrap();
+    let mut tmp = [0u8; 8];
+    let err = tokio::time::timeout(Duration::from_secs(2), s5.read(&mut tmp))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    assert!(
+        err.to_string().contains("Refused"),
+        "expected Refused RST on excess active stream, got {err}"
+    );
+    assert!(!cli.is_closed(), "carrier must remain alive after Step 4 Refused");
+    drop(held_cli);
+    drop(held_srv);
+
+    // 3. Slow H2 receiver with small H2 window (16 KiB) + 4 MiB Kite credit MUST still bound
+    //    outbound queued bytes via MAX_CARRIER_DATA_QUEUE_BYTES + MAX_STREAM_SEND_BUF!
+    let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+    let (counting_cli, cli_cnt) = CountingIo::new(cli_io);
+    let (cli_abort, cli_abort_rx) = ConnectionAbortHandle::new();
+
+    let (srv_ready_tx, srv_ready_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut sb = h2::server::Builder::new();
+        sb.initial_window_size(16_384)
+            .initial_connection_window_size(16_384)
+            .max_frame_size(16_384);
+        let mut h2_srv = sb.handshake::<_, Bytes>(srv_io).await.unwrap();
+        let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
+        let send_s = respond.send_response(Response::new(()), false).unwrap();
+        let recv_s = req.into_body();
+        // Grant client stream 1 a huge 3.75 MiB credit up front (total 4 MiB send_credit!)
+        let mut cbuf = BytesMut::new();
+        make_stream_credit_frame(1, MAX_STREAM_CREDIT - INIT_STREAM_CREDIT)
+            .encode(&mut cbuf)
+            .unwrap();
+        // Hold recv_s WITHOUT calling release_capacity so H2 window freezes at 16 KiB!
+        let _ = srv_ready_tx.send((send_s, recv_s));
+        while h2_srv.accept().await.is_some() {}
+    });
+
+    let (mut h2_cli, h2_conn) = build_h2_client_builder()
+        .handshake::<_, Bytes>(counting_cli)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = cli_abort_rx => {}
+            _ = h2_conn => {}
+        }
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("https://sync.example.com/v1/sync/channel")
+        .body(())
+        .unwrap();
+    let (resp_fut, cli_send) = h2_cli.send_request(req, false).unwrap();
+    let cli_recv = resp_fut.await.unwrap().into_body();
+    let (mut srv_send, mut _srv_recv) = srv_ready_rx.await.unwrap();
+
+    let slow_cli = KiteClientCarrier::from_h2_channel_streams(
+        h2_cli,
+        cli_send,
+        cli_recv,
+        cli_cnt,
+        cli_abort,
+        TierManifest::baseline_v1(),
+        false,
+        None,
+        None,
+        None,
+    );
+
+    let mut s = slow_cli
+        .open_stream(TargetAddr::Ipv4(Ipv4Addr::new(93, 184, 216, 34)), 443, Bytes::new())
+        .await
+        .unwrap();
+
+    // Send 3.75 MiB STREAM_CREDIT to client so Kite credit is 4 MiB while H2 window is frozen at 16 KiB!
+    let mut credit_bytes = BytesMut::new();
+    make_stream_credit_frame(1, MAX_STREAM_CREDIT - INIT_STREAM_CREDIT)
+        .encode(&mut credit_bytes)
+        .unwrap();
+    srv_send.send_data(credit_bytes.freeze(), false).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let written = Arc::new(AtomicU64::new(0));
+    let w_cnt = Arc::clone(&written);
+    let blast = tokio::spawn(async move {
+        let buf = vec![0xEEu8; 16 * 1024];
+        for _ in 0..128 {
+            let n = s.write(&buf).await.unwrap();
+            w_cnt.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !blast.is_finished(),
+        "P0-B: writer MUST apply Poll::Pending backpressure when H2 window stalls even with 4 MiB credit"
+    );
+    let total_accepted = written.load(Ordering::Relaxed) as usize;
+    let upper_bound = MAX_STREAM_SEND_BUF + MAX_CARRIER_DATA_QUEUE_BYTES + 64 * 1024;
+    assert!(
+        total_accepted <= upper_bound,
+        "P0-B: accepted {total_accepted} B exceeded tight bound {upper_bound} B"
+    );
+    blast.abort();
+}
+
+#[test]
+fn test_p0_c_high_watermark_evicts_incrementally_not_all_streams() {
+    // Exact GPT probe: memory_current = 550 MiB + 1 with 3 active streams.
+    // MUST evict ONLY top-1 heaviest stream (G+P descending), NEVER all 3 streams!
+    let streams_3 = vec![
+        (1u32, 500_000u32, 100_000u32), // G+P = 600k
+        (3u32, 900_000u32, 300_000u32), // G+P = 1.2M (heaviest)
+        (5u32, 200_000u32, 50_000u32),  // G+P = 250k
+    ];
+    let victims_3 = select_mem_evict_victims(HIGH_WATERMARK_ENTER_BYTES + 1, &streams_3);
+    assert_eq!(
+        victims_3,
+        vec![3],
+        "P0-C: high-watermark sample MUST incrementally evict only 1 heaviest stream out of 3, not all 3"
+    );
+
+    // 12 active streams at 550 MiB + 1 -> batch_limit = (12 / 4) = 3 heaviest streams
+    let streams_12: Vec<(u32, u32, u32)> = (0..12u32)
+        .map(|i| (i * 2 + 1, (i + 1) * 100_000, 0))
+        .collect();
+    let victims_12 = select_mem_evict_victims(HIGH_WATERMARK_ENTER_BYTES + 1, &streams_12);
+    assert_eq!(victims_12, vec![23, 21, 19]);
+}
+
+#[tokio::test]
+async fn test_p1_a_abrupt_teardown_and_local_rst_never_return_clean_eof() {
+    // Probe 1: Abrupt carrier teardown without FIN MUST return Err(ConnectionReset), NEVER Ok(0)!
+    {
+        let (cli, srv, mut inc_rx, _) = make_duplex_carriers(false, None).await;
+        let mut cli_s = cli
+            .open_stream(TargetAddr::Fqdn("teardown.example.com".into()), 443, Bytes::new())
+            .await
+            .unwrap();
+        let mut srv_inc = inc_rx.recv().await.unwrap();
+        srv_inc.stream.write_all(b"partial").await.unwrap();
+        srv_inc.stream.flush().await.unwrap();
+
+        let mut head = [0u8; 7];
+        cli_s.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"partial");
+
+        // Abruptly kill server carrier without sending STREAM_FIN
+        srv.abort();
+        drop(srv);
+        drop(srv_inc);
+
+        let mut tail = [0u8; 16];
+        let res = tokio::time::timeout(Duration::from_secs(2), cli_s.read(&mut tail))
+            .await
+            .unwrap();
+        let err = res.expect_err("P1-a: abrupt carrier teardown MUST return Err, NEVER Ok(0) EOF!");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+
+    // Probe 2: Local server send_rst(sid, MemEvict) MUST return Err(ConnectionReset) on BOTH ends!
+    {
+        let (cli, srv, mut inc_rx, _) = make_duplex_carriers(false, None).await;
+        let mut cli_s = cli
+            .open_stream(TargetAddr::Fqdn("local-rst.example.com".into()), 443, Bytes::new())
+            .await
+            .unwrap();
+        let mut srv_inc = inc_rx.recv().await.unwrap();
+
+        srv.send_rst(srv_inc.stream_id, ErrCode::MemEvict);
+
+        let mut buf = [0u8; 16];
+        let srv_err = tokio::time::timeout(Duration::from_secs(2), srv_inc.stream.read(&mut buf))
+            .await
+            .unwrap()
+            .expect_err("P1-a: local send_rst MUST fail local stream read with Err, not Ok(0)!");
+        assert_eq!(srv_err.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(srv_err.to_string().contains("MemEvict"));
+
+        let cli_err = tokio::time::timeout(Duration::from_secs(2), cli_s.read(&mut buf))
+            .await
+            .unwrap()
+            .expect_err("P1-a: peer stream read MUST fail with Err(ConnectionReset) on MemEvict!");
+        assert_eq!(cli_err.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(cli_err.to_string().contains("MemEvict"));
+    }
+}
+
+#[tokio::test]
+async fn test_p1_b_control_preempts_state_b_and_zero_window_stall_triggers() {
+    // Part 1: Peer H2 window = 64 B (< 16,375 B). Client enters State B (> 16,375 B queued).
+    // Sending CARRIER_DRAIN (16 B control frame) MUST preempt State B immediately!
+    {
+        let (cli_io, srv_io) = tokio::io::duplex(256 * 1024);
+        let (counting_cli, cli_cnt) = CountingIo::new(cli_io);
+        let (cli_abort, cli_abort_rx) = ConnectionAbortHandle::new();
+
+        let (srv_ready_tx, srv_ready_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut sb = h2::server::Builder::new();
+            // Tiny initial window: 128 B total (enough for OPEN + 16B DRAIN, way below 16,375B State B!)
+            sb.initial_window_size(128)
+                .initial_connection_window_size(128)
+                .max_frame_size(16_384);
+            let mut h2_srv = sb.handshake::<_, Bytes>(srv_io).await.unwrap();
+            let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
+            let _send_s = respond.send_response(Response::new(()), false).unwrap();
+            let recv_s = req.into_body();
+            let _ = srv_ready_tx.send(recv_s);
+            while h2_srv.accept().await.is_some() {}
+        });
+
+        let (mut h2_cli, h2_conn) = build_h2_client_builder()
+            .handshake::<_, Bytes>(counting_cli)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cli_abort_rx => {}
+                _ = h2_conn => {}
+            }
+        });
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://sync.example.com/v1/sync/channel")
+            .body(())
+            .unwrap();
+        let (resp_fut, cli_send) = h2_cli.send_request(req, false).unwrap();
+        let cli_recv = resp_fut.await.unwrap().into_body();
+        let mut srv_recv = srv_ready_rx.await.unwrap();
+
+        let cli = KiteClientCarrier::from_h2_channel_streams(
+            h2_cli,
+            cli_send,
+            cli_recv,
+            cli_cnt,
+            cli_abort,
+            TierManifest::baseline_v1(),
+            true, // shaping ON
+            None,
+            None,
+            Some(7),
+        );
+
+        let mut s = cli
+            .open_stream(TargetAddr::Ipv4(Ipv4Addr::new(93, 184, 216, 34)), 443, Bytes::new())
+            .await
+            .unwrap();
+        // Wait for State A to complete and transition to State C
+        let mut rx_buf = BytesMut::new();
+        let mut saw_open = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !saw_open && Instant::now() < deadline {
+            if let Ok(Some(Ok(chunk))) =
+                tokio::time::timeout(Duration::from_millis(200), srv_recv.data()).await
+            {
+                let n = chunk.len();
+                rx_buf.extend_from_slice(&chunk);
+                let _ = srv_recv.flow_control().release_capacity(n);
+                while let Ok(Some(f)) = RawFrame::try_decode(&mut rx_buf) {
+                    if f.frame_type == FrameType::StreamOpen {
+                        saw_open = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_open);
+        // Drain any remaining State A tail frames and wait until State C
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        while let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_millis(40), srv_recv.data()).await
+        {
+            let n = chunk.len();
+            rx_buf.extend_from_slice(&chunk);
+            let _ = srv_recv.flow_control().release_capacity(n);
+            while let Ok(Some(_)) = RawFrame::try_decode(&mut rx_buf) {}
+        }
+
+        // Now stream 32 KiB (> 16,375 B) so client enters State B and blocks waiting for 16,375 B capacity
+        // (peer window is ONLY 128 B!).
+        s.write_all(&vec![0xAAu8; 32 * 1024]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Now trigger CARRIER_DRAIN (16 B control frame) -> MUST preempt State B immediately!
+        cli.drain(5_000);
+        let mut saw_drain = false;
+        let t0 = Instant::now();
+        while !saw_drain && t0.elapsed() < Duration::from_millis(500) {
+            if let Ok(Some(Ok(chunk))) =
+                tokio::time::timeout(Duration::from_millis(100), srv_recv.data()).await
+            {
+                rx_buf.extend_from_slice(&chunk);
+                while let Ok(Some(f)) = RawFrame::try_decode(&mut rx_buf) {
+                    if f.frame_type == FrameType::CarrierDrain {
+                        saw_drain = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_drain,
+            "P1-b: 16B CARRIER_DRAIN control frame MUST preempt State B when peer window is only 128 B"
+        );
+    }
+
+    // Part 2: Zero-window + queued control frame MUST trigger ZeroProgressStall at stall_timeout!
+    {
+        let (cli_io, srv_io) = tokio::io::duplex(64 * 1024);
+        let (counting_cli, cli_cnt) = CountingIo::new(cli_io);
+        let (cli_abort, cli_abort_rx) = ConnectionAbortHandle::new();
+
+        let (srv_ready_tx, srv_ready_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut sb = h2::server::Builder::new();
+            // Zero initial stream window!
+            sb.initial_window_size(0)
+                .initial_connection_window_size(0)
+                .max_frame_size(16_384);
+            let mut h2_srv = sb.handshake::<_, Bytes>(srv_io).await.unwrap();
+            let (req, mut respond) = h2_srv.accept().await.unwrap().unwrap();
+            let _send_s = respond.send_response(Response::new(()), false).unwrap();
+            let recv_s = req.into_body();
+            let _ = srv_ready_tx.send(recv_s);
+            while h2_srv.accept().await.is_some() {}
+        });
+
+        let (mut h2_cli, h2_conn) = build_h2_client_builder()
+            .handshake::<_, Bytes>(counting_cli)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cli_abort_rx => {}
+                _ = h2_conn => {}
+            }
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://sync.example.com/v1/sync/channel")
+            .body(())
+            .unwrap();
+        let (resp_fut, cli_send) = h2_cli.send_request(req, false).unwrap();
+        let cli_recv = resp_fut.await.unwrap().into_body();
+        let _srv_recv = srv_ready_rx.await.unwrap();
+
+        let cli = KiteClientCarrier::from_h2_channel_streams_with_stall_timeout(
+            h2_cli,
+            cli_send,
+            cli_recv,
+            cli_cnt,
+            cli_abort,
+            TierManifest::baseline_v1(),
+            false,
+            None,
+            None,
+            None,
+            Duration::from_millis(150),
+        );
+
+        // Queue a control frame while peer H2 window == 0 -> stall timeout MUST close carrier!
+        cli.drain(5_000);
+        let t0 = Instant::now();
+        while !cli.is_closed() && t0.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            cli.is_closed(),
+            "P1-b: zero-window with queued control frame MUST trigger ZeroProgressStall and close carrier"
+        );
+    }
+}
+
+#[test]
+fn test_p1_c_atomic_global_credit_budget_never_overshoots() {
+    let budget = GlobalCreditBudget::new();
+    // Leave only 5 MiB headroom below 550 MiB (< 2 * 3.75 MiB)
+    let mem_cur = HIGH_WATERMARK_ENTER_BYTES - 5 * 1024 * 1024;
+    budget.update_memory_sample(mem_cur);
+
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let b = Arc::clone(&budget);
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            b.try_reserve_grant(INIT_STREAM_CREDIT)
+        }));
+    }
+
+    let mut expanded_count = 0usize;
+    for h in handles {
+        let (delta, eff) = h.join().unwrap();
+        if eff == MAX_STREAM_CREDIT {
+            assert_eq!(delta, MAX_STREAM_CREDIT - INIT_STREAM_CREDIT);
+            expanded_count += 1;
+        } else {
+            assert_eq!(eff, INIT_STREAM_CREDIT);
+            assert_eq!(delta, 0);
+        }
+    }
+    assert_eq!(
+        expanded_count, 1,
+        "P1-c: at most 1 concurrent carrier may expand into 5 MiB headroom"
+    );
+    assert!(
+        mem_cur + budget.sum_granted() < HIGH_WATERMARK_ENTER_BYTES,
+        "P1-c: atomic CAS gate MUST never overshoot 550 MiB"
+    );
+}
+
+#[tokio::test]
+async fn test_p1_g_server_state_a_multi_cycle_and_rtcd_pacing() {
+    // Shaping ON with fixed seed: verify server enters State A on BOTH cycle 1 AND cycle 2
+    // after returning to State C, and paces business responses cleanly without losing bytes!
+    let (cli, _srv, mut inc_rx, _) = make_duplex_carriers(true, Some(1234)).await;
+
+    for cycle in 1..=2u8 {
+        let t_start = Instant::now();
+        let mut cli_s = cli
+            .open_stream(
+                TargetAddr::Fqdn(format!("cycle{cycle}.example.com")),
+                443,
+                Bytes::from_static(b"req"),
+            )
+            .await
+            .unwrap();
+        let mut srv_inc = tokio::time::timeout(Duration::from_secs(2), inc_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut req_buf = [0u8; 3];
+        srv_inc.stream.read_exact(&mut req_buf).await.unwrap();
+        assert_eq!(&req_buf, b"req");
+
+        // Server writes a business reply immediately while in State A -> paced through RTCD slot!
+        let reply_payload = vec![cycle; 512];
+        srv_inc.stream.write_all(&reply_payload).await.unwrap();
+        srv_inc.stream.shutdown().await.unwrap();
+
+        let mut got = vec![0u8; 512];
+        tokio::time::timeout(Duration::from_secs(2), cli_s.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, reply_payload);
+
+        // Both cycles MUST observe State A coalescing delay (>= 15ms total round-trip)
+        assert!(
+            t_start.elapsed() >= Duration::from_millis(15),
+            "P1-g cycle {cycle}: expected State A coalescing/RTCD pacing delay, got {:?}",
+            t_start.elapsed()
+        );
+
+        cli_s.shutdown().await.unwrap();
+        // Wait for both sides' State A tail slots to finish and return to State C before cycle 2
+        if cycle == 1 {
+            tokio::time::sleep(Duration::from_millis(260)).await;
+        }
     }
 }

@@ -161,6 +161,7 @@ async fn test_k5_controller_loopback_auth_and_443_isolation() {
         reload_lock: Arc::new(Mutex::new(())),
         credentials: creds_swap,
         profile_push_payload: profile_swap,
+        max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: None,
         stats,
     };
@@ -306,6 +307,7 @@ async fn test_k1_k4_hot_reload_users_key_epoch_and_removed_user_kick() {
         reload_lock: Arc::new(Mutex::new(())),
         credentials: Arc::clone(&creds_swap),
         profile_push_payload: profile_swap,
+        max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: Some(resolver),
         stats: Arc::clone(&stats),
     };
@@ -464,6 +466,7 @@ async fn test_k2_per_user_64mib_download_and_initial_payload_upload_reset() {
         reload_lock: Arc::new(Mutex::new(())),
         credentials: creds_swap,
         profile_push_payload: profile_swap,
+        max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: None,
         stats,
     };
@@ -570,6 +573,7 @@ async fn test_k3_k4_connections_registry_and_delete_kick_sends_drain() {
         reload_lock: Arc::new(Mutex::new(())),
         credentials: creds_swap,
         profile_push_payload: profile_swap,
+        max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: None,
         stats,
     };
@@ -705,6 +709,7 @@ async fn test_k6_cert_mismatch_reload_retains_old_certificate() {
         reload_lock: Arc::new(Mutex::new(())),
         credentials: creds_swap,
         profile_push_payload: profile_swap,
+        max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: Some(Arc::clone(&resolver)),
         stats,
     };
@@ -1118,6 +1123,7 @@ async fn test_p1_12_concurrent_put_secret_rotation_and_authed_revocation() {
         reload_lock: Arc::new(Mutex::new(())),
         credentials: Arc::clone(&creds_swap),
         profile_push_payload: profile_swap,
+        max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: Some(resolver),
         stats,
     };
@@ -1221,5 +1227,277 @@ async fn test_p1_12_concurrent_put_secret_rotation_and_authed_revocation() {
         post_resp.status(),
         StatusCode::UNAUTHORIZED,
         "P1-12: revoked AUTHED session MUST NOT enter CHANNEL_ACTIVE"
+    );
+}
+
+#[tokio::test]
+async fn test_p0_a_active_carrier_survives_idle_timeout_and_idle_conn_closes() {
+    // Exact P0-A dual probe from Round 2 re-review:
+    // 1. Set h2_idle_timeout = 300ms; active Kite carrier continuously echoing across 900ms
+    //    (3x idle timeout) MUST remain alive and healthy (!is_closed()).
+    // 2. Truly idle H2 connection without active carrier MUST close cleanly after ~300ms.
+    let (_cert_pem, _key_pem, cert_der, key_der, roots) = generate_pem_cert("sync.example.com");
+    let srv_tls = build_server_tls_config(vec![cert_der], key_der).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+
+    let ep1_priv = [0x91u8; 32];
+    let ep1_pub = x25519_public_from_secret(&ep1_priv);
+    let uid = [0x44u8; 8];
+    let usec = [0x55u8; 32];
+    let mut eps = HashMap::new();
+    eps.insert(1u8, ep1_priv);
+    let mut users = HashMap::new();
+    users.insert(uid, UserCredential::new("alice".into(), usec));
+    let creds = Arc::new(CredentialStore {
+        key_epochs: eps,
+        users,
+    });
+
+    // Local TCP echo server
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+    let mut srv_opts = KiteServerOptions::new(srv_tls, creds);
+    srv_opts.allow_loopback_for_tests = true;
+    srv_opts.shaping_enabled = false;
+    srv_opts.h2_idle_timeout = Duration::from_millis(300);
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    // Part 1: Active carrier echoing across 900ms (> 3x 300ms idle timeout) MUST survive!
+    let carrier = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 1,
+        server_static_pub: ep1_pub,
+        user_id: uid,
+        user_secret: usec,
+        tls_config: Arc::clone(&cli_tls),
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await
+    .unwrap();
+
+    let mut stream = carrier
+        .open_stream(
+            TargetAddr::Ipv4(Ipv4Addr::LOCALHOST),
+            echo_addr.port(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+
+    for i in 0..9u8 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let msg = [0xA0 + i; 16];
+        stream
+            .write_all(&msg)
+            .await
+            .expect("P0-A: active carrier MUST NOT disconnect on h2_idle_timeout");
+        let mut resp = [0u8; 16];
+        tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut resp))
+            .await
+            .unwrap()
+            .expect("P0-A: active carrier echo MUST succeed past idle timeout");
+        assert_eq!(resp, msg);
+        assert!(
+            !carrier.is_closed(),
+            "P0-A: active carrier must stay open at tick {i}"
+        );
+    }
+
+    // Part 2: Truly idle H2 connection (no carrier) MUST close after ~300ms!
+    let tcp_idle = TcpStream::connect(kite_addr).await.unwrap();
+    let tls_idle = TlsConnector::from(cli_tls)
+        .connect(ServerName::try_from("sync.example.com").unwrap(), tcp_idle)
+        .await
+        .unwrap();
+    let (_h2_idle_cli, h2_idle_conn) = build_h2_client_builder()
+        .handshake::<_, Bytes>(tls_idle)
+        .await
+        .unwrap();
+    let idle_t0 = Instant::now();
+    let closed_in_time = tokio::time::timeout(Duration::from_millis(1_200), h2_idle_conn)
+        .await
+        .is_ok();
+    assert!(
+        closed_in_time,
+        "P0-A: truly idle H2 connection MUST close after h2_idle_timeout (300ms)"
+    );
+    assert!(
+        idle_t0.elapsed() >= Duration::from_millis(220),
+        "P0-A: idle H2 connection closed too early ({:?})",
+        idle_t0.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn test_p1_d_and_p2_8_revocation_race_and_profile_disable_rollback_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cert_path = tmp.path().join("cert.pem");
+    let key_path = tmp.path().join("key.pem");
+    let cfg_path = tmp.path().join("kite-server.toml");
+
+    let (cert_pem, key_pem, _, _, roots) = generate_pem_cert("sync.example.com");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+
+    let ep1_priv = [0x92u8; 32];
+    let ep1_pub = x25519_public_from_secret(&ep1_priv);
+    let uid = [0x33u8; 8];
+    let usec = [0x66u8; 32];
+    let ed_seed = [0x77u8; 32];
+    let now_u32 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let manifest_hash = baseline_tier_manifest_hash();
+    let (_, _, payload_v2) =
+        sign_profile_push(&ed_seed, 2, now_u32, 1, "sync.example.com", &manifest_hash);
+    let (_, _, payload_v1) =
+        sign_profile_push(&ed_seed, 1, now_u32, 1, "sync.example.com", &manifest_hash);
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+
+    let bob_uid = [0x34u8; 8];
+    let bob_sec = [0x67u8; 32];
+    let write_cfg = |include_alice: bool, profile_hex: Option<String>| {
+        let mut s = format!(
+            "listen_addr = \"{kite_addr}\"\ncert_path = {:?}\nkey_path = {:?}\n\n[[key_epochs]]\nepoch = 1\nprivate_key_hex = \"{}\"\n\n[[users]]\nname = \"bob\"\nuser_id_hex = \"{}\"\nsecret_hex = \"{}\"\n",
+            cert_path,
+            key_path,
+            hex::encode(ep1_priv),
+            hex::encode(bob_uid),
+            hex::encode(bob_sec),
+        );
+        if include_alice {
+            s.push_str(&format!(
+                "\n[[users]]\nname = \"alice\"\nuser_id_hex = \"{}\"\nsecret_hex = \"{}\"\n",
+                hex::encode(uid),
+                hex::encode(usec),
+            ));
+        }
+        if let Some(p_hex) = profile_hex {
+            s.push_str(&format!("\n[profile_push]\npayload_hex = \"{p_hex}\"\n"));
+        }
+        std::fs::write(&cfg_path, s).unwrap();
+    };
+
+    // Start with ProfileVer = 2
+    write_cfg(true, Some(hex::encode(payload_v2)));
+    let initial_cfg: ServerFileConfig =
+        toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let resolver =
+        ReloadableCertResolver::from_pem_files(cert_path.clone(), key_path.clone()).unwrap();
+    let srv_tls = build_server_tls_config_with_resolver(Arc::clone(&resolver) as _).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+
+    let creds_swap = Arc::new(ArcSwap::from_pointee(
+        CredentialStore::from_config(&initial_cfg).unwrap(),
+    ));
+    let mut srv_opts = KiteServerOptions::new_with_swap(srv_tls, Arc::clone(&creds_swap));
+    srv_opts.allow_loopback_for_tests = true;
+    srv_opts.shaping_enabled = false;
+    srv_opts
+        .profile_push_payload
+        .store(Arc::new(Some(payload_v2)));
+    let stats = Arc::clone(&srv_opts.stats);
+    let profile_swap = Arc::clone(&srv_opts.profile_push_payload);
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    let ctrl_listener = bind_controller_listener("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ctrl_addr = ctrl_listener.local_addr().unwrap();
+    let secret = "p2-8-secret";
+    let ctrl_state = ControllerState {
+        secret: Arc::new(ControllerSecret(secret.to_string())),
+        config_path: Arc::new(Mutex::new(cfg_path.clone())),
+        static_settings: StaticServerSettings::from_file_config(&initial_cfg),
+        reload_lock: Arc::new(Mutex::new(())),
+        credentials: Arc::clone(&creds_swap),
+        profile_push_payload: profile_swap,
+        max_seen_profile_ver: Arc::new(AtomicU32::new(2)),
+        cert_resolver: Some(resolver),
+        stats: Arc::clone(&stats),
+    };
+    tokio::spawn(async move {
+        let _ = run_controller(ctrl_listener, ctrl_state).await;
+    });
+
+    // P2-8: Disable [profile_push] (v2 -> None) -> 204 OK
+    write_cfg(true, None);
+    let (st_disable, _) = http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]).await;
+    assert_eq!(st_disable, 204);
+
+    // P2-8: Re-enable [profile_push] with rolled-back ver=1 (< max_seen_profile_ver=2) -> MUST reject 400!
+    write_cfg(true, Some(hex::encode(payload_v1)));
+    let (st_rollback, body_rb) =
+        http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]).await;
+    assert_eq!(
+        st_rollback, 400,
+        "P2-8: disabling then re-enabling profile_push with ver=1 < 2 MUST be rejected: {}",
+        String::from_utf8_lossy(&body_rb)
+    );
+
+    // P1-d: Concurrent connect (GET + POST registration) raced against user revocation MUST leave
+    // zero lingering active carriers for revoked user alice!
+    write_cfg(false, None);
+    let cli_cfg = KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 1,
+        server_static_pub: ep1_pub,
+        user_id: uid,
+        user_secret: usec,
+        tls_config: cli_tls,
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    };
+    let (conn_res, (reload_st, _)) = tokio::join!(
+        KiteClientCarrier::connect(cli_cfg),
+        http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]),
+    );
+    assert_eq!(reload_st, 204);
+
+    if let Ok(carrier) = conn_res {
+        // If connect won the initial GET/POST handshake right as revocation ran, post-registration
+        // check or kick_user MUST close it cleanly within < 1s!
+        let t0 = Instant::now();
+        while !carrier.is_closed() && t0.elapsed() < Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            carrier.is_closed(),
+            "P1-d: carrier opened concurrently with revocation MUST be closed immediately"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        stats.list_connections().connections.is_empty(),
+        "P1-d: zero active connections may remain for revoked user"
     );
 }

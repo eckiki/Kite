@@ -118,6 +118,49 @@ impl GlobalCreditBudget {
             WatermarkTransition::Unchanged(was_active)
         }
     }
+
+    /// Atomically evaluate the §5.4 universal budget gate and reserve `delta` in
+    /// process-wide `total_granted_unconsumed` (`ΣG`) using a CAS loop (P1-c).
+    ///
+    /// Guarantees concurrent carriers can NEVER overshoot `HIGH_WATERMARK_ENTER_BYTES` (550 MiB).
+    /// Returns `(delta, effective_window)`. When `delta > 0`, `delta` has ALREADY been added to
+    /// `total_granted_unconsumed`; caller MUST call `sub_granted(delta)` if committing fails.
+    pub fn try_reserve_grant(&self, live_ceiling: u32) -> (u32, u32) {
+        let delta_normal = MAX_STREAM_CREDIT.saturating_sub(live_ceiling);
+        let delta_fallback = INIT_STREAM_CREDIT.saturating_sub(live_ceiling);
+
+        let mut cur = self.total_granted_unconsumed.load(Ordering::Acquire);
+        loop {
+            let mem_cur = self.memory_current.load(Ordering::Acquire);
+            let high_wm = self.high_watermark.load(Ordering::Acquire);
+
+            let (delta, eff_win) = if !high_wm
+                && mem_cur
+                    .saturating_add(cur)
+                    .saturating_add(delta_normal as u64)
+                    < HIGH_WATERMARK_ENTER_BYTES
+            {
+                (delta_normal, MAX_STREAM_CREDIT)
+            } else {
+                (delta_fallback, INIT_STREAM_CREDIT)
+            };
+
+            if delta == 0 {
+                return (0, eff_win);
+            }
+
+            let next = cur.saturating_add(delta as u64);
+            match self.total_granted_unconsumed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return (delta, eff_win),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
 }
 
 /// Credit errors enforced by Step 4 active-stream validation.
@@ -373,14 +416,20 @@ impl HighWatermarkState {
     }
 }
 
-/// Select victim streams to evict with `STREAM_RST(MemEvict)` during high-watermark (§7).
+/// Select victim streams to evict with `STREAM_RST(MemEvict)` during high-watermark (§7, P0-C).
 ///
 /// Sorts active streams by `G + P` descending (tie-broken by `stream_id` ascending for determinism),
-/// and returns stream IDs to evict until `memory_current + remaining_sum_g < 550 MiB`.
+/// and caps eviction per sampling tick to `batch_limit = (active_streams.len() / 4).max(1).min(8)`
+/// so entering high-watermark (`memory.current > 550 MiB`) incrementally sheds only the heaviest
+/// stream(s) per sample instead of evicting every active stream on the node at once.
+/// Stops earlier if `memory_current + remaining_sum_g < HIGH_WATERMARK_ENTER_BYTES` is reached.
 pub fn select_mem_evict_victims(
     memory_current: u64,
     active_streams: &[(u32, u32, u32)], // (stream_id, granted_unconsumed, received_pending)
 ) -> Vec<u32> {
+    if active_streams.is_empty() {
+        return Vec::new();
+    }
     let mut sum_g: u64 = active_streams.iter().map(|(_, g, _)| *g as u64).sum();
     if memory_current.saturating_add(sum_g) < HIGH_WATERMARK_ENTER_BYTES {
         return Vec::new();
@@ -392,8 +441,13 @@ pub fn select_mem_evict_victims(
         .collect();
     ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-    let mut victims = Vec::new();
+    let batch_limit = (active_streams.len() / 4).max(1).min(8);
+
+    let mut victims = Vec::with_capacity(batch_limit);
     for (id, g, _) in ranked {
+        if victims.len() >= batch_limit {
+            break;
+        }
         if memory_current.saturating_add(sum_g) < HIGH_WATERMARK_ENTER_BYTES {
             break;
         }

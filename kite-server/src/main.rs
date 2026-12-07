@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,10 +14,11 @@ use tracing_subscriber::EnvFilter;
 use kite_core::transport::build_server_tls_config_with_resolver;
 use kite_server::cert_reload::{ReloadableCertResolver, load_certified_key_from_pem};
 use kite_server::cgroup::{
-    read_memory_current_from_path, resolve_memory_cgroup_path_checked, spawn_memory_monitor,
+    memory_provider_for_resolved, resolve_memory_cgroup_path_checked, spawn_memory_monitor,
 };
 use kite_server::config::{
     CredentialStore, ServerFileConfig, StaticServerSettings, parse_profile_push_payload,
+    profile_push_version,
 };
 use kite_server::controller::{
     ControllerSecret, ControllerState, bind_controller_listener, run_controller,
@@ -171,12 +173,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     opts.shaping_enabled = file_cfg.shaping_enabled;
     opts.connect_timeout = Duration::from_millis(file_cfg.connect_timeout_ms);
 
-    // P0-2 + P1-14: Single process-level cgroup v2 memory sampler driving node-wide high-watermark
-    // and cross-connection MemEvict / exit re-evaluation off the hot tokio path!
-    let mem_reader: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || match &cgroup_path {
-        Some(p) => read_memory_current_from_path(p),
-        None => 0,
-    });
+    // P0-2 + P1-14 + P2-12: Single process-level cgroup v2 memory sampler driving node-wide
+    // high-watermark & MemEvict, retaining last valid sample on transient sysfs read errors.
+    let mem_reader = memory_provider_for_resolved(cgroup_path);
     let _mem_monitor = spawn_memory_monitor(
         Arc::clone(&opts.global_budget),
         Arc::clone(&opts.stats),
@@ -186,6 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some((ctrl_listener, ctrl_secret)) = controller_listener {
         let ctrl_local = ctrl_listener.local_addr()?;
+        let init_profile_ver = profile_push.map(|p| profile_push_version(&p)).unwrap_or(0);
         let ctrl_state = ControllerState {
             secret: Arc::new(ctrl_secret),
             config_path: Arc::new(Mutex::new(cli.config_path.clone())),
@@ -193,6 +193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             reload_lock: Arc::new(Mutex::new(())),
             credentials: Arc::clone(&creds_swap),
             profile_push_payload: Arc::clone(&opts.profile_push_payload),
+            max_seen_profile_ver: Arc::new(AtomicU32::new(init_profile_ver)),
             cert_resolver: Some(Arc::clone(&resolver)),
             stats: Arc::clone(&opts.stats),
         };

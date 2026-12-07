@@ -11,7 +11,7 @@
 //! - Outbound `CountingTcpStream` per-user payload accounting (K2) with `InitialPayload` via `poll_read` (P1-6)
 
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +21,7 @@ use http::{HeaderMap, Method, Request, Response, StatusCode};
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -156,16 +156,47 @@ impl ConnContext {
     }
 }
 
-/// RAII guard clearing `active_carrier` and aborting its writer task on exit (P1-11).
+/// RAII guard clearing `active_carrier`, aborting its writer task on non-kick exit,
+/// and notifying the H2 driver on exit (P0-A, P1-11).
+///
+/// When `conn_cancel` is cancelled (K4 kick), `handle_h2_connection` owns the `CARRIER_DRAIN`
+/// flush-then-abort sequence so this guard MUST NOT prematurely abort the carrier before DRAIN flushes.
 struct ActiveCarrierSlotGuard {
     slot: Arc<Mutex<Option<Arc<KiteServerCarrier>>>>,
+    notify: Arc<Notify>,
+    conn_cancel: CancellationToken,
 }
 
 impl Drop for ActiveCarrierSlotGuard {
     fn drop(&mut self) {
-        if let Some(c) = self.slot.lock().unwrap().take() {
-            c.abort();
+        if !self.conn_cancel.is_cancelled() {
+            if let Some(c) = self.slot.lock().unwrap().take() {
+                c.abort();
+            }
         }
+        self.notify.notify_one();
+    }
+}
+
+/// RAII guard tracking in-flight HTTP/2 streams on a physical connection so idle timeout
+/// NEVER fires while a request or active carrier stream is executing (P0-A).
+struct InFlightRequestGuard {
+    count: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl InFlightRequestGuard {
+    fn acquire(count: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        notify.notify_one();
+        Self { count, notify }
+    }
+}
+
+impl Drop for InFlightRequestGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+        self.notify.notify_one();
     }
 }
 
@@ -242,11 +273,14 @@ pub async fn handle_h2_connection<IO>(
     let conn_cancel = CancellationToken::new();
     let (conn_abort, mut fatal_abort_rx) = ConnectionAbortHandle::new();
     let active_carrier: Arc<Mutex<Option<Arc<KiteServerCarrier>>>> = Arc::new(Mutex::new(None));
+    let in_flight_requests = Arc::new(AtomicUsize::new(0));
+    let carrier_state_notify = Arc::new(Notify::new());
 
     loop {
-        let has_active_carrier = active_carrier.lock().unwrap().is_some();
+        let is_busy = active_carrier.lock().unwrap().is_some()
+            || in_flight_requests.load(Ordering::Acquire) > 0;
         let idle_sleep = async {
-            if has_active_carrier {
+            if is_busy {
                 std::future::pending::<()>().await;
             } else {
                 tokio::time::sleep(opts.h2_idle_timeout).await;
@@ -272,8 +306,18 @@ pub async fn handle_h2_connection<IO>(
                 }
                 break;
             }
+            _ = carrier_state_notify.notified() => {
+                // P0-A: Carrier or in-flight request state changed; re-evaluate idle timer immediately.
+                continue;
+            }
             _ = idle_sleep => {
-                // P1-10: Close idle non-carrier H2 connection cleanly
+                // P0-A: Re-check active carrier & in-flight requests before closing on idle timeout!
+                if active_carrier.lock().unwrap().is_some()
+                    || in_flight_requests.load(Ordering::Acquire) > 0
+                {
+                    continue;
+                }
+                // P1-10: Close truly idle non-carrier H2 connection cleanly
                 break;
             }
             stream_res = h2_conn.accept() => {
@@ -286,13 +330,21 @@ pub async fn handle_h2_connection<IO>(
                     None => break,
                 };
 
+                // P0-A: Increment in-flight count synchronously BEFORE spawning so idle timeout
+                // is immediately disarmed for the accepted request / carrier stream!
+                let in_flight_guard = InFlightRequestGuard::acquire(
+                    Arc::clone(&in_flight_requests),
+                    Arc::clone(&carrier_state_notify),
+                );
                 let opts = opts.clone();
                 let conn_ctx = Arc::clone(&conn_ctx);
                 let written_counter = Arc::clone(&written_counter);
                 let conn_cancel = conn_cancel.clone();
                 let conn_abort = conn_abort.clone();
                 let active_carrier = Arc::clone(&active_carrier);
+                let carrier_notify = Arc::clone(&carrier_state_notify);
                 tokio::spawn(async move {
+                    let _in_flight_guard = in_flight_guard;
                     handle_http_request(
                         req,
                         respond,
@@ -303,6 +355,7 @@ pub async fn handle_h2_connection<IO>(
                         conn_cancel,
                         conn_abort,
                         active_carrier,
+                        carrier_notify,
                         opts,
                     )
                     .await;
@@ -393,6 +446,18 @@ fn run_t7_off_matched_dummy_kem(raw_92: &[u8], tls_binding: &[u8; 32]) {
     }
 }
 
+/// Atomically check cap and record one auth failure under `conn_ctx` lock (P1-e).
+/// Returns `true` if `MAX_CONN_AUTH_FAILURES` was already reached (emit `429`), else increments and returns `false`.
+fn record_auth_failure_atomic(conn_ctx: &Mutex<ConnContext>) -> bool {
+    let mut ctx = conn_ctx.lock().unwrap();
+    if ctx.auth_failures >= MAX_CONN_AUTH_FAILURES {
+        true
+    } else {
+        ctx.auth_failures = ctx.auth_failures.saturating_add(1);
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_request(
     req: Request<h2::RecvStream>,
@@ -404,6 +469,7 @@ async fn handle_http_request(
     conn_cancel: CancellationToken,
     conn_abort: ConnectionAbortHandle,
     active_carrier: Arc<Mutex<Option<Arc<KiteServerCarrier>>>>,
+    carrier_state_notify: Arc<Notify>,
     opts: KiteServerOptions,
 ) {
     let method = req.method().clone();
@@ -474,14 +540,14 @@ async fn handle_http_request(
             return;
         };
 
-        // P1-1: On T7-OFF, execute matched dummy KEM work + increment auth_failures identically to Kite-ON fail!
+        // P1-1 / P1-e: On T7-OFF, execute matched dummy KEM work + atomic failure check identically to Kite-ON fail!
         if !opts.kite_enabled {
             run_t7_off_matched_dummy_kem(&raw_92, &tls_binding);
-            {
-                let mut ctx = conn_ctx.lock().unwrap();
-                ctx.auth_failures = ctx.auth_failures.saturating_add(1);
-            }
-            let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+            let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                too_many_requests_response(&method, &path_raw, &headers)
+            } else {
+                handle_cover_request(&method, &path_raw, &headers)
+            };
             send_simple_response(respond, r, b);
             return;
         }
@@ -506,22 +572,22 @@ async fn handle_http_request(
         let opened = match opened {
             Ok(o) => o,
             Err(_) => {
-                {
-                    let mut ctx = conn_ctx.lock().unwrap();
-                    ctx.auth_failures = ctx.auth_failures.saturating_add(1);
-                }
-                let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                    too_many_requests_response(&method, &path_raw, &headers)
+                } else {
+                    handle_cover_request(&method, &path_raw, &headers)
+                };
                 send_simple_response(respond, r, b);
                 return;
             }
         };
 
         let Some(user_rec) = creds.users.get(&opened.user_id) else {
-            {
-                let mut ctx = conn_ctx.lock().unwrap();
-                ctx.auth_failures = ctx.auth_failures.saturating_add(1);
-            }
-            let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+            let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                too_many_requests_response(&method, &path_raw, &headers)
+            } else {
+                handle_cover_request(&method, &path_raw, &headers)
+            };
             send_simple_response(respond, r, b);
             return;
         };
@@ -556,8 +622,13 @@ async fn handle_http_request(
                     };
                 }
                 _ => {
-                    ctx.auth_failures = ctx.auth_failures.saturating_add(1);
-                    let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                    let (r, b) = if ctx.auth_failures >= MAX_CONN_AUTH_FAILURES {
+                        too_many_requests_response(&method, &path_raw, &headers)
+                    } else {
+                        ctx.auth_failures = ctx.auth_failures.saturating_add(1);
+                        handle_cover_request(&method, &path_raw, &headers)
+                    };
+                    drop(ctx);
                     send_simple_response(respond, r, b);
                     return;
                 }
@@ -577,13 +648,13 @@ async fn handle_http_request(
 
     // Route 2: POST /v1/sync/channel (full-duplex bidirectional Kite carrier)
     if method == Method::POST && path_raw == PATH_SYNC_CHANNEL {
-        // P1-1: On T7-OFF, increment auth_failures identically to Kite-ON miss!
+        // P1-1 / P1-e: On T7-OFF, check & increment auth_failures atomically identically to Kite-ON miss!
         if !opts.kite_enabled {
-            {
-                let mut ctx = conn_ctx.lock().unwrap();
-                ctx.auth_failures = ctx.auth_failures.saturating_add(1);
-            }
-            let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+            let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                too_many_requests_response(&method, &path_raw, &headers)
+            } else {
+                handle_cover_request(&method, &path_raw, &headers)
+            };
             send_simple_response(respond, r, b);
             return;
         }
@@ -593,7 +664,7 @@ async fn handle_http_request(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "));
 
-        let authed_user_name = match presented {
+        let authed_identity = match presented {
             Some(tok) if tok.len() == SESSION_TOKEN_B64_LEN => {
                 // P1-12: Re-check latest CredentialStore BEFORE transitioning AUTHED -> CHANNEL_ACTIVE
                 // so a user deleted or secret-rotated while in AUTHED cannot open a channel!
@@ -612,9 +683,11 @@ async fn handle_http_request(
                             .map(|u| u.secret_hash == *secret_hash && u.name == *user_name)
                             .unwrap_or(false);
                         if still_valid {
+                            let uid = *user_id;
                             let name = user_name.clone();
+                            let sh = *secret_hash;
                             ctx.state = ConnAuthState::ChannelActive;
-                            Some(name)
+                            Some((uid, name, sh))
                         } else {
                             None
                         }
@@ -625,12 +698,12 @@ async fn handle_http_request(
             _ => None,
         };
 
-        let Some(user_name) = authed_user_name else {
-            {
-                let mut ctx = conn_ctx.lock().unwrap();
-                ctx.auth_failures = ctx.auth_failures.saturating_add(1);
-            }
-            let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+        let Some((authed_user_id, user_name, authed_secret_hash)) = authed_identity else {
+            let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                too_many_requests_response(&method, &path_raw, &headers)
+            } else {
+                handle_cover_request(&method, &path_raw, &headers)
+            };
             send_simple_response(respond, r, b);
             return;
         };
@@ -662,19 +735,39 @@ async fn handle_http_request(
         );
         let carrier = Arc::new(carrier);
 
-        // P1-11: RAII guard ensures active_carrier slot is ALWAYS cleared and carrier aborted on exit
+        // P0-A + P1-11: Set active_carrier, notify H2 loop, and attach RAII guard
         *active_carrier.lock().unwrap() = Some(Arc::clone(&carrier));
+        carrier_state_notify.notify_one();
         let _carrier_slot_guard = ActiveCarrierSlotGuard {
             slot: Arc::clone(&active_carrier),
+            notify: Arc::clone(&carrier_state_notify),
+            conn_cancel: conn_cancel.clone(),
         };
 
         // K3 + P0-2: Register active carrier ONLY after entering CHANNEL_ACTIVE
         let conn_guard = Arc::new(opts.stats.register_connection(
-            user_name,
+            user_name.clone(),
             peer_addr,
             conn_cancel.clone(),
             Arc::downgrade(&carrier),
         ));
+
+        // P1-d: Post-registration credential re-check closes the race window where PUT /configs
+        // swaps credentials and runs kick_user() right before register_connection() finishes!
+        let still_authorized = {
+            let live_creds = opts.credentials.load();
+            live_creds
+                .users
+                .get(&authed_user_id)
+                .map(|u| u.secret_hash == authed_secret_hash && u.name == user_name)
+                .unwrap_or(false)
+        };
+        if !still_authorized {
+            let _ = active_carrier.lock().unwrap().take();
+            carrier.abort();
+            conn_cancel.cancel();
+            return;
+        }
 
         // K9: If pre-signed 76-byte PROFILE_PUSH is configured, emit one 0x9 frame immediately
         if let Some(payload_76) = **opts.profile_push_payload.load() {
