@@ -5,6 +5,7 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   kite-verify:
@@ -30,3 +31,17 @@ jobs:
 
       - name: Check clash-lib with Kite outbound (ring feature)
         run: cargo test -p clash-lib --lib --no-default-features --features zero_copy,ring kite
+
+  # Linux x86_64 kite-server for node deployment (1C1G nodes cannot build Rust).
+  kite-server-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build kite-server (release)
+        run: cargo build --release -p kite-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kite-server-linux-x86_64
+          path: target/release/kite-server
+          retention-days: 14
