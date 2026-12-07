@@ -10,7 +10,7 @@ jobs:
   kite-verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Assert rustls uses ONLY ring (no aws-lc-rs) in kite-core and kite-server (P1-3)
