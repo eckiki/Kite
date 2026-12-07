@@ -175,8 +175,13 @@ impl RawFrame {
     }
 
     pub fn encoded_len(&self) -> usize {
+        let effective_flags = if self.pad_len > 255 {
+            self.flags | FLAG_EXT_PAD
+        } else {
+            self.flags
+        };
         BASE_HEADER_LEN
-            + Self::opt_len(self.frame_type, self.flags)
+            + Self::opt_len(self.frame_type, effective_flags)
             + self.payload.len()
             + self.pad_len as usize
     }

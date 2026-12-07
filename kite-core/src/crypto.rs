@@ -10,7 +10,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -146,6 +146,7 @@ pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
 
 /// RFC 5869 `HKDF-Expand(PRK, info, L)` using SHA-256 (`L <= 255 * 32`).
 pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], len: usize) -> Vec<u8> {
+    assert!(len <= 255 * 32, "HKDF-Expand output length exceeds 255*32");
     let mut out = Vec::with_capacity(len);
     let mut t: Vec<u8> = Vec::new();
     let mut counter: u8 = 1;
@@ -157,8 +158,11 @@ pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], len: usize) -> Vec<u8> {
         t = mac.finalize().into_bytes().to_vec();
         let take = (len - out.len()).min(t.len());
         out.extend_from_slice(&t[..take]);
-        counter = counter.checked_add(1).expect("HKDF output length overflow");
+        if out.len() < len {
+            counter = counter.checked_add(1).expect("HKDF output length overflow");
+        }
     }
+    t.zeroize();
     out
 }
 
@@ -196,22 +200,37 @@ pub fn tls13_exporter_sha256(
 }
 
 /// Normalize HTTP/2 `:authority`: ASCII lowercase, preserve IPv6 brackets, strip default `:443`.
+/// Rejects empty hosts, control characters, whitespace, and malformed `":443"` / `"[]"`.
 pub fn normalize_authority(raw: &str) -> Result<String, CryptoError> {
-    if raw.is_empty() || !raw.is_ascii() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+    if raw.is_empty()
+        || !raw.is_ascii()
+        || raw.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
         return Err(CryptoError::InvalidAuthority);
     }
     let lower = raw.to_ascii_lowercase();
     if let Some(stripped) = lower.strip_suffix(":443") {
+        if stripped.is_empty() {
+            return Err(CryptoError::InvalidAuthority);
+        }
         // Ensure we don't strip inside an unbracketed IPv6 literal.
         if stripped.starts_with('[') {
-            if stripped.ends_with(']') {
+            if stripped.ends_with(']') && stripped.len() > 2 {
                 return Ok(stripped.to_string());
             }
             return Err(CryptoError::InvalidAuthority);
         }
-        if !stripped.contains(':') && !stripped.is_empty() {
+        if !stripped.contains(':') {
             return Ok(stripped.to_string());
         }
+        return Err(CryptoError::InvalidAuthority);
+    }
+    if lower.starts_with('[') {
+        if lower == "[]" || lower.starts_with("[]:") {
+            return Err(CryptoError::InvalidAuthority);
+        }
+    } else if lower.starts_with(':') {
+        return Err(CryptoError::InvalidAuthority);
     }
     Ok(lower)
 }
@@ -286,21 +305,21 @@ pub fn seal_auth_token_deterministic(
     let kem_ss = x25519_checked(ek_priv_bytes, server_static_pub)?;
     let aad_common = build_aad_common("GET", authority_norm, path_raw, tls_binding);
 
-    // Step 1: KEM User Locator
+    // Step 1: KEM User Locator (Zeroizing guards guarantee cleanup on early `?` return)
     let mut salt_loc = Vec::with_capacity(64);
     salt_loc.extend_from_slice(tls_binding);
     salt_loc.extend_from_slice(&ek_pub);
-    let mut prk_loc = hkdf_extract(&salt_loc, &kem_ss.0);
+    let prk_loc = Zeroizing::new(hkdf_extract(&salt_loc, &kem_ss.0));
 
     let mut info_loc_key = Vec::with_capacity(INFO_LOC_KEY.len() + 1);
     info_loc_key.extend_from_slice(INFO_LOC_KEY);
     info_loc_key.push(key_epoch);
-    let mut k_loc_v = hkdf_expand(&prk_loc, &info_loc_key, 32);
+    let k_loc_v = Zeroizing::new(hkdf_expand(&prk_loc, &info_loc_key, 32));
 
     let mut info_loc_nonce = Vec::with_capacity(INFO_LOC_NONCE.len() + 1);
     info_loc_nonce.extend_from_slice(INFO_LOC_NONCE);
     info_loc_nonce.push(key_epoch);
-    let nonce_loc_v = hkdf_expand(&prk_loc, &info_loc_nonce, 12);
+    let nonce_loc_v = Zeroizing::new(hkdf_expand(&prk_loc, &info_loc_nonce, 12));
 
     let mut aad_loc = Vec::with_capacity(aad_common.len() + 1);
     aad_loc.extend_from_slice(&aad_common);
@@ -316,25 +335,23 @@ pub fn seal_auth_token_deterministic(
             },
         )
         .map_err(|_| CryptoError::AeadFailed)?;
-    prk_loc.zeroize();
-    k_loc_v.zeroize();
 
     // Step 2: User Auth Envelope + independent K_srv
     let mut salt_auth = Vec::with_capacity(72);
     salt_auth.extend_from_slice(tls_binding);
     salt_auth.extend_from_slice(&ek_pub);
     salt_auth.extend_from_slice(user_id);
-    let mut prk_auth = hkdf_extract(&salt_auth, user_secret);
+    let prk_auth = Zeroizing::new(hkdf_extract(&salt_auth, user_secret));
 
     let mut info_auth_key = Vec::with_capacity(INFO_AUTH_KEY.len() + 1);
     info_auth_key.extend_from_slice(INFO_AUTH_KEY);
     info_auth_key.push(key_epoch);
-    let mut k_auth_v = hkdf_expand(&prk_auth, &info_auth_key, 32);
+    let k_auth_v = Zeroizing::new(hkdf_expand(&prk_auth, &info_auth_key, 32));
 
     let mut info_srv_mac = Vec::with_capacity(INFO_SRV_MAC.len() + 1);
     info_srv_mac.extend_from_slice(INFO_SRV_MAC);
     info_srv_mac.push(key_epoch);
-    let k_srv_v = hkdf_expand(&prk_auth, &info_srv_mac, 32);
+    let k_srv_v = Zeroizing::new(hkdf_expand(&prk_auth, &info_srv_mac, 32));
     let mut k_srv = [0u8; 32];
     k_srv.copy_from_slice(&k_srv_v);
 
@@ -359,8 +376,6 @@ pub fn seal_auth_token_deterministic(
             },
         )
         .map_err(|_| CryptoError::AeadFailed)?;
-    prk_auth.zeroize();
-    k_auth_v.zeroize();
 
     let mut raw_token = [0u8; RAW_TOKEN_LEN];
     raw_token[0] = key_epoch;
@@ -462,21 +477,21 @@ where
 
     let aad_common = build_aad_common("GET", authority_norm, path_raw, tls_binding);
 
-    // Step 1 decrypt
+    // Step 1 decrypt (Zeroizing guards guarantee cleanup on early `?` return)
     let mut salt_loc = Vec::with_capacity(64);
     salt_loc.extend_from_slice(tls_binding);
     salt_loc.extend_from_slice(&ek_pub);
-    let mut prk_loc = hkdf_extract(&salt_loc, &kem_ss.0);
+    let prk_loc = Zeroizing::new(hkdf_extract(&salt_loc, &kem_ss.0));
 
     let mut info_loc_key = Vec::with_capacity(INFO_LOC_KEY.len() + 1);
     info_loc_key.extend_from_slice(INFO_LOC_KEY);
     info_loc_key.push(key_epoch);
-    let mut k_loc_v = hkdf_expand(&prk_loc, &info_loc_key, 32);
+    let k_loc_v = Zeroizing::new(hkdf_expand(&prk_loc, &info_loc_key, 32));
 
     let mut info_loc_nonce = Vec::with_capacity(INFO_LOC_NONCE.len() + 1);
     info_loc_nonce.extend_from_slice(INFO_LOC_NONCE);
     info_loc_nonce.push(key_epoch);
-    let nonce_loc_v = hkdf_expand(&prk_loc, &info_loc_nonce, 12);
+    let nonce_loc_v = Zeroizing::new(hkdf_expand(&prk_loc, &info_loc_nonce, 12));
 
     let mut aad_loc = Vec::with_capacity(aad_common.len() + 1);
     aad_loc.extend_from_slice(&aad_common);
@@ -492,8 +507,6 @@ where
             },
         )
         .map_err(|_| CryptoError::AeadFailed)?;
-    prk_loc.zeroize();
-    k_loc_v.zeroize();
 
     if uid_vec.len() != 8 {
         return Err(CryptoError::InvalidLength);
@@ -502,23 +515,22 @@ where
     user_id.copy_from_slice(&uid_vec);
 
     // Step 2 decrypt
-    let mut user_secret = lookup_user_secret(&user_id).ok_or(CryptoError::UnknownUser)?;
+    let user_secret = Zeroizing::new(lookup_user_secret(&user_id).ok_or(CryptoError::UnknownUser)?);
     let mut salt_auth = Vec::with_capacity(72);
     salt_auth.extend_from_slice(tls_binding);
     salt_auth.extend_from_slice(&ek_pub);
     salt_auth.extend_from_slice(&user_id);
-    let mut prk_auth = hkdf_extract(&salt_auth, &user_secret);
-    user_secret.zeroize();
+    let prk_auth = Zeroizing::new(hkdf_extract(&salt_auth, &*user_secret));
 
     let mut info_auth_key = Vec::with_capacity(INFO_AUTH_KEY.len() + 1);
     info_auth_key.extend_from_slice(INFO_AUTH_KEY);
     info_auth_key.push(key_epoch);
-    let mut k_auth_v = hkdf_expand(&prk_auth, &info_auth_key, 32);
+    let k_auth_v = Zeroizing::new(hkdf_expand(&prk_auth, &info_auth_key, 32));
 
     let mut info_srv_mac = Vec::with_capacity(INFO_SRV_MAC.len() + 1);
     info_srv_mac.extend_from_slice(INFO_SRV_MAC);
     info_srv_mac.push(key_epoch);
-    let k_srv_v = hkdf_expand(&prk_auth, &info_srv_mac, 32);
+    let k_srv_v = Zeroizing::new(hkdf_expand(&prk_auth, &info_srv_mac, 32));
     let mut k_srv = [0u8; 32];
     k_srv.copy_from_slice(&k_srv_v);
 
@@ -528,17 +540,17 @@ where
     aad_auth.extend_from_slice(enc_user_id);
 
     let cipher_auth = ChaCha20Poly1305::new(Key::from_slice(&k_auth_v));
-    let pt = cipher_auth
-        .decrypt(
-            Nonce::from_slice(nonce_auth),
-            Payload {
-                msg: auth_body,
-                aad: &aad_auth,
-            },
-        )
-        .map_err(|_| CryptoError::AeadFailed)?;
-    prk_auth.zeroize();
-    k_auth_v.zeroize();
+    let pt = Zeroizing::new(
+        cipher_auth
+            .decrypt(
+                Nonce::from_slice(nonce_auth),
+                Payload {
+                    msg: auth_body,
+                    aad: &aad_auth,
+                },
+            )
+            .map_err(|_| CryptoError::AeadFailed)?,
+    );
 
     if pt.len() != 7 {
         return Err(CryptoError::InvalidLength);
@@ -617,34 +629,38 @@ pub fn encode_auth_response_json(session_token_43: &str, server_mac_43: &str) ->
     Ok(s)
 }
 
-/// Strictly parse the 121-byte canonical `200 OK` JSON (UTF-8 no BOM, no whitespace, no duplicate/unknown keys).
+/// Strictly parse the 121-byte canonical `200 OK` JSON (UTF-8 no BOM, pure ASCII, no whitespace,
+/// no duplicate/unknown keys). Slices raw bytes after ASCII check so multi-byte UTF-8 NEVER panics (P1-16).
 pub fn decode_auth_response_json(body: &[u8]) -> Result<(SessionToken, String), CryptoError> {
-    if body.len() != AUTH_RESPONSE_JSON_LEN {
+    if body.len() != AUTH_RESPONSE_JSON_LEN || !body.is_ascii() {
         return Err(CryptoError::InvalidAuthResponseJson);
     }
-    let s = std::str::from_utf8(body).map_err(|_| CryptoError::InvalidAuthResponseJson)?;
-    const PREFIX: &str = "{\"status\":\"ok\",\"token\":\"";
-    const MID: &str = "\",\"sig\":\"";
-    const SUFFIX: &str = "\"}";
+    const PREFIX: &[u8] = b"{\"status\":\"ok\",\"token\":\"";
+    const MID: &[u8] = b"\",\"sig\":\"";
+    const SUFFIX: &[u8] = b"\"}";
 
-    let rest = s
+    let rest = body
         .strip_prefix(PREFIX)
         .ok_or(CryptoError::InvalidAuthResponseJson)?;
     if rest.len() != SESSION_TOKEN_B64_LEN + MID.len() + SESSION_TOKEN_B64_LEN + SUFFIX.len() {
         return Err(CryptoError::InvalidAuthResponseJson);
     }
-    let token_str = &rest[..SESSION_TOKEN_B64_LEN];
+    let token_bytes = &rest[..SESSION_TOKEN_B64_LEN];
     let after_tok = &rest[SESSION_TOKEN_B64_LEN..];
     let after_mid = after_tok
         .strip_prefix(MID)
         .ok_or(CryptoError::InvalidAuthResponseJson)?;
-    let sig_str = &after_mid[..SESSION_TOKEN_B64_LEN];
+    let sig_bytes_ascii = &after_mid[..SESSION_TOKEN_B64_LEN];
     if &after_mid[SESSION_TOKEN_B64_LEN..] != SUFFIX {
         return Err(CryptoError::InvalidAuthResponseJson);
     }
+    let token_str =
+        std::str::from_utf8(token_bytes).map_err(|_| CryptoError::InvalidAuthResponseJson)?;
+    let sig_str =
+        std::str::from_utf8(sig_bytes_ascii).map_err(|_| CryptoError::InvalidAuthResponseJson)?;
     let token = SessionToken::from_ascii_43(token_str)?;
-    let sig_bytes = decode_strict_b64url(sig_str)?;
-    if sig_bytes.len() != 32 {
+    let sig_decoded = decode_strict_b64url(sig_str)?;
+    if sig_decoded.len() != 32 {
         return Err(CryptoError::InvalidAuthResponseJson);
     }
     Ok((token, sig_str.to_string()))
@@ -722,13 +738,13 @@ pub fn verify_profile_push_sig(
     let sig = Signature::from_bytes(sig_bytes);
 
     if let Ok(vk) = VerifyingKey::from_bytes(primary_pub) {
-        if vk.verify(&sig_input, &sig).is_ok() {
+        if vk.verify_strict(&sig_input, &sig).is_ok() {
             return Ok(());
         }
     }
     if let Some(b_pub) = backup_pub {
         if let Ok(vk) = VerifyingKey::from_bytes(b_pub) {
-            if vk.verify(&sig_input, &sig).is_ok() {
+            if vk.verify_strict(&sig_input, &sig).is_ok() {
                 return Ok(());
             }
         }

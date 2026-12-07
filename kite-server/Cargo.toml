@@ -17,6 +17,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
@@ -31,6 +32,7 @@ zeroize = { version = "1", features = ["derive"] }
 tikv-jemallocator = { version = "0.7", features = ["background_threads"] }
 
 [dev-dependencies]
+base64 = "0.22"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http2", "server"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }

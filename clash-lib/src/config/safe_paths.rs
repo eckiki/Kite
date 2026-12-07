@@ -67,7 +67,7 @@ impl SafePaths {
             .ok_or_else(|| Error::Operation("missing path policy".into()))
     }
 
-    fn from_settings(
+    pub(crate) fn from_settings(
         directory: &Path,
         compatibility: bool,
         safe_paths: &std::ffi::OsStr,
@@ -286,6 +286,7 @@ impl SafePaths {
             }
             #[cfg(feature = "tailscale")]
             Proxy::Tailscale(p) => return self.optional(&mut p.state_dir),
+            Proxy::Kite(p) => return self.optional(&mut p.profile_state_path),
             _ => return Ok(()),
         };
         self.pem(cert)?;

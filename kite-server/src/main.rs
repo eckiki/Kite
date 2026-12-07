@@ -1,5 +1,5 @@
 //! `kite-server` single-binary entrypoint (1C1G, zero DB, DNS-01 cert hot-reload,
-//! optional loopback-only Mirage controller, `--check` config validator).
+//! process-level cgroup v2 memory monitor, optional loopback-only Mirage controller, `--check`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -12,8 +12,12 @@ use tracing_subscriber::EnvFilter;
 
 use kite_core::transport::build_server_tls_config_with_resolver;
 use kite_server::cert_reload::{ReloadableCertResolver, load_certified_key_from_pem};
-use kite_server::cgroup::memory_provider_for_config;
-use kite_server::config::{CredentialStore, ServerFileConfig, parse_profile_push_payload};
+use kite_server::cgroup::{
+    read_memory_current_from_path, resolve_memory_cgroup_path_checked, spawn_memory_monitor,
+};
+use kite_server::config::{
+    CredentialStore, ServerFileConfig, StaticServerSettings, parse_profile_push_payload,
+};
 use kite_server::controller::{
     ControllerSecret, ControllerState, bind_controller_listener, run_controller,
 };
@@ -89,20 +93,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let creds = CredentialStore::from_config(&file_cfg)?;
     let profile_push = parse_profile_push_payload(&file_cfg)?;
 
-    // Validate listen_addr syntax and cert/key pair match (K6 + K8)
+    // Validate listen_addr syntax, cgroup path (P2-12), and cert/key pair match (K6 + K8)
     let _parsed_listen: SocketAddr = file_cfg
         .listen_addr
         .parse()
         .map_err(|e| format!("invalid listen_addr `{}`: {e}", file_cfg.listen_addr))?;
+    let cgroup_path = resolve_memory_cgroup_path_checked(
+        file_cfg.memory_cgroup_path.as_deref(),
+        file_cfg.allow_missing_cgroup,
+    )?;
     load_certified_key_from_pem(&file_cfg.cert_path, &file_cfg.key_path)?;
 
-    // K8: --check validates config, keys, profile_push, and cert/key match then exits 0
+    if profile_push.is_some() {
+        // P1-15: Remind operators that clients MUST have matching profile-public-keys configured
+        tracing::info!(
+            "profile_push is enabled; ensure all connecting clients have matching profile-public-keys configured"
+        );
+    }
+
+    // K8: --check validates config, keys, cgroup path, profile_push, and cert/key match then exits 0
     if cli.check_only {
         tracing::info!(
             config = %cli.config_path.display(),
             users = creds.users.len(),
             key_epochs = creds.key_epochs.len(),
             has_profile_push = profile_push.is_some(),
+            cgroup_path = ?cgroup_path,
             "configuration check passed"
         );
         return Ok(());
@@ -124,8 +140,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     // Out-of-process DNS-01 certificate hot-reloader (NO rustls-acme TLS-ALPN-01!)
-    let resolver =
-        ReloadableCertResolver::from_pem_files(file_cfg.cert_path.clone(), file_cfg.key_path.clone())?;
+    let resolver = ReloadableCertResolver::from_pem_files(
+        file_cfg.cert_path.clone(),
+        file_cfg.key_path.clone(),
+    )?;
 
     let reload_handle = Arc::clone(&resolver);
     let reload_secs = file_cfg.cert_reload_secs.max(10);
@@ -152,14 +170,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     opts.kite_enabled = file_cfg.kite_enabled;
     opts.shaping_enabled = file_cfg.shaping_enabled;
     opts.connect_timeout = Duration::from_millis(file_cfg.connect_timeout_ms);
-    opts.memory_provider = memory_provider_for_config(file_cfg.memory_cgroup_path.as_deref());
+
+    // P0-2 + P1-14: Single process-level cgroup v2 memory sampler driving node-wide high-watermark
+    // and cross-connection MemEvict / exit re-evaluation off the hot tokio path!
+    let mem_reader: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || match &cgroup_path {
+        Some(p) => read_memory_current_from_path(p),
+        None => 0,
+    });
+    let _mem_monitor = spawn_memory_monitor(
+        Arc::clone(&opts.global_budget),
+        Arc::clone(&opts.stats),
+        mem_reader,
+        Duration::from_millis(100),
+    );
 
     if let Some((ctrl_listener, ctrl_secret)) = controller_listener {
         let ctrl_local = ctrl_listener.local_addr()?;
         let ctrl_state = ControllerState {
             secret: Arc::new(ctrl_secret),
             config_path: Arc::new(Mutex::new(cli.config_path.clone())),
-            listen_addr: file_cfg.listen_addr.clone(),
+            static_settings: StaticServerSettings::from_file_config(&file_cfg),
+            reload_lock: Arc::new(Mutex::new(())),
             credentials: Arc::clone(&creds_swap),
             profile_push_payload: Arc::clone(&opts.profile_push_payload),
             cert_resolver: Some(Arc::clone(&resolver)),

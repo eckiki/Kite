@@ -1,23 +1,27 @@
-//! cgroup v2 `memory.current` path derivation and reader (§7.3, K7).
+//! cgroup v2 `memory.current` path derivation, strict checks, and process-level sampler
+//! (§7.3, K7, P0-2, P1-14, P2-12).
 //!
-//! Under systemd services/scopes, `/sys/fs/cgroup/memory.current` is the root cgroup
-//! (which does not exist or reads as 0). This module:
-//! 1. Uses explicit TOML `memory_cgroup_path` if configured.
-//! 2. Otherwise parses `/proc/self/cgroup` (v2 unified hierarchy `0::<rel_path>`) to
-//!    derive `/sys/fs/cgroup<rel_path>/memory.current`, logging a warning on failure.
+//! - Uses explicit TOML `memory_cgroup_path` if configured.
+//! - Otherwise parses `/proc/self/cgroup` (`0::<rel_path>`) to derive
+//!   `/sys/fs/cgroup<rel_path>/memory.current`, falling back to `/sys/fs/cgroup/memory.current`
+//!   if inside a container where the relative slice is mounted at root (P2-12).
+//! - Drives a single process-level background sampling task (`spawn_memory_monitor`) so hot
+//!   credit paths NEVER block Tokio worker threads with synchronous sysfs reads (P1-14), and
+//!   triggers cross-connection `STREAM_RST(MemEvict)` / high-watermark exit re-evaluation (P0-2).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+use kite_core::HIGH_WATERMARK_ENTER_BYTES;
+use kite_core::credit::{GlobalCreditBudget, WatermarkTransition, select_mem_evict_victims};
+
+use crate::stats::StatsAndRegistry;
 
 /// Parse `/proc/self/cgroup` content and derive the cgroup v2 `memory.current` file path.
-///
-/// Examples:
-/// - `"0::/system.slice/kite-server.service\n"` -> `Some("/sys/fs/cgroup/system.slice/kite-server.service/memory.current")`
-/// - `"0::/\n"` -> `Some("/sys/fs/cgroup/memory.current")`
 pub fn parse_proc_self_cgroup_v2(content: &str) -> Option<PathBuf> {
     for line in content.lines() {
         let trimmed = line.trim();
-        // cgroup v2 unified hierarchy line has the form `0::<path>`
         if let Some(rel) = trimmed.strip_prefix("0::") {
             let rel_clean = rel.trim_start_matches('/');
             let mut base = PathBuf::from("/sys/fs/cgroup");
@@ -31,47 +35,78 @@ pub fn parse_proc_self_cgroup_v2(content: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolve the `memory.current` path from explicit config or `/proc/self/cgroup`.
-pub fn resolve_memory_cgroup_path(explicit: Option<&Path>) -> Option<PathBuf> {
+/// Resolve cgroup v2 `memory.current` path strictly (P2-12).
+/// On Linux, returns `Err(...)` if neither derived nor root `/sys/fs/cgroup/memory.current`
+/// is readable when `allow_missing_cgroup == false`.
+pub fn resolve_memory_cgroup_path_checked(
+    explicit: Option<&Path>,
+    allow_missing_cgroup: bool,
+) -> Result<Option<PathBuf>, String> {
     if let Some(p) = explicit {
-        return Some(p.to_path_buf());
+        if p.exists() && std::fs::read_to_string(p).is_ok() {
+            return Ok(Some(p.to_path_buf()));
+        }
+        if allow_missing_cgroup {
+            tracing::warn!(
+                path = %p.display(),
+                "configured memory_cgroup_path is unreadable; continuing because allow_missing_cgroup=true"
+            );
+            return Ok(Some(p.to_path_buf()));
+        }
+        return Err(format!(
+            "configured memory_cgroup_path `{}` does not exist or is unreadable",
+            p.display()
+        ));
     }
 
     #[cfg(target_os = "linux")]
     {
-        match std::fs::read_to_string("/proc/self/cgroup") {
-            Ok(content) => match parse_proc_self_cgroup_v2(&content) {
-                Some(path) => {
-                    if path.exists() {
-                        return Some(path);
-                    }
-                    tracing::warn!(
-                        path = %path.display(),
-                        "derived cgroup v2 memory.current path does not exist; high-watermark memory reading will be 0"
-                    );
-                    return Some(path);
-                }
-                None => {
-                    tracing::warn!(
-                        "could not find cgroup v2 unified entry (`0::`) in /proc/self/cgroup; high-watermark memory reading will be 0"
-                    );
-                    return None;
-                }
-            },
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "failed to read /proc/self/cgroup; high-watermark memory reading will be 0"
-                );
-                return None;
+        let root_fallback = PathBuf::from("/sys/fs/cgroup/memory.current");
+        let derived = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|c| parse_proc_self_cgroup_v2(&c));
+
+        if let Some(path) = derived {
+            if path.exists() && std::fs::read_to_string(&path).is_ok() {
+                return Ok(Some(path));
             }
+            // P2-12: Inside containers, /proc/self/cgroup slice may be mounted at /sys/fs/cgroup
+            if root_fallback.exists() && std::fs::read_to_string(&root_fallback).is_ok() {
+                tracing::warn!(
+                    derived = %path.display(),
+                    fallback = %root_fallback.display(),
+                    "derived cgroup v2 path missing (container namespace); falling back to root cgroup"
+                );
+                return Ok(Some(root_fallback));
+            }
+        } else if root_fallback.exists() && std::fs::read_to_string(&root_fallback).is_ok() {
+            return Ok(Some(root_fallback));
+        }
+
+        if allow_missing_cgroup {
+            tracing::warn!(
+                "cgroup v2 memory.current unavailable; continuing because allow_missing_cgroup=true"
+            );
+            Ok(None)
+        } else {
+            Err(
+                "cgroup v2 memory.current not found or unreadable (set `memory_cgroup_path` or `allow_missing_cgroup = true` for non-cgroup dev hosts)".into()
+            )
         }
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        None
+        let _ = allow_missing_cgroup;
+        Ok(None)
     }
+}
+
+/// Resolve the `memory.current` path without failing startup (legacy helper for tests).
+pub fn resolve_memory_cgroup_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    resolve_memory_cgroup_path_checked(explicit, true)
+        .ok()
+        .flatten()
 }
 
 /// Read current memory usage in bytes from a resolved `memory.current` path.
@@ -84,7 +119,7 @@ pub fn read_memory_current_from_path(path: &Path) -> u64 {
     0
 }
 
-/// Build a memory provider closure backed by explicit or auto-derived cgroup v2 path.
+/// Build a memory reader closure backed by explicit or auto-derived cgroup v2 path.
 pub fn memory_provider_for_config(explicit: Option<&Path>) -> Arc<dyn Fn() -> u64 + Send + Sync> {
     let resolved = resolve_memory_cgroup_path(explicit);
     Arc::new(move || match &resolved {
@@ -93,7 +128,78 @@ pub fn memory_provider_for_config(explicit: Option<&Path>) -> Arc<dyn Fn() -> u6
     })
 }
 
-/// Default production memory provider (auto-derives from `/proc/self/cgroup` on Linux).
+/// Default production memory reader closure.
 pub fn default_memory_provider() -> Arc<dyn Fn() -> u64 + Send + Sync> {
     memory_provider_for_config(None)
+}
+
+/// Run ONE process-level memory sample + cross-connection `MemEvict` / exit re-evaluation pass (P0-2, P1-14).
+///
+/// Exposed publicly so integration tests can drive deterministic `MemEvict` checks directly.
+pub fn poll_memory_budget_once(
+    budget: &GlobalCreditBudget,
+    stats: &StatsAndRegistry,
+    memory_current: u64,
+) -> usize {
+    let transition = budget.update_memory_sample(memory_current);
+    let mut evicted_count = 0usize;
+
+    if budget.is_high_watermark()
+        && memory_current.saturating_add(budget.sum_granted()) >= HIGH_WATERMARK_ENTER_BYTES
+    {
+        // Collect ALL active streams across ALL carriers in this node (P0-2!)
+        let global_streams = stats.snapshot_all_carrier_streams();
+        if !global_streams.is_empty() {
+            // Assign synthetic dense index 0..N so `select_mem_evict_victims` ranks globally by G+P desc
+            let ranked_input: Vec<(u32, u32, u32)> = global_streams
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, _, g, p))| (idx as u32, *g, *p))
+                .collect();
+
+            let victim_indices = select_mem_evict_victims(memory_current, &ranked_input);
+            for v_idx in victim_indices {
+                if let Some((carrier, stream_id, _, _)) = global_streams.get(v_idx as usize) {
+                    carrier.evict_stream_mem(*stream_id);
+                    evicted_count += 1;
+                }
+            }
+        }
+    } else if matches!(transition, WatermarkTransition::Exited) {
+        // Exited high-watermark (< 480 MiB): re-evaluate window expansion across ALL active carriers (P0-2)
+        stats.reevaluate_all_carrier_credits();
+    }
+
+    evicted_count
+}
+
+/// Spawn the single process-level cgroup memory sampler task (P0-2 + P1-14).
+/// Reads sysfs asynchronously on a blocking pool off the hot lock, updates `GlobalCreditBudget`,
+/// drives cross-connection `MemEvict`, and re-evaluates expansion on high-watermark exit.
+pub fn spawn_memory_monitor(
+    budget: Arc<GlobalCreditBudget>,
+    stats: Arc<StatsAndRegistry>,
+    reader: Arc<dyn Fn() -> u64 + Send + Sync>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let r = Arc::clone(&reader);
+            let mem_cur = tokio::task::spawn_blocking(move || r())
+                .await
+                .unwrap_or(0);
+            let evicted = poll_memory_budget_once(&budget, &stats, mem_cur);
+            if evicted > 0 {
+                tracing::warn!(
+                    memory_current = mem_cur,
+                    sum_granted = budget.sum_granted(),
+                    evicted_streams = evicted,
+                    "high-watermark MemEvict triggered across carriers"
+                );
+            }
+        }
+    })
 }

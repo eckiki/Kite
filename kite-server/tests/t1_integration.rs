@@ -1043,7 +1043,75 @@ async fn t7_unauthenticated_equivalence_and_log_redaction() {
     assert_eq!(r4_off, r4_on);
     assert_eq!(r4_on.0, StatusCode::BAD_REQUEST);
 
-    // Case 5: Unified logger redaction check (zero secret leakage)
+    // Case 5: Dual Host header -> 400 Bad Request identically on BOTH sides (P2-5)
+    let make_dual_host = || {
+        let mut req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("https://sync.example.com{PATH_SYNC_SESSION}"))
+            .body(())
+            .unwrap();
+        req.headers_mut()
+            .append("host", HeaderValue::from_static("sync.example.com"));
+        req.headers_mut()
+            .append("host", HeaderValue::from_static("sync.example.com"));
+        req
+    };
+    let r5_off = send_probe(addr_off, make_dual_host()).await;
+    let r5_on = send_probe(addr_on, make_dual_host()).await;
+    assert_eq!(r5_off, r5_on);
+    assert_eq!(r5_on.0, StatusCode::BAD_REQUEST);
+
+    // Case 6 (P1-1): 5 consecutive invalid 123-char Base64URL tokens (including an X25519 low-order
+    // point!) on ONE connection MUST return the EXACT SAME status sequence [401, 401, 401, 429, 429]
+    // on BOTH T7-OFF and Kite-ON!
+    let mut low_order_raw = [0u8; 92];
+    low_order_raw[0] = 0x01;
+    // RFC 7748 §6.1 8-order low-order point in ek_pub[1..33]
+    low_order_raw[1..33].copy_from_slice(
+        &hex::decode("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800").unwrap(),
+    );
+    let low_order_b64 = {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(low_order_raw)
+    };
+    assert_eq!(low_order_b64.len(), 123);
+
+    let probe_seq = |addr: SocketAddr, token: String| {
+        let tls = Arc::clone(&cli_tls);
+        async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tls_s = TlsConnector::from(tls)
+                .connect(ServerName::try_from("sync.example.com").unwrap(), tcp)
+                .await
+                .unwrap();
+            let (mut cli, conn) = build_h2_client_builder()
+                .handshake::<_, Bytes>(tls_s)
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let mut statuses = Vec::new();
+            for _ in 0..5 {
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("https://sync.example.com{PATH_SYNC_SESSION}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(())
+                    .unwrap();
+                let (rf, _) = cli.send_request(req, true).unwrap();
+                let resp = rf.await.unwrap();
+                statuses.push(resp.status().as_u16());
+            }
+            statuses
+        }
+    };
+    let seq_off = probe_seq(addr_off, low_order_b64.clone()).await;
+    let seq_on = probe_seq(addr_on, low_order_b64).await;
+    assert_eq!(seq_off, vec![401, 401, 401, 429, 429]);
+    assert_eq!(seq_on, vec![401, 401, 401, 429, 429]);
+
+    // Case 7: Unified logger redaction check (zero secret leakage)
     let mut hm = HeaderMap::new();
     hm.insert("authorization", HeaderValue::from_static("Bearer TOPSECRET123"));
     hm.insert("cookie", HeaderValue::from_static("sid=SENSITIVE"));
@@ -1056,4 +1124,53 @@ async fn t7_unauthenticated_equivalence_and_log_redaction() {
             assert_eq!(v, "<redacted>");
         }
     }
+}
+
+#[tokio::test]
+async fn t1_ssrf_end_to_end_blocked_returns_rst_ssrf_blocked() {
+    let (cert, key, roots) = generate_test_cert("sync.example.com");
+    let srv_tls = build_server_tls_config(vec![cert], key).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+    let (creds, epoch, srv_pub, uid, usec) = test_credentials();
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+    let mut srv_opts = KiteServerOptions::new(srv_tls, creds);
+    srv_opts.allow_loopback_for_tests = false; // Production SSRF policy enabled!
+    srv_opts.shaping_enabled = false;
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    let carrier = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: epoch,
+        server_static_pub: srv_pub,
+        user_id: uid,
+        user_secret: usec,
+        tls_config: cli_tls,
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await
+    .unwrap();
+
+    let mut s = carrier
+        .open_stream(
+            TargetAddr::Ipv4(std::net::Ipv4Addr::LOCALHOST),
+            80,
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let err = s.read(&mut buf).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    assert!(
+        err.to_string().contains("SsrfBlocked"),
+        "expected SsrfBlocked RST, got {err}"
+    );
 }

@@ -11,7 +11,11 @@
 //!   3. Fallback to `target = 262_144` if budget gate fails or high-watermark is active.
 //!   4. Emit `STREAM_CREDIT` only if `delta > 0`.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use rand::Rng;
 
 use crate::{HIGH_WATERMARK_ENTER_BYTES, HIGH_WATERMARK_EXIT_BYTES};
 
@@ -26,6 +30,95 @@ pub const CREDIT_FALLBACK_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Default steady-state consumption trigger ratio `r` in `[0.35, 0.65]`.
 pub const DEFAULT_TRIGGER_RATIO: f64 = 0.50;
+
+/// Sample a fresh trigger ratio `r ∈ [0.35, 0.65]` after each credit grant (§5.4, P2-2).
+pub fn sample_trigger_ratio() -> f64 {
+    rand::thread_rng().gen_range(0.35..=0.65)
+}
+
+/// High-watermark transition reported by process-level memory sampler (P0-2, P1-14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatermarkTransition {
+    Unchanged(bool),
+    Entered,
+    Exited,
+}
+
+/// Process-wide (node-level) atomic credit budget & cached cgroup `memory.current` (P0-2, P1-14).
+///
+/// Shared across ALL physical connections in the server process so:
+/// - `ΣG` (`total_granted_unconsumed`) reflects node-wide granted bytes, matching process-level `memory.current`.
+/// - Hot paths NEVER block on synchronous sysfs reads; a single background sampler updates `memory_current`
+///   and `high_watermark`.
+#[derive(Debug, Default)]
+pub struct GlobalCreditBudget {
+    total_granted_unconsumed: AtomicU64,
+    memory_current: AtomicU64,
+    high_watermark: AtomicBool,
+}
+
+impl GlobalCreditBudget {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    #[inline]
+    pub fn add_granted(&self, delta: u64) {
+        if delta > 0 {
+            self.total_granted_unconsumed
+                .fetch_add(delta, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    pub fn sub_granted(&self, amount: u64) {
+        if amount > 0 {
+            let mut cur = self.total_granted_unconsumed.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_sub(amount);
+                match self.total_granted_unconsumed.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn sum_granted(&self) -> u64 {
+        self.total_granted_unconsumed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn memory_current(&self) -> u64 {
+        self.memory_current.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_high_watermark(&self) -> bool {
+        self.high_watermark.load(Ordering::Acquire)
+    }
+
+    /// Update cached `memory.current` and hysteresis high-watermark state (`> 550 MiB` enter, `< 480 MiB` exit).
+    pub fn update_memory_sample(&self, bytes: u64) -> WatermarkTransition {
+        self.memory_current.store(bytes, Ordering::Release);
+        let was_active = self.high_watermark.load(Ordering::Acquire);
+        if !was_active && bytes > HIGH_WATERMARK_ENTER_BYTES {
+            self.high_watermark.store(true, Ordering::Release);
+            WatermarkTransition::Entered
+        } else if was_active && bytes < HIGH_WATERMARK_EXIT_BYTES {
+            self.high_watermark.store(false, Ordering::Release);
+            WatermarkTransition::Exited
+        } else {
+            WatermarkTransition::Unchanged(was_active)
+        }
+    }
+}
 
 /// Credit errors enforced by Step 4 active-stream validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -55,6 +148,8 @@ pub struct RecvCreditLedger {
     pub cumulative_granted: u64,
     /// Effective live window ceiling for this stream (`262_144` or `4_194_304`).
     pub effective_window: u32,
+    /// Per-grant randomized trigger ratio `r ∈ [0.35, 0.65]` re-sampled after every grant (P2-2).
+    pub trigger_ratio: f64,
     /// Whether the first-round expansion (`256 KiB -> 4 MiB`) has been attempted.
     pub first_grant_done: bool,
     /// Stream creation timestamp.
@@ -73,6 +168,7 @@ impl RecvCreditLedger {
             cumulative_reported: 0,
             cumulative_granted: INIT_STREAM_CREDIT as u64,
             effective_window: INIT_STREAM_CREDIT,
+            trigger_ratio: sample_trigger_ratio(),
             first_grant_done: false,
             opened_at: now,
             last_grant_at: None,
@@ -132,6 +228,12 @@ impl RecvCreditLedger {
         Ok(())
     }
 
+    /// Whether a steady-state credit replenishment should be triggered now using this stream's
+    /// randomized per-grant trigger ratio `r ∈ [0.35, 0.65]` (P2-2).
+    pub fn should_replenish_auto(&self, now: Instant) -> bool {
+        self.should_replenish(now, self.trigger_ratio)
+    }
+
     /// Whether a steady-state credit replenishment should be triggered now.
     ///
     /// Triggers when:
@@ -188,6 +290,7 @@ impl RecvCreditLedger {
         self.cumulative_reported += self.consumed_unreported as u64;
         self.consumed_unreported = 0;
         self.effective_window = effective_window;
+        self.trigger_ratio = sample_trigger_ratio(); // Re-sample r ∈ [0.35, 0.65] on every grant (P2-2)
         self.first_grant_done = true;
         self.last_grant_at = Some(now);
         self.check_invariants();

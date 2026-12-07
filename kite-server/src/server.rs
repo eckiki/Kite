@@ -1,12 +1,14 @@
 //! Core Kite v1.0 HTTP/2 server runtime:
 //! - Dedicated per-physical-connection `accept()` driver task (Coding Note #2)
 //! - Connection-private state machine `UNAUTH -> AUTHED -> CHANNEL_ACTIVE -> CLOSED` (`ZeroizeOnDrop`)
-//! - Hot-reloadable `ArcSwap<CredentialStore>` (K1) and optional pre-signed `PROFILE_PUSH` (K9)
-//! - Outbound `CountingTcpStream` per-user payload accounting (K2)
-//! - `CHANNEL_ACTIVE`-only connection registry for `/connections` & kick/drain (K3/K4, never used for auth)
-//! - 4-stage anti-DoS pipeline (§4.1), duplicate `Authorization` / conflicting `Host` -> `400`
-//! - Unauthenticated miss passed to same-process `Cover` WITHOUT stripping any headers
-//! - Full-duplex `POST /v1/sync/channel` sends `200 OK` headers BEFORE awaiting `recv_stream.data()`
+//! - Process-wide `GlobalCreditBudget` `ΣG` + cross-connection `MemEvict` (P0-2 / P1-14)
+//! - T7 ON/OFF indistinguishability: shared Stage 1/3/4 rate limits, shared 3-failure cap,
+//!   matched dummy crypto work on T7-OFF invalid 123-char tokens, dual-Host -> 400 (P1-1 / P2-5)
+//! - TLS/H2 handshake timeouts, global connection cap Semaphore, idle H2 timeout (P1-10)
+//! - Cancel-aware slow dial & RAII `active_carrier` cleanup (P1-11)
+//! - Pre-`CHANNEL_ACTIVE` credential re-check against `ArcSwap<CredentialStore>` (P1-12)
+//! - Zero-output-byte connection-fatal teardown aborting H2 driver BEFORE dropping streams (P1-8)
+//! - Outbound `CountingTcpStream` per-user payload accounting (K2) with `InitialPayload` via `poll_read` (P1-6)
 
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
@@ -17,35 +19,43 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use rustls::ServerConfig;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
+use kite_core::credit::GlobalCreditBudget;
 use kite_core::crypto::{
     SessionToken, compute_server_mac, decode_strict_b64url, encode_auth_response_json,
-    normalize_authority, open_auth_token,
+    hkdf_extract, normalize_authority, open_auth_token, x25519_checked,
 };
 use kite_core::frame::{ErrCode, PROFILE_PUSH_PAYLOAD_LEN};
 use kite_core::scheduler::TierManifest;
 use kite_core::ssrf::{SsrfError, connect_validated};
 use kite_core::transport::{
-    CountingIo, IncomingKiteStream, KiteServerCarrier, build_h2_server_builder,
-    export_tls_binding_server,
+    ConnectionAbortHandle, CountingIo, IncomingKiteStream, KiteServerCarrier,
+    build_h2_server_builder, export_tls_binding_server,
 };
 use kite_core::{
     AUTH_TOKEN_B64_LEN, H2_MAX_HEADER_LIST_SIZE, PATH_SYNC_CHANNEL, PATH_SYNC_SESSION,
     RAW_TOKEN_LEN, SESSION_TOKEN_B64_LEN,
 };
 
-use crate::cgroup::default_memory_provider;
 use crate::config::CredentialStore;
 use crate::cover::{
     bad_request_response, handle_cover_request, log_http_request, too_many_requests_response,
 };
 use crate::ratelimit::{AntiDosLimiter, MAX_CONN_AUTH_FAILURES};
 use crate::stats::{ConnectionGuard, CountingTcpStream, StatsAndRegistry};
+
+/// Default connection limits & timeouts applied identically on `T7-OFF` and `Kite-ON` (P1-10).
+pub const DEFAULT_MAX_CONNECTIONS: usize = 4_096;
+pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_H2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_H2_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runtime options for `KiteServer`.
 #[derive(Clone)]
@@ -55,9 +65,11 @@ pub struct KiteServerOptions {
     pub credentials: Arc<ArcSwap<CredentialStore>>,
     /// Hot-reloadable optional pre-signed 76-byte `PROFILE_PUSH` payload (K9).
     pub profile_push_payload: Arc<ArcSwap<Option<[u8; PROFILE_PUSH_PAYLOAD_LEN]>>>,
-    /// Per-user payload accounting & `CHANNEL_ACTIVE` connection registry (K2/K3/K4).
+    /// Per-user payload accounting & `CHANNEL_ACTIVE` connection registry (K2/K3/K4/P0-2).
     /// NEVER participates in authentication decisions (§3.4).
     pub stats: Arc<StatsAndRegistry>,
+    /// Process-wide (node-level) `ΣG` & cached cgroup `memory.current` (P0-2, P1-14).
+    pub global_budget: Arc<GlobalCreditBudget>,
     pub limiter: AntiDosLimiter,
     pub manifest: TierManifest,
     /// `false` = `T7-OFF` (disable Kite auth/channel middleware; all requests go to Cover).
@@ -65,9 +77,13 @@ pub struct KiteServerOptions {
     /// `false` = `Ablation-OFF` (auth enabled, traffic shaping disabled).
     pub shaping_enabled: bool,
     pub connect_timeout: Duration,
+    /// P1-10: Shared connection limits & timeouts (identical on T7-OFF and Kite-ON).
+    pub max_connections: usize,
+    pub tls_handshake_timeout: Duration,
+    pub h2_handshake_timeout: Duration,
+    pub h2_idle_timeout: Duration,
     /// Must be `false` in production; `true` ONLY in local integration test harnesses.
     pub allow_loopback_for_tests: bool,
-    pub memory_provider: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl KiteServerOptions {
@@ -84,13 +100,17 @@ impl KiteServerOptions {
             credentials,
             profile_push_payload: Arc::new(ArcSwap::from_pointee(None)),
             stats: StatsAndRegistry::new(),
+            global_budget: GlobalCreditBudget::new(),
             limiter: AntiDosLimiter::default_production(),
             manifest: TierManifest::baseline_v1(),
             kite_enabled: true,
             shaping_enabled: true,
             connect_timeout: Duration::from_millis(kite_core::DEFAULT_CONNECT_TIMEOUT_MS),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            tls_handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
+            h2_handshake_timeout: DEFAULT_H2_HANDSHAKE_TIMEOUT,
+            h2_idle_timeout: DEFAULT_H2_IDLE_TIMEOUT,
             allow_loopback_for_tests: false,
-            memory_provider: default_memory_provider(),
         }
     }
 }
@@ -101,6 +121,7 @@ enum ConnAuthState {
     Authed {
         user_id: [u8; 8],
         user_name: String,
+        secret_hash: [u8; 32],
         session_token: SessionToken,
     },
     ChannelActive,
@@ -109,9 +130,14 @@ enum ConnAuthState {
 
 impl Drop for ConnAuthState {
     fn drop(&mut self) {
-        if let ConnAuthState::Authed { user_id, .. } = self {
+        if let ConnAuthState::Authed {
+            user_id,
+            secret_hash,
+            ..
+        } = self
+        {
             user_id.zeroize();
-            // SessionToken automatically zeroizes via ZeroizeOnDrop
+            secret_hash.zeroize();
         }
     }
 }
@@ -130,17 +156,38 @@ impl ConnContext {
     }
 }
 
-/// Accept loop serving incoming TLS 1.3 + H2 connections.
+/// RAII guard clearing `active_carrier` and aborting its writer task on exit (P1-11).
+struct ActiveCarrierSlotGuard {
+    slot: Arc<Mutex<Option<Arc<KiteServerCarrier>>>>,
+}
+
+impl Drop for ActiveCarrierSlotGuard {
+    fn drop(&mut self) {
+        if let Some(c) = self.slot.lock().unwrap().take() {
+            c.abort();
+        }
+    }
+}
+
+/// Accept loop serving incoming TLS 1.3 + H2 connections with connection cap & handshake timeout (P1-10).
 pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::io::Result<()> {
     let acceptor = TlsAcceptor::from(Arc::clone(&opts.tls_config));
+    let conn_sem = Arc::new(Semaphore::new(opts.max_connections.max(1)));
+
     loop {
         let (tcp, peer_addr) = listener.accept().await?;
+        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+            tracing::debug!(peer = %peer_addr, "max_connections reached; dropping incoming TCP");
+            drop(tcp);
+            continue;
+        };
         let _ = tcp.set_nodelay(true);
         let acceptor = acceptor.clone();
         let opts = opts.clone();
         tokio::spawn(async move {
-            match acceptor.accept(tcp).await {
-                Ok(tls_stream) => {
+            let _conn_permit = permit;
+            match timeout(opts.tls_handshake_timeout, acceptor.accept(tcp)).await {
+                Ok(Ok(tls_stream)) => {
                     let tls_binding = match export_tls_binding_server(tls_stream.get_ref().1) {
                         Ok(b) => b,
                         Err(_) => return,
@@ -149,17 +196,22 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
                     handle_h2_connection(counting_tls, peer_addr, tls_binding, written_counter, opts)
                         .await;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     tracing::debug!(peer = %peer_addr, error = %e, "tls handshake failed");
+                }
+                Err(_) => {
+                    tracing::debug!(peer = %peer_addr, "tls handshake timed out");
                 }
             }
         });
     }
 }
 
-/// Coding Note #2 + K4: dedicated per-physical-connection driver looping `h2_conn.accept()`
-/// alongside `conn_cancel.cancelled()`. On kick/cancellation, emits `CARRIER_DRAIN(1000ms)`,
-/// drives H2 briefly so the drain frame flushes over TLS, and disconnects within < 1 second.
+/// Coding Note #2 + K4 + P1-8 + P1-10:
+/// Dedicated per-physical-connection driver looping `h2_conn.accept()` alongside:
+/// - `fatal_abort_rx` (P1-8: immediate drop with 0 `RST_STREAM` frames on Step 1/3 fatal)
+/// - `conn_cancel.cancelled()` (K4: sends `CARRIER_DRAIN(1000ms)`, flushes briefly, closes TLS < 1s)
+/// - `h2_idle_timeout` when no carrier is active (P1-10)
 pub async fn handle_h2_connection<IO>(
     io: IO,
     peer_addr: SocketAddr,
@@ -169,21 +221,44 @@ pub async fn handle_h2_connection<IO>(
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut h2_conn = match build_h2_server_builder().handshake(io).await {
-        Ok(c) => c,
-        Err(e) => {
+    let mut h2_conn = match timeout(
+        opts.h2_handshake_timeout,
+        build_h2_server_builder().handshake(io),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
             tracing::debug!(peer = %peer_addr, error = %e, "h2 server handshake failed");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(peer = %peer_addr, "h2 server handshake timed out");
             return;
         }
     };
 
     let conn_ctx = Arc::new(Mutex::new(ConnContext::new()));
     let conn_cancel = CancellationToken::new();
+    let (conn_abort, mut fatal_abort_rx) = ConnectionAbortHandle::new();
     let active_carrier: Arc<Mutex<Option<Arc<KiteServerCarrier>>>> = Arc::new(Mutex::new(None));
 
     loop {
+        let has_active_carrier = active_carrier.lock().unwrap().is_some();
+        let idle_sleep = async {
+            if has_active_carrier {
+                std::future::pending::<()>().await;
+            } else {
+                tokio::time::sleep(opts.h2_idle_timeout).await;
+            }
+        };
+
         tokio::select! {
             biased;
+            _ = &mut fatal_abort_rx => {
+                // P1-8: Connection-fatal -> drop h2_conn & TLS immediately with 0 new H2 frames!
+                break;
+            }
             _ = conn_cancel.cancelled() => {
                 // K4: Emit CARRIER_DRAIN(1000ms) first, flush briefly, then tear down TLS (< 1s).
                 let carrier_opt = active_carrier.lock().unwrap().take();
@@ -195,6 +270,10 @@ pub async fn handle_h2_connection<IO>(
                     .await;
                     carrier.abort();
                 }
+                break;
+            }
+            _ = idle_sleep => {
+                // P1-10: Close idle non-carrier H2 connection cleanly
                 break;
             }
             stream_res = h2_conn.accept() => {
@@ -211,6 +290,7 @@ pub async fn handle_h2_connection<IO>(
                 let conn_ctx = Arc::clone(&conn_ctx);
                 let written_counter = Arc::clone(&written_counter);
                 let conn_cancel = conn_cancel.clone();
+                let conn_abort = conn_abort.clone();
                 let active_carrier = Arc::clone(&active_carrier);
                 tokio::spawn(async move {
                     handle_http_request(
@@ -221,6 +301,7 @@ pub async fn handle_h2_connection<IO>(
                         conn_ctx,
                         written_counter,
                         conn_cancel,
+                        conn_abort,
                         active_carrier,
                         opts,
                     )
@@ -243,13 +324,18 @@ fn estimate_header_list_size(headers: &HeaderMap) -> usize {
         .sum()
 }
 
-/// Validate `:authority`, optional `Host` conflict, and duplicate `Authorization` on BOTH `T7-OFF` and `Kite-ON`.
-/// Returns `Err(())` when `400 Bad Request` MUST be returned identically on both sides.
+/// Validate `:authority`, duplicate/conflicting `Host` headers (P2-5), and duplicate `Authorization`
+/// on BOTH `T7-OFF` and `Kite-ON`. Returns `Err(())` -> `400 Bad Request` identically on both sides.
 fn validate_authority_and_headers(req: &Request<h2::RecvStream>) -> Result<String, ()> {
     let headers = req.headers();
 
     // Duplicate Authorization -> 400 Bad Request identically on both sides (§3.4, §8 T7)
     if headers.get_all("authorization").iter().count() > 1 {
+        return Err(());
+    }
+
+    // P2-5: Multiple Host headers -> 400 Bad Request identically on both sides
+    if headers.get_all("host").iter().count() > 1 {
         return Err(());
     }
 
@@ -268,7 +354,7 @@ fn validate_authority_and_headers(req: &Request<h2::RecvStream>) -> Result<Strin
     let auth_norm = normalize_authority(raw_authority).map_err(|_| ())?;
 
     // If Host header is also present, it must normalize identically to :authority
-    if let Some(host_val) = headers.get("host") {
+    for host_val in headers.get_all("host") {
         let host_str = host_val.to_str().map_err(|_| ())?;
         let host_norm = normalize_authority(host_str).map_err(|_| ())?;
         if host_norm != auth_norm {
@@ -291,6 +377,22 @@ fn send_simple_response(
     }
 }
 
+/// Matched constant-work dummy KEM op executed on `T7-OFF` when a 123-char Base64URL token
+/// reaches Stage 4 so timing & rate-limit behavior match `Kite-ON` failed auth (P1-1).
+fn run_t7_off_matched_dummy_kem(raw_92: &[u8], tls_binding: &[u8; 32]) {
+    if raw_92.len() == RAW_TOKEN_LEN {
+        let dummy_priv = [0x42u8; 32];
+        let mut ek_pub = [0u8; 32];
+        ek_pub.copy_from_slice(&raw_92[1..33]);
+        if let Ok(ss) = x25519_checked(&dummy_priv, &ek_pub) {
+            let mut salt = [0u8; 64];
+            salt[..32].copy_from_slice(tls_binding);
+            salt[32..].copy_from_slice(&ek_pub);
+            let _ = std::hint::black_box(hkdf_extract(&salt, &ss.0));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_request(
     req: Request<h2::RecvStream>,
@@ -300,6 +402,7 @@ async fn handle_http_request(
     conn_ctx: Arc<Mutex<ConnContext>>,
     written_counter: Arc<AtomicU64>,
     conn_cancel: CancellationToken,
+    conn_abort: ConnectionAbortHandle,
     active_carrier: Arc<Mutex<Option<Arc<KiteServerCarrier>>>>,
     opts: KiteServerOptions,
 ) {
@@ -318,7 +421,7 @@ async fn handle_http_request(
         return;
     }
 
-    // Per-connection failure cap (3 failures -> 429)
+    // Per-connection failure cap (3 failures -> 429; shared identically on T7-OFF and Kite-ON; P1-1!)
     {
         let ctx = conn_ctx.lock().unwrap();
         if ctx.auth_failures >= MAX_CONN_AUTH_FAILURES {
@@ -328,7 +431,7 @@ async fn handle_http_request(
         }
     }
 
-    // Syntax / duplicate Authorization / conflicting Host check (identical on T7-OFF and Kite-ON)
+    // Syntax / duplicate Authorization / duplicate or conflicting Host check (identical on T7-OFF and Kite-ON)
     let authority_norm = match validate_authority_and_headers(&req) {
         Ok(a) => a,
         Err(()) => {
@@ -338,43 +441,50 @@ async fn handle_http_request(
         }
     };
 
-    // If T7-OFF (kite_enabled == false), hand unmodified request directly to Cover
-    if !opts.kite_enabled {
-        let (r, b) = handle_cover_request(&method, &path_raw, &headers);
-        send_simple_response(respond, r, b);
-        return;
-    }
-
-    // Route 1: GET /v1/sync/session (two-step X25519 KEM + server_mac)
+    // Route 1: GET /v1/sync/session (shared Stage 3 + Stage 4 + failure counter for T7-OFF & Kite-ON! P1-1)
     if method == Method::GET && path_raw == PATH_SYNC_SESSION {
-        // Stage 3: strict 123-char Base64URL pre-check BEFORE touching Stage 4 KEM quota
         let token_123 = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "));
 
         let Some(tok) = token_123 else {
-            // Unauthenticated miss -> Cover unmodified (zero header stripping!)
             let (r, b) = handle_cover_request(&method, &path_raw, &headers);
             send_simple_response(respond, r, b);
             return;
         };
 
-        if tok.len() != AUTH_TOKEN_B64_LEN
-            || decode_strict_b64url(tok).map(|v| v.len()) != Ok(RAW_TOKEN_LEN)
-        {
+        // Stage 3: strict 123-char Base64URL pre-check BEFORE touching Stage 4 KEM quota
+        let decoded_raw = if tok.len() == AUTH_TOKEN_B64_LEN {
+            decode_strict_b64url(tok).ok().filter(|v| v.len() == RAW_TOKEN_LEN)
+        } else {
+            None
+        };
+        let Some(raw_92) = decoded_raw else {
             // Failed Stage 3 -> Cover 401 unmodified, does NOT consume Stage 4 KEM quota!
             let (r, b) = handle_cover_request(&method, &path_raw, &headers);
             send_simple_response(respond, r, b);
             return;
-        }
+        };
 
-        // Stage 4: heavy-crypto resource gate (5 KEM/s/IP, 32 concurrent, 500 KEM/s global)
+        // Stage 4: heavy-crypto resource gate (IDENTICAL on T7-OFF and Kite-ON; P1-1!)
         let Some(_kem_permit) = opts.limiter.try_acquire_kem(peer_addr.ip()) else {
             let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
             send_simple_response(respond, r, b);
             return;
         };
+
+        // P1-1: On T7-OFF, execute matched dummy KEM work + increment auth_failures identically to Kite-ON fail!
+        if !opts.kite_enabled {
+            run_t7_off_matched_dummy_kem(&raw_92, &tls_binding);
+            {
+                let mut ctx = conn_ctx.lock().unwrap();
+                ctx.auth_failures = ctx.auth_failures.saturating_add(1);
+            }
+            let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+            send_simple_response(respond, r, b);
+            return;
+        }
 
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -406,11 +516,17 @@ async fn handle_http_request(
             }
         };
 
-        let user_name = creds
-            .users
-            .get(&opened.user_id)
-            .map(|u| u.name.clone())
-            .unwrap_or_else(|| hex::encode(opened.user_id));
+        let Some(user_rec) = creds.users.get(&opened.user_id) else {
+            {
+                let mut ctx = conn_ctx.lock().unwrap();
+                ctx.auth_failures = ctx.auth_failures.saturating_add(1);
+            }
+            let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+            send_simple_response(respond, r, b);
+            return;
+        };
+        let user_name = user_rec.name.clone();
+        let secret_hash = user_rec.secret_hash;
 
         let session_token = SessionToken::generate();
         let (_, mac_b64) = compute_server_mac(
@@ -435,10 +551,12 @@ async fn handle_http_request(
                     ctx.state = ConnAuthState::Authed {
                         user_id: opened.user_id,
                         user_name,
+                        secret_hash,
                         session_token,
                     };
                 }
                 _ => {
+                    ctx.auth_failures = ctx.auth_failures.saturating_add(1);
                     let (r, b) = handle_cover_request(&method, &path_raw, &headers);
                     send_simple_response(respond, r, b);
                     return;
@@ -459,6 +577,17 @@ async fn handle_http_request(
 
     // Route 2: POST /v1/sync/channel (full-duplex bidirectional Kite carrier)
     if method == Method::POST && path_raw == PATH_SYNC_CHANNEL {
+        // P1-1: On T7-OFF, increment auth_failures identically to Kite-ON miss!
+        if !opts.kite_enabled {
+            {
+                let mut ctx = conn_ctx.lock().unwrap();
+                ctx.auth_failures = ctx.auth_failures.saturating_add(1);
+            }
+            let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+            send_simple_response(respond, r, b);
+            return;
+        }
+
         let presented = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
@@ -466,17 +595,29 @@ async fn handle_http_request(
 
         let authed_user_name = match presented {
             Some(tok) if tok.len() == SESSION_TOKEN_B64_LEN => {
+                // P1-12: Re-check latest CredentialStore BEFORE transitioning AUTHED -> CHANNEL_ACTIVE
+                // so a user deleted or secret-rotated while in AUTHED cannot open a channel!
+                let live_creds = opts.credentials.load();
                 let mut ctx = conn_ctx.lock().unwrap();
                 match &ctx.state {
                     ConnAuthState::Authed {
+                        user_id,
                         user_name,
+                        secret_hash,
                         session_token,
-                        ..
                     } if session_token.ct_eq_bytes(tok.as_bytes()) => {
-                        let name = user_name.clone();
-                        // Atomic state transition AUTHED -> CHANNEL_ACTIVE (single-use claim)
-                        ctx.state = ConnAuthState::ChannelActive;
-                        Some(name)
+                        let still_valid = live_creds
+                            .users
+                            .get(user_id)
+                            .map(|u| u.secret_hash == *secret_hash && u.name == *user_name)
+                            .unwrap_or(false);
+                        if still_valid {
+                            let name = user_name.clone();
+                            ctx.state = ConnAuthState::ChannelActive;
+                            Some(name)
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 }
@@ -489,7 +630,6 @@ async fn handle_http_request(
                 let mut ctx = conn_ctx.lock().unwrap();
                 ctx.auth_failures = ctx.auth_failures.saturating_add(1);
             }
-            // Unauthenticated POST miss -> Cover unmodified (zero header stripping!)
             let (r, b) = handle_cover_request(&method, &path_raw, &headers);
             send_simple_response(respond, r, b);
             return;
@@ -510,25 +650,31 @@ async fn handle_http_request(
         };
         let recv_stream = req.into_body();
 
-        // K3: Register active carrier for stats & kick handle ONLY after entering CHANNEL_ACTIVE
-        // (RAII guard automatically unregisters when carrier ends; NEVER used for auth!).
+        let (carrier, mut incoming_rx) = KiteServerCarrier::spawn_with_budget(
+            send_stream,
+            recv_stream,
+            written_counter,
+            conn_abort,
+            opts.manifest.clone(),
+            opts.shaping_enabled,
+            Arc::clone(&opts.global_budget),
+            None,
+        );
+        let carrier = Arc::new(carrier);
+
+        // P1-11: RAII guard ensures active_carrier slot is ALWAYS cleared and carrier aborted on exit
+        *active_carrier.lock().unwrap() = Some(Arc::clone(&carrier));
+        let _carrier_slot_guard = ActiveCarrierSlotGuard {
+            slot: Arc::clone(&active_carrier),
+        };
+
+        // K3 + P0-2: Register active carrier ONLY after entering CHANNEL_ACTIVE
         let conn_guard = Arc::new(opts.stats.register_connection(
             user_name,
             peer_addr,
             conn_cancel.clone(),
+            Arc::downgrade(&carrier),
         ));
-
-        let (carrier, mut incoming_rx) = KiteServerCarrier::spawn(
-            send_stream,
-            recv_stream,
-            written_counter,
-            opts.manifest.clone(),
-            opts.shaping_enabled,
-            Arc::clone(&opts.memory_provider),
-        );
-
-        let carrier = Arc::new(carrier);
-        *active_carrier.lock().unwrap() = Some(Arc::clone(&carrier));
 
         // K9: If pre-signed 76-byte PROFILE_PUSH is configured, emit one 0x9 frame immediately
         if let Some(payload_76) = **opts.profile_push_payload.load() {
@@ -571,8 +717,9 @@ async fn handle_http_request(
 }
 
 /// Dial validated target via §7.4 four-step anti-SSRF and bidirectionally proxy the Kite stream.
-/// K2: Wraps ONLY the outbound `TcpStream` in `CountingTcpStream` so only effective payload bytes
-/// (including `InitialPayload` upload) are counted — zero frame headers, padding, or CHAFF.
+/// - P1-11: Cancellation immediately aborts slow outbound TCP dials (never leaves ghost `/connections`).
+/// - P1-6 + K2: `BUNDLE_OPEN` `InitialPayload` is seeded into `inc.stream.read_buf` so
+///   `copy_bidirectional` delivers it through `CountingTcpStream` AND accounts `P -= n` uniformly!
 async fn proxy_incoming_stream(
     mut inc: IncomingKiteStream,
     carrier: Arc<KiteServerCarrier>,
@@ -583,14 +730,18 @@ async fn proxy_incoming_stream(
 ) {
     let _stream_counter = conn_guard.track_stream();
 
-    let outbound_tcp = match connect_validated(
-        &inc.open.addr,
-        inc.open.port,
-        Some(connect_timeout),
-        allow_loopback_for_tests,
-    )
-    .await
-    {
+    let dial_res = tokio::select! {
+        biased;
+        _ = conn_cancel.cancelled() => return,
+        res = connect_validated(
+            &inc.open.addr,
+            inc.open.port,
+            Some(connect_timeout),
+            allow_loopback_for_tests,
+        ) => res,
+    };
+
+    let outbound_tcp = match dial_res {
         Ok(s) => s,
         Err(SsrfError::Blocked(_)) => {
             carrier.send_rst(inc.stream_id, ErrCode::SsrfBlocked);
@@ -613,21 +764,9 @@ async fn proxy_incoming_stream(
         Arc::clone(&conn_guard.download),
     );
 
-    // Deliver BUNDLE_OPEN initial payload through CountingTcpStream so upload counter includes it (K2)
-    if !inc.open.initial_payload.is_empty() {
-        if outbound.write_all(&inc.open.initial_payload).await.is_err() {
-            carrier.send_rst(inc.stream_id, ErrCode::Refused);
-            return;
-        }
-    }
-
     tokio::select! {
-        _ = tokio::io::copy_bidirectional(&mut inc.stream, &mut outbound) => {}
+        biased;
         _ = conn_cancel.cancelled() => {}
+        _ = tokio::io::copy_bidirectional(&mut inc.stream, &mut outbound) => {}
     }
-}
-
-/// Convenience helper for tests/production to build default memory provider.
-pub fn production_memory_provider() -> Arc<dyn Fn() -> u64 + Send + Sync> {
-    default_memory_provider()
 }

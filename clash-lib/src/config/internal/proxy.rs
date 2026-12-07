@@ -372,7 +372,7 @@ where
     deserializer.deserialize_any(StringOrIntVisitor)
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundKite {
     #[serde(flatten)]
@@ -382,7 +382,7 @@ pub struct OutboundKite {
     /// 8-byte user ID (16 hex chars); accepts string or integer when all-numeric in YAML (C6).
     #[serde(deserialize_with = "deserialize_kite_user_id")]
     pub user_id: String,
-    /// 32-byte user secret (64 hex chars).
+    /// 32-byte user secret (64 hex chars). Redacted in `Debug` output (P2-3).
     pub user_secret: String,
     /// KeyEpoch byte (defaults to 1).
     pub key_epoch: Option<u8>,
@@ -397,6 +397,23 @@ pub struct OutboundKite {
     pub profile_public_keys: Option<Vec<String>>,
     /// Optional local JSON state file path for persisting `persisted_ver` per `authority_norm` (K9).
     pub profile_state_path: Option<String>,
+}
+
+impl std::fmt::Debug for OutboundKite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundKite")
+            .field("common_opts", &self.common_opts)
+            .field("server_public_key", &self.server_public_key)
+            .field("user_id", &self.user_id)
+            .field("user_secret", &"<redacted>")
+            .field("key_epoch", &self.key_epoch)
+            .field("sni", &self.sni)
+            .field("authority", &self.authority)
+            .field("shaping", &self.shaping)
+            .field("profile_public_keys", &self.profile_public_keys)
+            .field("profile_state_path", &self.profile_state_path)
+            .finish()
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]

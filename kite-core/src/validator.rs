@@ -290,12 +290,27 @@ impl CarrierValidator {
         }
     }
 
-    /// Sum of `granted_unconsumed` across all active streams (for §5.4 universal atomic budget gate).
+    /// Sum of `granted_unconsumed` across all active streams on this carrier.
     pub fn total_granted_unconsumed(&self) -> u64 {
         self.active_streams
             .values()
             .map(|s| s.recv_credit.granted_unconsumed as u64)
             .sum()
+    }
+
+    /// Snapshot `(stream_id, granted_unconsumed, received_pending)` across all active streams
+    /// for process-wide high-watermark `MemEvict` victim selection (P0-2).
+    pub fn active_stream_credits(&self) -> Vec<(u32, u32, u32)> {
+        self.active_streams
+            .values()
+            .map(|s| {
+                (
+                    s.stream_id,
+                    s.recv_credit.granted_unconsumed,
+                    s.recv_credit.received_pending,
+                )
+            })
+            .collect()
     }
 
     /// Run the exact frozen 4-step validation pipeline on a decoded `RawFrame`.
@@ -353,6 +368,29 @@ impl CarrierValidator {
                 "frame {:?} requires StreamSeq==0, got {}",
                 ft, seq
             ));
+        }
+
+        // Defensive Step 1 fixed-length checks even when validate_frame is called directly (P2-14)
+        match ft {
+            FrameType::StreamRst if frame.payload.len() != 1 => {
+                return ValidationAction::ConnectionFatal(format!(
+                    "STREAM_RST requires 1-byte payload, got {}",
+                    frame.payload.len()
+                ));
+            }
+            FrameType::StreamCredit if frame.payload.len() != 4 => {
+                return ValidationAction::ConnectionFatal(format!(
+                    "STREAM_CREDIT requires 4-byte payload, got {}",
+                    frame.payload.len()
+                ));
+            }
+            FrameType::StreamFin if !frame.payload.is_empty() => {
+                return ValidationAction::ConnectionFatal(format!(
+                    "STREAM_FIN requires 0-byte payload, got {}",
+                    frame.payload.len()
+                ));
+            }
+            _ => {}
         }
 
         // Connection-level frames (StreamID == 0)
@@ -578,7 +616,8 @@ impl CarrierValidator {
 
         let Some(ctx) = self.profile_ctx.as_mut() else {
             return ValidationAction::ConnectionFatal(
-                "PROFILE_PUSH received without verification context".into(),
+                "PROFILE_PUSH received but client has no profile-public-keys configured (P1-15)"
+                    .into(),
             );
         };
         if ctx.disabled {

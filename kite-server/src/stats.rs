@@ -1,22 +1,24 @@
-//! Per-user payload traffic accounting (K2) and active carrier connection registry (K3/K4).
+//! Per-user payload traffic accounting (K2) and active carrier connection registry (K3/K4/P0-2/P2-7).
 //!
 //! Boundary guarantees:
 //! - Traffic counters ONLY wrap outbound `TcpStream` via [`CountingTcpStream`], counting
 //!   only effective payload bytes (upload includes `InitialPayload`, download is target read
 //!   bytes); Kite frame headers, padding, and `CHAFF_NOISE` are NEVER counted.
 //! - The connection registry ONLY records carriers that have ALREADY completed authentication
-//!   and entered `CHANNEL_ACTIVE`, solely for `/connections` telemetry and kick/drain handles.
-//!   It NEVER participates in authentication or session claim checks (§3.4).
+//!   and entered `CHANNEL_ACTIVE`, solely for `/connections` telemetry, kick/drain handles,
+//!   and process-wide `MemEvict` victim selection (P0-2). It NEVER participates in
+//!   authentication or session claim checks (§3.4).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use chrono::Utc;
+use kite_core::transport::KiteServerCarrier;
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
@@ -140,6 +142,7 @@ struct ActiveConnectionRecord {
     upload: Arc<AtomicU64>,
     download: Arc<AtomicU64>,
     cancel: CancellationToken,
+    carrier: Weak<KiteServerCarrier>,
 }
 
 /// Mirage-rs / Clash REST compatible metadata object for `GET /connections` (K3).
@@ -173,7 +176,7 @@ pub struct ConnectionsResponse {
     pub connections: Vec<ConnectionSnapshot>,
 }
 
-/// Shared traffic stats + active carrier registry (telemetry & kick only; NEVER used for auth).
+/// Shared traffic stats + active carrier registry (telemetry, kick & MemEvict only; NEVER used for auth).
 #[derive(Default)]
 pub struct StatsAndRegistry {
     next_id: AtomicU64,
@@ -196,16 +199,24 @@ impl StatsAndRegistry {
         )
     }
 
-    /// Snapshot all user traffic counters (`{"<name>":{"upload":u,"download":d}}`) and atomically reset to 0 (K2).
+    /// Snapshot all user traffic counters (`{"<name>":{"upload":u,"download":d}}`), atomically reset
+    /// to 0 (K2), and reclaim idle zeroed counter entries whose user has no active carriers (P2-7).
     pub fn snapshot_and_reset_user_stats(&self) -> BTreeMap<String, UserTrafficStats> {
-        let guard = self.users.lock().unwrap();
+        let active_users: HashSet<String> = {
+            let cg = self.connections.lock().unwrap();
+            cg.values().map(|r| r.user_name.clone()).collect()
+        };
+
+        let mut guard = self.users.lock().unwrap();
         let mut out = BTreeMap::new();
-        for (name, counters) in guard.iter() {
+        guard.retain(|name, counters| {
             let snap = counters.take_snapshot_and_reset();
             if snap.upload > 0 || snap.download > 0 {
                 out.insert(name.clone(), snap);
             }
-        }
+            // Keep entry while user has active carriers or strong references elsewhere; drop orphaned zero entries
+            active_users.contains(name) || Arc::strong_count(counters) > 1
+        });
         out
     }
 
@@ -216,6 +227,7 @@ impl StatsAndRegistry {
         user_name: String,
         peer_addr: SocketAddr,
         cancel: CancellationToken,
+        carrier: Weak<KiteServerCarrier>,
     ) -> ConnectionGuard {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let id = format!("kite-{seq}");
@@ -233,6 +245,7 @@ impl StatsAndRegistry {
             upload: Arc::clone(&upload),
             download: Arc::clone(&download),
             cancel,
+            carrier,
         };
         self.connections.lock().unwrap().insert(id.clone(), rec);
 
@@ -243,6 +256,38 @@ impl StatsAndRegistry {
             streams,
             upload,
             download,
+        }
+    }
+
+    /// Snapshot `(carrier, stream_id, G, P)` across ALL active carriers in the node (P0-2 `MemEvict`).
+    pub fn snapshot_all_carrier_streams(&self) -> Vec<(Arc<KiteServerCarrier>, u32, u32, u32)> {
+        let carriers: Vec<Arc<KiteServerCarrier>> = {
+            let guard = self.connections.lock().unwrap();
+            guard
+                .values()
+                .filter_map(|r| r.carrier.upgrade())
+                .collect()
+        };
+        let mut out = Vec::new();
+        for c in carriers {
+            for (sid, g, p) in c.snapshot_stream_credits() {
+                out.push((Arc::clone(&c), sid, g, p));
+            }
+        }
+        out
+    }
+
+    /// Trigger window expansion re-evaluation across ALL active carriers upon high-watermark exit (P0-2).
+    pub fn reevaluate_all_carrier_credits(&self) {
+        let carriers: Vec<Arc<KiteServerCarrier>> = {
+            let guard = self.connections.lock().unwrap();
+            guard
+                .values()
+                .filter_map(|r| r.carrier.upgrade())
+                .collect()
+        };
+        for c in carriers {
+            c.reevaluate_credits();
         }
     }
 
@@ -271,7 +316,6 @@ impl StatsAndRegistry {
     }
 
     /// Cancel (kick) a specific carrier by connection `id` (`DELETE /connections/{id}`, K4).
-    /// Returns `true` if the connection existed.
     pub fn kick_connection(&self, id: &str) -> bool {
         let guard = self.connections.lock().unwrap();
         if let Some(rec) = guard.get(id) {
@@ -282,8 +326,7 @@ impl StatsAndRegistry {
         }
     }
 
-    /// Cancel (kick) all active carriers belonging to `user_name` (K4 on user deletion in `PUT /configs`).
-    /// Returns the number of carriers kicked.
+    /// Cancel (kick) all active carriers belonging to `user_name` (K4 / P1-12).
     pub fn kick_user(&self, user_name: &str) -> usize {
         let guard = self.connections.lock().unwrap();
         let mut count = 0usize;

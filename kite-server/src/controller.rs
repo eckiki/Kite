@@ -1,38 +1,43 @@
-//! Local loopback-only HTTP/1.1 control plane for Mirage integration (K5, K1–K6, K9).
+//! Local loopback-only HTTP/1.1 control plane for Mirage integration (K5, K1–K6, K9, P1-12, P2-4/8/9/10).
 //!
 //! Security & isolation invariants:
 //! - Runs on a completely separate `TcpListener` (NEVER mounted on the public 443 Cover/H2 router).
 //! - Refuses to bind/start if the configured address is NOT loopback (`!addr.ip().is_loopback()`).
-//! - Authenticates every request via `Authorization: Bearer <secret>` using constant-time equality
-//!   (`subtle::ConstantTimeEq`).
+//! - Authenticates every request via `Authorization: Bearer <secret>` using SHA-256 + `ConstantTimeEq`
+//!   (no length oracle; P2-10) BEFORE reading the request body (P2-4).
+//! - Enforces read timeout (`5s`), max header line length (`4 KiB`), and max headers (`64`) (P2-4).
+//! - Serializes concurrent `PUT /configs` via `reload_lock` (P1-12), rejects non-hot-reloadable
+//!   field changes (`400`; P2-9), enforces monotonic `PROFILE_PUSH` version (`P2-8`), and kicks
+//!   carriers for BOTH removed users AND secret-rotated users (P1-12).
 //! - NEVER logs the secret, private keys, or raw `Authorization` header.
-//!
-//! Endpoints (aligned with `mirage-rs`):
-//! - `GET /version`
-//! - `PUT /configs`
-//! - `GET /user-stats`
-//! - `GET /connections`
-//! - `DELETE /connections/{id}`
 
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use kite_core::frame::PROFILE_PUSH_PAYLOAD_LEN;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::cert_reload::ReloadableCertResolver;
-use crate::config::{CredentialStore, ServerFileConfig, parse_profile_push_payload};
+use crate::config::{
+    CredentialStore, ServerFileConfig, StaticServerSettings, parse_profile_push_payload,
+    profile_push_version,
+};
 use crate::stats::StatsAndRegistry;
 
 const MAX_CONTROLLER_HEADERS: usize = 64;
+const MAX_CONTROLLER_LINE_BYTES: usize = 4_096;
 const MAX_CONTROLLER_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
+const CONTROLLER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct ControllerSecret(pub String);
@@ -48,7 +53,8 @@ impl std::fmt::Debug for ControllerSecret {
 pub struct ControllerState {
     pub secret: Arc<ControllerSecret>,
     pub config_path: Arc<Mutex<PathBuf>>,
-    pub listen_addr: String,
+    pub static_settings: StaticServerSettings,
+    pub reload_lock: Arc<Mutex<()>>,
     pub credentials: Arc<ArcSwap<CredentialStore>>,
     pub profile_push_payload: Arc<ArcSwap<Option<[u8; PROFILE_PUSH_PAYLOAD_LEN]>>>,
     pub cert_resolver: Option<Arc<ReloadableCertResolver>>,
@@ -91,7 +97,7 @@ pub async fn run_controller(listener: TcpListener, state: ControllerState) -> io
     }
 }
 
-/// Constant-time check of `Authorization: Bearer <secret>`.
+/// Constant-time check of `Authorization: Bearer <secret>` via SHA-256 digest comparison (P2-10: no length leak!).
 fn verify_bearer_constant_time(auth_header: Option<&str>, expected_secret: &str) -> bool {
     if expected_secret.is_empty() {
         return false;
@@ -102,12 +108,49 @@ fn verify_bearer_constant_time(auth_header: Option<&str>, expected_secret: &str)
     let Some(token) = raw.strip_prefix("Bearer ") else {
         return false;
     };
-    let a = token.as_bytes();
-    let b = expected_secret.as_bytes();
-    if a.len() != b.len() {
-        return false;
+    let h_got = Sha256::digest(token.as_bytes());
+    let h_exp = Sha256::digest(expected_secret.as_bytes());
+    bool::from(h_got.as_slice().ct_eq(h_exp.as_slice()))
+}
+
+/// Read one bounded line (`<= MAX_CONTROLLER_LINE_BYTES`) under `CONTROLLER_READ_TIMEOUT` (P2-4).
+async fn read_bounded_line(reader: &mut BufReader<TcpStream>) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = timeout(CONTROLLER_READ_TIMEOUT, reader.fill_buf())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "controller read timed out"))??;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if buf.len() + pos + 1 > MAX_CONTROLLER_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "controller header line too long",
+                ));
+            }
+            buf.extend_from_slice(&available[..=pos]);
+            reader.consume(pos + 1);
+            break;
+        } else {
+            if buf.len() + available.len() > MAX_CONTROLLER_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "controller header line too long",
+                ));
+            }
+            let len = available.len();
+            buf.extend_from_slice(available);
+            reader.consume(len);
+        }
     }
-    bool::from(a.ct_eq(b))
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 header"))
 }
 
 async fn write_http_response(
@@ -133,13 +176,14 @@ async fn write_http_response(
 
 async fn handle_controller_conn(stream: TcpStream, state: ControllerState) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line).await?;
-    if n == 0 {
+    let Some(req_line) = read_bounded_line(&mut reader).await? else {
         return Ok(());
-    }
+    };
 
-    let parts: Vec<&str> = req_line.trim_end_matches(['\r', '\n']).split_whitespace().collect();
+    let parts: Vec<&str> = req_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace()
+        .collect();
     if parts.len() < 2 {
         let mut s = reader.into_inner();
         return write_http_response(
@@ -160,15 +204,15 @@ async fn handle_controller_conn(stream: TcpStream, state: ControllerState) -> io
 
     let mut auth_header: Option<String> = None;
     let mut content_length: usize = 0;
+    let mut header_end = false;
 
     for _ in 0..MAX_CONTROLLER_HEADERS {
-        let mut line = String::new();
-        let read_n = reader.read_line(&mut line).await?;
-        if read_n == 0 {
+        let Some(line) = read_bounded_line(&mut reader).await? else {
             break;
-        }
+        };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
+            header_end = true;
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
@@ -180,6 +224,29 @@ async fn handle_controller_conn(stream: TcpStream, state: ControllerState) -> io
                 content_length = v_trim.parse::<usize>().unwrap_or(usize::MAX);
             }
         }
+    }
+
+    if !header_end {
+        let mut s = reader.into_inner();
+        return write_http_response(
+            &mut s,
+            "431 Request Header Fields Too Large",
+            Some("application/json"),
+            br#"{"error":"too many headers"}"#,
+        )
+        .await;
+    }
+
+    // P2-4 & P2-10: Authenticate BEFORE reading request body (zero unauthenticated body allocation!)
+    if !verify_bearer_constant_time(auth_header.as_deref(), &state.secret.0) {
+        let mut s = reader.into_inner();
+        return write_http_response(
+            &mut s,
+            "401 Unauthorized",
+            Some("application/json"),
+            br#"{"error":"unauthorized"}"#,
+        )
+        .await;
     }
 
     if content_length > MAX_CONTROLLER_BODY_BYTES {
@@ -195,21 +262,12 @@ async fn handle_controller_conn(stream: TcpStream, state: ControllerState) -> io
 
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
-        reader.read_exact(&mut body).await?;
+        timeout(CONTROLLER_READ_TIMEOUT, reader.read_exact(&mut body))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "controller body read timed out"))??;
     }
 
     let mut stream = reader.into_inner();
-
-    // Constant-time Bearer auth check (never log Authorization or secret!)
-    if !verify_bearer_constant_time(auth_header.as_deref(), &state.secret.0) {
-        return write_http_response(
-            &mut stream,
-            "401 Unauthorized",
-            Some("application/json"),
-            br#"{"error":"unauthorized"}"#,
-        )
-        .await;
-    }
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/version") => {
@@ -279,39 +337,66 @@ async fn handle_controller_conn(stream: TcpStream, state: ControllerState) -> io
     }
 }
 
-/// Atomic TOML hot reload (K1 + K4 + K6 + K9):
-/// 1. Reads TOML from optional `{"path": ...}` or configured `config_path`.
-/// 2. Rejects `listen_addr` changes with 400 (requires node restart).
-/// 3. Validates `CredentialStore` and optional `profile_push` payload.
-/// 4. Triggers certificate reload with `CertifiedKey::keys_match()` check (K6).
-///    On ANY error above, returns `Err` and preserves old config & old certificate untouched!
-/// 5. Atomically swaps `credentials` & `profile_push_payload`, then kicks carriers of removed users (K4).
+/// Atomic serialized TOML hot reload (K1 + K4 + K6 + K9 + P1-12 + P2-4/8/9):
+/// 1. Acquires `reload_lock` to serialize concurrent `PUT /configs`.
+/// 2. Rejects arbitrary `path` overrides that differ from the configured `config_path` (P2-4).
+/// 3. Rejects ANY change to non-hot-reloadable startup fields with 400 (P2-9).
+/// 4. Validates `CredentialStore` (incl. unique names) and `profile_push` (`IssuedAt` + monotonic `ver >= old_ver`, P2-8).
+/// 5. Triggers certificate reload with `CertifiedKey::keys_match()` (K6).
+/// 6. Atomically swaps `credentials` & `profile_push`, then kicks all removed OR secret-changed users (P1-12)!
 fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), String> {
-    let target_path = if !body.is_empty() {
+    let _reload_guard = state.reload_lock.lock().unwrap();
+    let configured_path = state.config_path.lock().unwrap().clone();
+
+    if !body.is_empty() {
         let parsed: ReloadRequestBody = serde_json::from_slice(body)
             .map_err(|e| format!("invalid reload request JSON: {e}"))?;
-        parsed
-            .path
-            .unwrap_or_else(|| state.config_path.lock().unwrap().clone())
-    } else {
-        state.config_path.lock().unwrap().clone()
-    };
+        if let Some(req_path) = parsed.path {
+            // P2-4: Only allow reloading the configured path (prevents arbitrary local file reads)
+            let same = match (
+                std::fs::canonicalize(&req_path),
+                std::fs::canonicalize(&configured_path),
+            ) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => req_path == configured_path,
+            };
+            if !same {
+                return Err(
+                    "PUT /configs path override outside configured config path is forbidden".into(),
+                );
+            }
+        }
+    }
 
-    let raw = std::fs::read_to_string(&target_path)
-        .map_err(|e| format!("failed to read config {}: {e}", target_path.display()))?;
+    let raw = std::fs::read_to_string(&configured_path)
+        .map_err(|e| format!("failed to read config {}: {e}", configured_path.display()))?;
     let new_cfg: ServerFileConfig =
         toml::from_str(&raw).map_err(|e| format!("failed to parse TOML config: {e}"))?;
 
-    // K1: listen_addr changes cannot be hot-reloaded -> return 400 so mirage-node restarts
-    if new_cfg.listen_addr != state.listen_addr {
-        return Err(format!(
-            "listen_addr change ({} -> {}) is not supported via hot reload; restart required",
-            state.listen_addr, new_cfg.listen_addr
-        ));
+    // P2-9: Reject changes to ANY non-hot-reloadable field with 400 so mirage-node restarts
+    let new_static = StaticServerSettings::from_file_config(&new_cfg);
+    if new_static != state.static_settings {
+        return Err(
+            "non-hot-reloadable server settings changed (listen_addr/kite_enabled/shaping_enabled/connect_timeout_ms/cgroup/cert_reload_secs); restart required".into(),
+        );
     }
 
     let new_creds = CredentialStore::from_config(&new_cfg)?;
     let new_profile = parse_profile_push_payload(&new_cfg)?;
+
+    // P2-8: Enforce monotonic ProfileVer (`new_ver >= old_ver`) on hot reload
+    if let (Some(old_p), Some(new_p)) = (
+        **state.profile_push_payload.load(),
+        new_profile,
+    ) {
+        let old_ver = profile_push_version(&old_p);
+        let new_ver = profile_push_version(&new_p);
+        if new_ver < old_ver {
+            return Err(format!(
+                "profile_push version rollback rejected ({new_ver} < {old_ver})"
+            ));
+        }
+    }
 
     // K6: Reload cert & verify keys_match() BEFORE committing new credentials
     if let Some(resolver) = &state.cert_resolver {
@@ -321,22 +406,21 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
     }
 
     let old_creds = state.credentials.load();
-    let old_names = old_creds.user_names();
-    let new_names = new_creds.user_names();
+    // P1-12: Kick BOTH deleted users AND users whose secret/name changed!
+    let revoked_users = old_creds.revoked_user_names(&new_creds);
+    let user_count = new_creds.users.len();
 
     // Atomically commit new credentials and profile_push
     state.credentials.store(Arc::new(new_creds));
     state.profile_push_payload.store(Arc::new(new_profile));
-    *state.config_path.lock().unwrap() = target_path;
 
-    // K4: Automatically kick active carriers belonging to removed users
     let mut kicked = 0usize;
-    for removed in old_names.difference(&new_names) {
-        kicked += state.stats.kick_user(removed);
+    for revoked in &revoked_users {
+        kicked += state.stats.kick_user(revoked);
     }
 
     tracing::info!(
-        users = new_names.len(),
+        users = user_count,
         kicked_carriers = kicked,
         "reloaded kite-server configuration"
     );

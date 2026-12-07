@@ -1,40 +1,42 @@
-//! Kite v1.0 pure-TCP HTTP/2 outbound handler for `clash-rs` (§1.2, P2-7, K9).
+//! Kite v1.0 pure-TCP HTTP/2 outbound handler for `clash-rs` (§1.2, P2-7, K9, P1-13, P1-17, P2-8/15).
 //!
 //! Hard client integration contracts:
-//! 1. Physical-connection-level `KiteCarrierPool`: `GET /v1/sync/session` and
-//!    `POST /v1/sync/channel` ALWAYS run on the exact same physical `TlsStream`,
-//!    never shared with other `clash-rs` components.
-//! 2. Strict Fake-IP anti-leak: prefers FQDN (`AddrType = 0x03`); if an address
-//!    hits the Fake-IP range and cannot be reverse-resolved locally, it is
-//!    REJECTED LOCALLY and NEVER dialed to the Kite server.
-//! 3. Pure TCP only: `support_udp() -> false`, `connect_datagram -> Err(Unsupported)`.
+//! 1. Physical-connection-level `KiteCarrierPool` keyed by `(connector, iface, so_mark)` (P1-13):
+//!    `GET /v1/sync/session` and `POST /v1/sync/channel` ALWAYS run on the exact same physical
+//!    `TlsStream`, never shared with other `clash-rs` components, with connect timeout outside
+//!    the pool lock, CAS generation invalidation, and drain-aware reuse.
+//! 2. Strict Fake-IP anti-leak: prefers FQDN (`AddrType = 0x03`), checks BOTH `SocksAddr::Ip`
+//!    AND IP-literal `SocksAddr::Domain` (P2-15); unresolvable Fake-IPs are REJECTED LOCALLY.
+//! 3. Pure TCP only: `support_udp() -> false`, `connect_datagram* -> Err(Unsupported)`.
 //! 4. Explicit `rustls` `ring` provider + TLS 1.3 only + ALPN `["h2"]`.
 //! 5. Phase 2 `PROFILE_PUSH` (`0x9`): verifies Pure Ed25519 primary/backup public keys
-//!    and locally persists `persisted_ver` keyed by `authority_norm`.
+//!    and locally persists `persisted_ver` keyed by `authority_norm` via unique temp file
+//!    on a blocking thread (P1-17, P2-8).
 
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use erased_serde::Serialize as ErasedSerialize;
 use kite_core::crypto::normalize_authority;
-use kite_core::frame::TargetAddr;
+use kite_core::frame::{TargetAddr, validate_fqdn};
 use kite_core::scheduler::{TierManifest, baseline_tier_manifest_hash};
 use kite_core::transport::{
-    KiteClientCarrier, KiteClientConfig, KiteStream, ProfileAppliedCallback,
+    KiteClientCarrier, KiteClientConfig, KiteStream, ProfileAppliedCallback, TransportError,
     build_client_tls_config,
 };
 use kite_core::validator::ProfileVerifyContext;
 use rustls::RootCertStore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::timeout;
 use tracing::{debug, warn};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -50,6 +52,11 @@ use crate::proxy::{
     OutboundType, PlainProxyAPIResponse, ProxyStream,
 };
 use crate::session::{Session, SocksAddr};
+
+/// Connect timeout for establishing a physical Kite carrier (P1-13: prevents blackhole hang).
+const CARRIER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Zero-overhead `Sync` wrapper for `KiteStream` using `Mutex::get_mut` on `&mut Self`.
 pub struct SyncKiteStream(Mutex<KiteStream>);
@@ -109,7 +116,8 @@ pub fn load_persisted_profile_ver(state_path: &Path, authority_norm: &str) -> u3
     map.get(authority_norm).copied().unwrap_or(0)
 }
 
-/// Atomically persist `PROFILE_PUSH` version for `authority_norm` into local JSON state file.
+/// Atomically persist `PROFILE_PUSH` version for `authority_norm` into local JSON state file
+/// using a unique per-write temp filename to avoid collisions (P2-8).
 pub fn save_persisted_profile_ver(
     state_path: &Path,
     authority_norm: &str,
@@ -130,10 +138,21 @@ pub fn save_persisted_profile_ver(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp_path = state_path.with_extension("tmp");
+
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let fname = state_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("kite_profile_state.json");
+    let tmp_path = state_path.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
+
     let json = serde_json::to_vec_pretty(&map).map_err(io::Error::other)?;
     std::fs::write(&tmp_path, json)?;
-    std::fs::rename(&tmp_path, state_path)?;
+    if let Err(e) = std::fs::rename(&tmp_path, state_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -157,15 +176,80 @@ pub struct HandlerOptions {
     pub profile_state_path: Option<PathBuf>,
 }
 
-/// Private per-handler physical-connection pool (`KiteCarrierPool`, §1.2 P2-7).
+/// Pool key segregating carriers by `(connector, iface, so_mark)` so relay/interface/mark routes
+/// NEVER accidentally reuse a direct physical carrier (P1-13).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CarrierPoolKey {
+    connector_ptr: usize,
+    iface: Option<String>,
+    so_mark: Option<String>,
+}
+
+impl CarrierPoolKey {
+    fn from_session(sess: &Session, connector: &dyn RemoteConnector) -> Self {
+        let connector_ptr = (connector as *const dyn RemoteConnector as *const ()) as usize;
+        let iface = sess.iface.as_ref().map(|i| format!("{i:?}"));
+        let so_mark = sess.so_mark.as_ref().map(|m| format!("{m:?}"));
+        Self {
+            connector_ptr,
+            iface,
+            so_mark,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PooledCarrierEntry {
+    generation: u64,
+    carrier: KiteClientCarrier,
+}
+
+/// Private per-handler physical-connection pool (`KiteCarrierPool`, §1.2 P2-7, P1-13):
+/// - Segregated by `(connector, iface, so_mark)`
+/// - Generation-based CAS invalidation (never evicts another task's fresh carrier)
+/// - Connect happens outside the pool lock with explicit timeout
+/// - Checks `!is_closed() && drain_deadline().is_none()` before reuse
 struct KiteCarrierPool {
-    active: AsyncMutex<Option<KiteClientCarrier>>,
+    next_gen: AtomicU64,
+    slots: Mutex<HashMap<CarrierPoolKey, PooledCarrierEntry>>,
 }
 
 impl KiteCarrierPool {
     fn new() -> Self {
         Self {
-            active: AsyncMutex::new(None),
+            next_gen: AtomicU64::new(1),
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_healthy(&self, key: &CarrierPoolKey) -> Option<PooledCarrierEntry> {
+        let guard = self.slots.lock().unwrap();
+        let entry = guard.get(key)?;
+        if !entry.carrier.is_closed() && entry.carrier.drain_deadline().is_none() {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    fn install(&self, key: CarrierPoolKey, carrier: KiteClientCarrier) -> PooledCarrierEntry {
+        let generation = self.next_gen.fetch_add(1, Ordering::AcqRel);
+        let entry = PooledCarrierEntry {
+            generation,
+            carrier,
+        };
+        let mut guard = self.slots.lock().unwrap();
+        guard.insert(key, entry.clone());
+        entry
+    }
+
+    /// CAS invalidation: only removes the slot if its generation matches `expected_gen` (P1-13).
+    fn invalidate_if_gen(&self, key: &CarrierPoolKey, expected_gen: u64) {
+        let mut guard = self.slots.lock().unwrap();
+        if let Some(cur) = guard.get(key)
+            && cur.generation == expected_gen
+        {
+            guard.remove(key);
         }
     }
 }
@@ -217,7 +301,7 @@ impl Handler {
         })
     }
 
-    /// Build `ProfileVerifyContext` + persistence callback if `profile_public_keys` is configured (K9).
+    /// Build `ProfileVerifyContext` + non-blocking persistence callback if `profile_public_keys` is configured (K9, P2-8).
     fn build_profile_verify_context(
         &self,
     ) -> (Option<ProfileVerifyContext>, Option<ProfileAppliedCallback>) {
@@ -241,20 +325,42 @@ impl Handler {
         let lock = Arc::clone(&self.profile_persist_lock);
         let state_path = self.opts.profile_state_path.clone();
         let authority_norm = self.authority_norm.clone();
-        let cb: ProfileAppliedCallback = Arc::new(move |new_ver, _tier_id| {
-            let _g = lock.lock().unwrap();
-            let cur = ver_atomic.load(Ordering::Acquire);
-            if new_ver > cur {
-                ver_atomic.store(new_ver, Ordering::Release);
-                if let Some(path) = &state_path
-                    && let Err(e) = save_persisted_profile_ver(path, &authority_norm, new_ver)
-                {
-                    warn!(
-                        error = %e,
-                        authority = %authority_norm,
-                        ver = new_ver,
-                        "kite: failed to persist PROFILE_PUSH version"
-                    );
+        let cb: ProfileAppliedCallback = Arc::new(move |new_ver, tier_id| {
+            let prev = ver_atomic.fetch_max(new_ver, Ordering::AcqRel);
+            if new_ver > prev {
+                debug!(
+                    authority = %authority_norm,
+                    ver = new_ver,
+                    tier_id = tier_id,
+                    "kite: verified PROFILE_PUSH update"
+                );
+                if let Some(path) = state_path.clone() {
+                    let lock = Arc::clone(&lock);
+                    let auth = authority_norm.clone();
+                    // P2-8: Persist off the async reader task via spawn_blocking
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn_blocking(move || {
+                            let _g = lock.lock().unwrap();
+                            if let Err(e) = save_persisted_profile_ver(&path, &auth, new_ver) {
+                                warn!(
+                                    error = %e,
+                                    authority = %auth,
+                                    ver = new_ver,
+                                    "kite: failed to persist PROFILE_PUSH version"
+                                );
+                            }
+                        });
+                    } else {
+                        let _g = lock.lock().unwrap();
+                        if let Err(e) = save_persisted_profile_ver(&path, &auth, new_ver) {
+                            warn!(
+                                error = %e,
+                                authority = %auth,
+                                ver = new_ver,
+                                "kite: failed to persist PROFILE_PUSH version"
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -262,89 +368,124 @@ impl Handler {
         (Some(ctx), Some(cb))
     }
 
-    /// Resolve `Session.destination` into `(TargetAddr, port)` enforcing P2-7:
-    /// - Prefer `TargetAddr::Fqdn` when destination is a domain or Fake-IP reverse-lookup succeeds.
-    /// - REJECT LOCALLY if destination is a Fake-IP that cannot be reverse-resolved.
+    /// Resolve `Session.destination` into `(TargetAddr, port)` enforcing P2-7, P1-4, and P2-15:
+    /// - Rejects `port == 0` and invalid FQDNs locally BEFORE touching any carrier (P1-4).
+    /// - Checks Fake-IP reverse-lookup for BOTH `SocksAddr::Ip` AND IP-literal `SocksAddr::Domain` (P2-15).
+    /// - REJECTS LOCALLY if an address hits the Fake-IP range and cannot be reverse-resolved.
     async fn resolve_target_addr(
         sess: &Session,
         resolver: &ThreadSafeDNSResolver,
     ) -> io::Result<(TargetAddr, u16)> {
-        match &sess.destination {
-            SocksAddr::Domain(host, port) => Ok((TargetAddr::Fqdn(host.clone()), *port)),
-            SocksAddr::Ip(sock_addr) => {
-                let ip = sock_addr.ip();
-                let port = sock_addr.port();
-                if resolver.is_fake_ip(ip).await {
-                    if let Some(domain) = resolver.reverse_lookup(ip).await {
-                        return Ok((TargetAddr::Fqdn(domain), port));
+        let resolve_ip = |ip: IpAddr, port: u16| async move {
+            if port == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "kite: target port 0 rejected locally",
+                ));
+            }
+            if resolver.is_fake_ip(ip).await {
+                if let Some(domain) = resolver.reverse_lookup(ip).await {
+                    if !validate_fqdn(&domain) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("kite: invalid reverse-resolved FQDN `{domain}`"),
+                        ));
                     }
+                    return Ok((TargetAddr::Fqdn(domain), port));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "kite: unresolvable Fake-IP {ip} rejected locally (never dialed to server)"
+                    ),
+                ));
+            }
+            match ip {
+                IpAddr::V4(v4) => Ok((TargetAddr::Ipv4(v4), port)),
+                IpAddr::V6(v6) => Ok((TargetAddr::Ipv6(v6), port)),
+            }
+        };
+
+        match &sess.destination {
+            SocksAddr::Ip(sock_addr) => resolve_ip(sock_addr.ip(), sock_addr.port()).await,
+            SocksAddr::Domain(host, port) => {
+                if *port == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!(
-                            "kite: unresolvable Fake-IP {ip} rejected locally (never dialed to server)"
-                        ),
+                        "kite: target port 0 rejected locally",
                     ));
                 }
-                match ip {
-                    IpAddr::V4(v4) => Ok((TargetAddr::Ipv4(v4), port)),
-                    IpAddr::V6(v6) => Ok((TargetAddr::Ipv6(v6), port)),
+                // P2-15: If a Domain variant actually carries an IP literal, run Fake-IP check!
+                if let Ok(ip) = host.parse::<IpAddr>() {
+                    return resolve_ip(ip, *port).await;
                 }
+                if !validate_fqdn(host) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("kite: invalid target FQDN `{host}` rejected locally"),
+                    ));
+                }
+                Ok((TargetAddr::Fqdn(host.clone()), *port))
             }
         }
     }
 
-    /// Obtain an active physical `KiteClientCarrier` from the private pool or dial a new one.
+    /// Obtain a healthy pooled carrier for `key`, or dial a new one OUTSIDE the pool lock
+    /// with an explicit connect timeout (P1-13).
     async fn get_or_connect_carrier(
         &self,
+        key: &CarrierPoolKey,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
-    ) -> io::Result<KiteClientCarrier> {
-        let mut guard = self.pool.active.lock().await;
-        if let Some(existing) = guard.as_ref()
-            && !existing.is_closed()
-        {
-            return Ok(existing.clone());
+    ) -> io::Result<PooledCarrierEntry> {
+        if let Some(existing) = self.pool.get_healthy(key) {
+            return Ok(existing);
         }
 
-        let raw_tcp: AnyStream = connector
-            .connect_stream(
-                resolver,
-                self.opts.server.as_str(),
-                self.opts.port,
-                sess.iface.as_ref(),
-                sess.so_mark,
+        let dial_and_handshake = async {
+            let raw_tcp: AnyStream = connector
+                .connect_stream(
+                    resolver,
+                    self.opts.server.as_str(),
+                    self.opts.port,
+                    sess.iface.as_ref(),
+                    sess.so_mark,
+                )
+                .await?;
+
+            let (profile_ctx, profile_cb) = self.build_profile_verify_context();
+            KiteClientCarrier::connect_over_stream_with_profile_hook(
+                raw_tcp,
+                KiteClientConfig {
+                    server_addr: format!("{}:{}", self.opts.server, self.opts.port),
+                    server_name: self.opts.sni.clone(),
+                    authority: self.opts.authority.clone(),
+                    key_epoch: self.opts.key_epoch,
+                    server_static_pub: self.opts.server_public_key,
+                    user_id: self.opts.user_id,
+                    user_secret: self.opts.user_secret.0,
+                    tls_config: Arc::clone(&self.tls_config),
+                    manifest: TierManifest::baseline_v1(),
+                    shaping_enabled: self.opts.shaping_enabled,
+                    profile_ctx,
+                },
+                profile_cb,
             )
-            .await?;
+            .await
+            .map_err(|e| io::Error::other(format!("kite carrier connect failed: {e}")))
+        };
 
-        let (profile_ctx, profile_cb) = self.build_profile_verify_context();
-        let carrier = KiteClientCarrier::connect_over_stream_with_profile_hook(
-            raw_tcp,
-            KiteClientConfig {
-                server_addr: format!("{}:{}", self.opts.server, self.opts.port),
-                server_name: self.opts.sni.clone(),
-                authority: self.opts.authority.clone(),
-                key_epoch: self.opts.key_epoch,
-                server_static_pub: self.opts.server_public_key,
-                user_id: self.opts.user_id,
-                user_secret: self.opts.user_secret.0,
-                tls_config: Arc::clone(&self.tls_config),
-                manifest: TierManifest::baseline_v1(),
-                shaping_enabled: self.opts.shaping_enabled,
-                profile_ctx,
-            },
-            profile_cb,
-        )
-        .await
-        .map_err(|e| io::Error::other(format!("kite carrier connect failed: {e}")))?;
+        let carrier = timeout(CARRIER_CONNECT_TIMEOUT, dial_and_handshake)
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "kite carrier connect timed out (15s)",
+                )
+            })??;
 
-        *guard = Some(carrier.clone());
-        Ok(carrier)
-    }
-
-    async fn invalidate_carrier(&self) {
-        let mut guard = self.pool.active.lock().await;
-        *guard = None;
+        Ok(self.pool.install(key.clone(), carrier))
     }
 }
 
@@ -398,6 +539,18 @@ impl OutboundHandler for Handler {
         ))
     }
 
+    async fn connect_datagram_with_connector(
+        &self,
+        _sess: &Session,
+        _resolver: ThreadSafeDNSResolver,
+        _connector: &dyn RemoteConnector,
+    ) -> io::Result<BoxedInstrumentedDatagram> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "kite v1.0 is pure-TCP only and does not support UDP/datagrams",
+        ))
+    }
+
     async fn support_connector(&self) -> ConnectorType {
         ConnectorType::Tcp
     }
@@ -408,28 +561,35 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<BoxedInstrumentedStream> {
-        // Enforce P2-7 Fake-IP local rejection BEFORE touching any carrier
+        // Enforce P2-7 Fake-IP & P1-4 target validation locally BEFORE touching any carrier
         let (target_addr, target_port) = Self::resolve_target_addr(sess, &resolver).await?;
+        let pool_key = CarrierPoolKey::from_session(sess, connector);
 
-        let carrier = self
-            .get_or_connect_carrier(sess, resolver.clone(), connector)
+        let entry = self
+            .get_or_connect_carrier(&pool_key, sess, resolver.clone(), connector)
             .await?;
 
-        let kite_stream = match carrier
+        let kite_stream = match entry
+            .carrier
             .open_stream(target_addr.clone(), target_port, Bytes::new())
             .await
         {
             Ok(s) => s,
-            Err(_) => {
-                // Physical carrier died/drained: drop stale handle and reconnect once
-                self.invalidate_carrier().await;
+            Err(TransportError::CarrierClosed) => {
+                // P1-13: Only invalidate on CarrierClosed/drain using generation CAS, then retry once!
+                self.pool.invalidate_if_gen(&pool_key, entry.generation);
                 let fresh = self
-                    .get_or_connect_carrier(sess, resolver, connector)
+                    .get_or_connect_carrier(&pool_key, sess, resolver, connector)
                     .await?;
                 fresh
+                    .carrier
                     .open_stream(target_addr, target_port, Bytes::new())
                     .await
                     .map_err(|e| io::Error::other(format!("kite open_stream failed: {e}")))?
+            }
+            Err(e) => {
+                // Non-fatal error (e.g. local AdmissionRejected or invalid frame): keep healthy carrier!
+                return Err(io::Error::other(format!("kite open_stream failed: {e}")));
             }
         };
 
@@ -463,6 +623,8 @@ impl PlainProxyAPIResponse for Handler {
 mod tests {
     use super::*;
     use crate::app::dns::MockClashResolver;
+    use crate::config::internal::proxy::{OutboundKite, OutboundProxyProtocol};
+    use crate::config::safe_paths::SafePaths;
 
     #[tokio::test]
     async fn test_unresolvable_fake_ip_rejected_locally() {
@@ -471,13 +633,18 @@ mod tests {
         mock.expect_reverse_lookup().returning(|_| None);
         let resolver: ThreadSafeDNSResolver = Arc::new(mock);
 
-        let mut sess = Session::default();
-        sess.destination = SocksAddr::Ip("198.18.0.42:443".parse().unwrap());
-
-        let err = Handler::resolve_target_addr(&sess, &resolver)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Both SocksAddr::Ip AND IP-literal SocksAddr::Domain (P2-15) must be rejected!
+        for dest in [
+            SocksAddr::Ip("198.18.0.42:443".parse().unwrap()),
+            SocksAddr::Domain("198.18.0.42".to_string(), 443),
+        ] {
+            let mut sess = Session::default();
+            sess.destination = dest;
+            let err = Handler::resolve_target_addr(&sess, &resolver)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[tokio::test]
@@ -554,5 +721,31 @@ mod tests {
         );
         let (ctx2, _) = handler.build_profile_verify_context();
         assert_eq!(ctx2.unwrap().persisted_ver, 5);
+    }
+
+    #[test]
+    fn test_kite_safe_paths_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let sp = SafePaths::from_settings(
+            dir.path(),
+            false,
+            std::ffi::OsStr::new(""),
+            "",
+        )
+        .unwrap();
+        let mut bad = OutboundProxyProtocol::Kite(OutboundKite {
+            profile_state_path: Some("../escape.json".to_string()),
+            ..Default::default()
+        });
+        assert!(
+            sp.outbound(&mut bad).is_err(),
+            "SafePaths MUST reject ../ path traversal in kite profile-state-path (P1-17)"
+        );
+
+        let mut good = OutboundProxyProtocol::Kite(OutboundKite {
+            profile_state_path: Some("kite_profile.json".to_string()),
+            ..Default::default()
+        });
+        assert!(sp.outbound(&mut good).is_ok());
     }
 }

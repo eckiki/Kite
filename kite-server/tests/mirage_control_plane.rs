@@ -37,11 +37,16 @@ use kite_core::transport::{
 };
 use kite_core::validator::ProfileVerifyContext;
 use kite_server::cert_reload::ReloadableCertResolver;
-use kite_server::cgroup::{memory_provider_for_config, parse_proc_self_cgroup_v2};
-use kite_server::config::{CredentialStore, ServerFileConfig, UserCredential};
+use kite_server::cgroup::{
+    memory_provider_for_config, parse_proc_self_cgroup_v2, poll_memory_budget_once,
+};
+use kite_server::config::{
+    CredentialStore, ServerFileConfig, StaticServerSettings, UserCredential,
+};
 use kite_server::controller::{
     ControllerSecret, ControllerState, bind_controller_listener, run_controller,
 };
+use kite_server::ratelimit::AntiDosLimiter;
 use kite_server::server::{KiteServerOptions, run_server};
 use kite_server::stats::{ConnectionsResponse, UserTrafficStats};
 
@@ -152,7 +157,8 @@ async fn test_k5_controller_loopback_auth_and_443_isolation() {
     let ctrl_state = ControllerState {
         secret: Arc::new(ControllerSecret("super-secret-token".to_string())),
         config_path: Arc::new(Mutex::new(PathBuf::from("nonexistent.toml"))),
-        listen_addr: kite_addr.to_string(),
+        static_settings: StaticServerSettings::from_listen_addr_only(kite_addr.to_string()),
+        reload_lock: Arc::new(Mutex::new(())),
         credentials: creds_swap,
         profile_push_payload: profile_swap,
         cert_resolver: None,
@@ -296,7 +302,8 @@ async fn test_k1_k4_hot_reload_users_key_epoch_and_removed_user_kick() {
     let ctrl_state = ControllerState {
         secret: Arc::new(ControllerSecret(secret.to_string())),
         config_path: Arc::new(Mutex::new(cfg_path.clone())),
-        listen_addr: kite_addr.to_string(),
+        static_settings: StaticServerSettings::from_file_config(&initial_cfg),
+        reload_lock: Arc::new(Mutex::new(())),
         credentials: Arc::clone(&creds_swap),
         profile_push_payload: profile_swap,
         cert_resolver: Some(resolver),
@@ -409,13 +416,7 @@ async fn test_k2_per_user_64mib_download_and_initial_payload_upload_reset() {
 
     let mut creds = CredentialStore::default();
     creds.key_epochs.insert(1, srv_priv);
-    creds.users.insert(
-        uid,
-        UserCredential {
-            name: "alice".to_string(),
-            secret: usec,
-        },
-    );
+    creds.users.insert(uid, UserCredential::new("alice".to_string(), usec));
     let creds_swap = Arc::new(ArcSwap::from_pointee(creds));
 
     // Target TCP server: reads 5,120 B upload (1,024 B InitialPayload + 4,096 B),
@@ -459,7 +460,8 @@ async fn test_k2_per_user_64mib_download_and_initial_payload_upload_reset() {
     let ctrl_state = ControllerState {
         secret: Arc::new(ControllerSecret(secret.to_string())),
         config_path: Arc::new(Mutex::new(PathBuf::from("unused.toml"))),
-        listen_addr: kite_addr.to_string(),
+        static_settings: StaticServerSettings::from_listen_addr_only(kite_addr.to_string()),
+        reload_lock: Arc::new(Mutex::new(())),
         credentials: creds_swap,
         profile_push_payload: profile_swap,
         cert_resolver: None,
@@ -532,13 +534,7 @@ async fn test_k3_k4_connections_registry_and_delete_kick_sends_drain() {
 
     let mut creds = CredentialStore::default();
     creds.key_epochs.insert(1, srv_priv);
-    creds.users.insert(
-        uid,
-        UserCredential {
-            name: "charlie".to_string(),
-            secret: usec,
-        },
-    );
+    creds.users.insert(uid, UserCredential::new("charlie".to_string(), usec));
     let creds_swap = Arc::new(ArcSwap::from_pointee(creds));
 
     let hold_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -570,7 +566,8 @@ async fn test_k3_k4_connections_registry_and_delete_kick_sends_drain() {
     let ctrl_state = ControllerState {
         secret: Arc::new(ControllerSecret(secret.to_string())),
         config_path: Arc::new(Mutex::new(PathBuf::from("unused.toml"))),
-        listen_addr: kite_addr.to_string(),
+        static_settings: StaticServerSettings::from_listen_addr_only(kite_addr.to_string()),
+        reload_lock: Arc::new(Mutex::new(())),
         credentials: creds_swap,
         profile_push_payload: profile_swap,
         cert_resolver: None,
@@ -704,7 +701,8 @@ async fn test_k6_cert_mismatch_reload_retains_old_certificate() {
     let ctrl_state = ControllerState {
         secret: Arc::new(ControllerSecret(secret.to_string())),
         config_path: Arc::new(Mutex::new(cfg_path)),
-        listen_addr: kite_addr.to_string(),
+        static_settings: StaticServerSettings::from_file_config(&file_cfg),
+        reload_lock: Arc::new(Mutex::new(())),
         credentials: creds_swap,
         profile_push_payload: profile_swap,
         cert_resolver: Some(Arc::clone(&resolver)),
@@ -809,13 +807,7 @@ async fn test_k9_profile_push_end_to_end_server_push_and_client_verify_persist()
 
     let mut creds = CredentialStore::default();
     creds.key_epochs.insert(1, srv_priv);
-    creds.users.insert(
-        uid,
-        UserCredential {
-            name: "prof-user".to_string(),
-            secret: usec,
-        },
-    );
+    creds.users.insert(uid, UserCredential::new("prof-user".to_string(), usec));
 
     // Panel pre-signs a 76B PROFILE_PUSH (ProfileVer=2, TierID=1); server NEVER holds Ed25519 privkey!
     let ed_seed = [0x88u8; 32];
@@ -932,5 +924,302 @@ fn test_k8_cli_check_valid_and_invalid_configs() {
     assert!(
         !out_bad.status.success(),
         "--check MUST fail on mismatched cert/key"
+    );
+
+    // K5: Running with --controller and empty KITE_CONTROLLER_SECRET MUST refuse startup!
+    std::fs::write(&key_path, &key_a).unwrap();
+    let out_empty_secret = std::process::Command::new(bin)
+        .env("KITE_CONTROLLER_SECRET", "")
+        .arg("--controller")
+        .arg("127.0.0.1:0")
+        .arg(&cfg_path)
+        .output()
+        .expect("run kite-server empty controller secret");
+    assert!(
+        !out_empty_secret.status.success(),
+        "empty KITE_CONTROLLER_SECRET MUST refuse startup"
+    );
+}
+
+#[test]
+fn test_p0_4_ratelimit_bounded_memory_under_high_frequency_same_ip() {
+    let limiter = AntiDosLimiter::new(1_000_000.0, 1_000_000.0);
+    let ip = std::net::IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+    for _ in 0..100_000 {
+        let _ = limiter.allow_cheap(ip);
+    }
+    assert_eq!(
+        limiter.tracked_cheap_ips(),
+        1,
+        "P0-4: 100k requests from same IP MUST keep LRU table size strictly 1"
+    );
+}
+
+#[tokio::test]
+async fn test_p0_2_global_mem_evict_across_multiple_connections() {
+    let (_, _, cert_der, key_der, roots) = generate_pem_cert("sync.example.com");
+    let srv_tls = build_server_tls_config(vec![cert_der], key_der).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+
+    let srv_priv = [0x71u8; 32];
+    let srv_pub = x25519_public_from_secret(&srv_priv);
+    let uid = [0x11u8; 8];
+    let usec = [0x72u8; 32];
+
+    let mut creds = CredentialStore::default();
+    creds.key_epochs.insert(1, srv_priv);
+    creds.users.insert(uid, UserCredential::new("evict-u".to_string(), usec));
+
+    // Hold target open
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = target.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                let _ = s.read(&mut b).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+    let mut srv_opts = KiteServerOptions::new(srv_tls, Arc::new(creds));
+    srv_opts.allow_loopback_for_tests = true;
+    srv_opts.shaping_enabled = false;
+    let budget = Arc::clone(&srv_opts.global_budget);
+    let stats = Arc::clone(&srv_opts.stats);
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    // Open 2 independent client connections, each with 1 active stream (4 MiB granted each -> ΣG = 8 MiB!)
+    let mut streams = Vec::new();
+    let mut carriers = Vec::new();
+    for _ in 0..2 {
+        let c = KiteClientCarrier::connect(KiteClientConfig {
+            server_addr: kite_addr.to_string(),
+            server_name: "sync.example.com".to_string(),
+            authority: "sync.example.com:443".to_string(),
+            key_epoch: 1,
+            server_static_pub: srv_pub,
+            user_id: uid,
+            user_secret: usec,
+            tls_config: Arc::clone(&cli_tls),
+            manifest: TierManifest::baseline_v1(),
+            shaping_enabled: false,
+            profile_ctx: None,
+        })
+        .await
+        .unwrap();
+        let s = c
+            .open_stream(
+                TargetAddr::Ipv4(Ipv4Addr::LOCALHOST),
+                target_addr.port(),
+                Bytes::from_static(b"hi"),
+            )
+            .await
+            .unwrap();
+        streams.push(s);
+        carriers.push(c);
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Process-wide ΣG MUST aggregate across BOTH connections (~8 MiB)
+    assert!(
+        budget.sum_granted() >= 4 * 1024 * 1024,
+        "process-wide ΣG must aggregate across connections, got {}",
+        budget.sum_granted()
+    );
+
+    // Trigger high-watermark (> 550 MiB) -> cross-connection MemEvict MUST evict streams!
+    let evicted = poll_memory_budget_once(&budget, &stats, 560 * 1024 * 1024);
+    assert!(
+        evicted >= 1,
+        "high-watermark poll_memory_budget_once MUST evict at least 1 stream via MemEvict"
+    );
+
+    // At least one client stream receives STREAM_RST(MemEvict)
+    let mut saw_mem_evict = false;
+    for s in &mut streams {
+        let mut b = [0u8; 16];
+        if let Ok(Err(e)) = tokio::time::timeout(Duration::from_millis(500), s.read(&mut b)).await {
+            if e.to_string().contains("MemEvict") {
+                saw_mem_evict = true;
+            }
+        }
+    }
+    assert!(saw_mem_evict, "evicted stream MUST receive STREAM_RST(MemEvict)");
+    drop(carriers);
+}
+
+#[tokio::test]
+async fn test_p1_12_concurrent_put_secret_rotation_and_authed_revocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cert_path = tmp.path().join("cert.pem");
+    let key_path = tmp.path().join("key.pem");
+    let cfg_path = tmp.path().join("kite-server.toml");
+
+    let (cert_pem, key_pem, _, _, roots) = generate_pem_cert("sync.example.com");
+    std::fs::write(&cert_path, &cert_pem).unwrap();
+    std::fs::write(&key_path, &key_pem).unwrap();
+
+    let ep1_priv = [0x81u8; 32];
+    let ep1_pub = x25519_public_from_secret(&ep1_priv);
+    let alice_uid = [0x21u8; 8];
+    let alice_sec1 = [0xA1u8; 32];
+    let alice_sec2 = [0xA2u8; 32];
+
+    let kite_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kite_addr = kite_listener.local_addr().unwrap();
+
+    let write_cfg = |sec: [u8; 32]| {
+        let s = format!(
+            "listen_addr = \"{kite_addr}\"\ncert_path = {:?}\nkey_path = {:?}\n\n[[key_epochs]]\nepoch = 1\nprivate_key_hex = \"{}\"\n\n[[users]]\nname = \"alice\"\nuser_id_hex = \"{}\"\nsecret_hex = \"{}\"\n",
+            cert_path,
+            key_path,
+            hex::encode(ep1_priv),
+            hex::encode(alice_uid),
+            hex::encode(sec)
+        );
+        std::fs::write(&cfg_path, s).unwrap();
+    };
+    write_cfg(alice_sec1);
+
+    let initial_cfg: ServerFileConfig =
+        toml::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    let resolver =
+        ReloadableCertResolver::from_pem_files(cert_path.clone(), key_path.clone()).unwrap();
+    let srv_tls = build_server_tls_config_with_resolver(Arc::clone(&resolver) as _).unwrap();
+    let cli_tls = build_client_tls_config(roots).unwrap();
+
+    let creds_swap = Arc::new(ArcSwap::from_pointee(
+        CredentialStore::from_config(&initial_cfg).unwrap(),
+    ));
+    let mut srv_opts = KiteServerOptions::new_with_swap(srv_tls, Arc::clone(&creds_swap));
+    srv_opts.allow_loopback_for_tests = true;
+    srv_opts.shaping_enabled = false;
+    let stats = Arc::clone(&srv_opts.stats);
+    let profile_swap = Arc::clone(&srv_opts.profile_push_payload);
+    tokio::spawn(async move {
+        let _ = run_server(kite_listener, srv_opts).await;
+    });
+
+    let ctrl_listener = bind_controller_listener("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let ctrl_addr = ctrl_listener.local_addr().unwrap();
+    let secret = "p1-12-secret";
+    let ctrl_state = ControllerState {
+        secret: Arc::new(ControllerSecret(secret.to_string())),
+        config_path: Arc::new(Mutex::new(cfg_path.clone())),
+        static_settings: StaticServerSettings::from_file_config(&initial_cfg),
+        reload_lock: Arc::new(Mutex::new(())),
+        credentials: Arc::clone(&creds_swap),
+        profile_push_payload: profile_swap,
+        cert_resolver: Some(resolver),
+        stats,
+    };
+    tokio::spawn(async move {
+        let _ = run_controller(ctrl_listener, ctrl_state).await;
+    });
+
+    // 1. Alice connects with secret 1
+    let alice_c1 = KiteClientCarrier::connect(KiteClientConfig {
+        server_addr: kite_addr.to_string(),
+        server_name: "sync.example.com".to_string(),
+        authority: "sync.example.com:443".to_string(),
+        key_epoch: 1,
+        server_static_pub: ep1_pub,
+        user_id: alice_uid,
+        user_secret: alice_sec1,
+        tls_config: Arc::clone(&cli_tls),
+        manifest: TierManifest::baseline_v1(),
+        shaping_enabled: false,
+        profile_ctx: None,
+    })
+    .await
+    .unwrap();
+
+    // 2. Also open a second connection that completes GET /v1/sync/session (AUTHED state) BEFORE reload!
+    let tcp_authed = TcpStream::connect(kite_addr).await.unwrap();
+    let tls_authed = TlsConnector::from(Arc::clone(&cli_tls))
+        .connect(ServerName::try_from("sync.example.com").unwrap(), tcp_authed)
+        .await
+        .unwrap();
+    let tls_binding =
+        kite_core::transport::export_tls_binding_client(tls_authed.get_ref().1).unwrap();
+    let (mut h2_authed, h2_conn) = build_h2_client_builder()
+        .handshake::<_, Bytes>(tls_authed)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = h2_conn.await;
+    });
+    let now_u32 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    let sealed = kite_core::crypto::seal_auth_token(
+        1,
+        &ep1_pub,
+        &alice_uid,
+        &alice_sec1,
+        now_u32,
+        "sync.example.com",
+        kite_core::PATH_SYNC_SESSION,
+        &tls_binding,
+    )
+    .unwrap();
+    let get_req = Request::builder()
+        .method(Method::GET)
+        .uri("https://sync.example.com/v1/sync/session")
+        .header("authorization", format!("Bearer {}", sealed.auth_token_123))
+        .body(())
+        .unwrap();
+    let (rf, _) = h2_authed.send_request(get_req, true).unwrap();
+    let get_resp = rf.await.unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let mut b_stream = get_resp.into_body();
+    let mut json_buf = Vec::new();
+    while let Some(Ok(c)) = b_stream.data().await {
+        json_buf.extend_from_slice(&c);
+    }
+    let (session_tok, _) = kite_core::crypto::decode_auth_response_json(&json_buf).unwrap();
+
+    // 3. Rotate alice's secret (keeping name = "alice"!) and fire 4 concurrent PUT /configs!
+    write_cfg(alice_sec2);
+    let (r1, r2, r3, r4) = tokio::join!(
+        http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]),
+        http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]),
+        http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]),
+        http1_request(ctrl_addr, "PUT", "/configs", Some(secret), &[]),
+    );
+    assert_eq!((r1.0, r2.0, r3.0, r4.0), (204, 204, 204, 204));
+
+    // P1-12: Secret rotation (same name!) MUST kick old active carrier within < 1s!
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(950) && !alice_c1.is_closed() {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        alice_c1.is_closed(),
+        "P1-12: rotating user secret (same name) MUST kick existing carrier"
+    );
+
+    // P1-12: Pre-reload AUTHED connection trying POST /v1/sync/channel MUST now be rejected (401)!
+    let post_req = Request::builder()
+        .method(Method::POST)
+        .uri("https://sync.example.com/v1/sync/channel")
+        .header("authorization", format!("Bearer {}", session_tok.as_str()))
+        .body(())
+        .unwrap();
+    let (post_rf, _post_send) = h2_authed.send_request(post_req, false).unwrap();
+    let post_resp = post_rf.await.unwrap();
+    assert_eq!(
+        post_resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "P1-12: revoked AUTHED session MUST NOT enter CHANNEL_ACTIVE"
     );
 }

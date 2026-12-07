@@ -4584,6 +4584,7 @@ name = "kite-server"
 version = "1.0.0"
 dependencies = [
  "arc-swap",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "h2",
@@ -4597,6 +4598,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",

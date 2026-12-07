@@ -1,8 +1,10 @@
-//! Convert YAML `OutboundKite` config into `proxy::kite::Handler`.
+//! Convert YAML `OutboundKite` config into `proxy::kite::Handler` (P2-15 hardened).
 
+use std::net::Ipv6Addr;
 use std::path::PathBuf;
 
 use rustls::RootCertStore;
+use rustls::pki_types::ServerName;
 
 use crate::config::internal::proxy::OutboundKite;
 use crate::proxy::HandlerCommonOptions;
@@ -24,6 +26,20 @@ fn decode_hex_fixed<const N: usize>(field: &str, raw: &str) -> Result<[u8; N], c
     Ok(arr)
 }
 
+/// Format default HTTP/2 `:authority`, bracketing IPv6 literals per RFC 3986 (P2-15).
+fn format_default_authority(host: &str, port: u16) -> String {
+    let bracketed = if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == 443 {
+        bracketed
+    } else {
+        format!("{bracketed}:{port}")
+    }
+}
+
 impl TryFrom<OutboundKite> for Handler {
     type Error = crate::Error;
 
@@ -36,8 +52,26 @@ impl TryFrom<&OutboundKite> for Handler {
     type Error = crate::Error;
 
     fn try_from(s: &OutboundKite) -> Result<Self, Self::Error> {
+        // P2-15: Validate server, port, ServerName, and non-zero server public key at config load
+        if s.common_opts.server.trim().is_empty() {
+            return Err(crate::Error::InvalidConfig(
+                "kite `server` must not be empty".to_string(),
+            ));
+        }
+        if s.common_opts.port == 0 {
+            return Err(crate::Error::InvalidConfig(
+                "kite `port` must be non-zero".to_string(),
+            ));
+        }
+
         let server_public_key =
             decode_hex_fixed::<32>("server-public-key", &s.server_public_key)?;
+        if server_public_key == [0u8; 32] {
+            return Err(crate::Error::InvalidConfig(
+                "kite `server-public-key` must not be all-zero".to_string(),
+            ));
+        }
+
         let user_id = decode_hex_fixed::<8>("user-id", &s.user_id)?;
         let user_secret = ZeroizedSecret32(decode_hex_fixed::<32>("user-secret", &s.user_secret)?);
 
@@ -70,13 +104,14 @@ impl TryFrom<&OutboundKite> for Handler {
             .sni
             .clone()
             .unwrap_or_else(|| s.common_opts.server.clone());
-        let authority = s.authority.clone().unwrap_or_else(|| {
-            if s.common_opts.port == 443 {
-                sni.clone()
-            } else {
-                format!("{}:{}", sni, s.common_opts.port)
-            }
-        });
+        ServerName::try_from(sni.clone()).map_err(|_| {
+            crate::Error::InvalidConfig(format!("kite invalid TLS SNI `{sni}`"))
+        })?;
+
+        let authority = s
+            .authority
+            .clone()
+            .unwrap_or_else(|| format_default_authority(&sni, s.common_opts.port));
 
         let mut root_certs = RootCertStore::empty();
         root_certs.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -100,5 +135,68 @@ impl TryFrom<&OutboundKite> for Handler {
             profile_public_keys,
             profile_state_path: s.profile_state_path.as_ref().map(PathBuf::from),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::internal::proxy::CommonConfigOptions;
+    use crate::proxy::OutboundHandler;
+
+    fn sample_outbound_kite() -> OutboundKite {
+        OutboundKite {
+            common_opts: CommonConfigOptions {
+                name: "kite-unit".to_string(),
+                server: "sync.example.com".to_string(),
+                port: 443,
+                ..Default::default()
+            },
+            server_public_key:
+                "d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff66".to_string(),
+            user_id: "0102030405060708".to_string(),
+            user_secret:
+                "505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f".to_string(),
+            key_epoch: Some(1),
+            sni: None,
+            authority: None,
+            shaping: Some(true),
+            profile_public_keys: None,
+            profile_state_path: None,
+        }
+    }
+
+    #[test]
+    fn test_kite_converter_valid_and_validation_errors() {
+        let cfg = sample_outbound_kite();
+        // P2-3: Debug redacts user_secret
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("50515253"));
+        assert!(dbg.contains("<redacted>"));
+
+        let h: Handler = (&cfg).try_into().expect("valid kite config");
+        assert_eq!(h.name(), "kite-unit");
+
+        // Reject port == 0
+        let mut bad_port = sample_outbound_kite();
+        bad_port.common_opts.port = 0;
+        assert!(Handler::try_from(&bad_port).is_err());
+
+        // Reject all-zero server_public_key
+        let mut zero_pk = sample_outbound_kite();
+        zero_pk.server_public_key = "00".repeat(32);
+        assert!(Handler::try_from(&zero_pk).is_err());
+
+        // Reject >2 profile_public_keys
+        let mut too_many = sample_outbound_kite();
+        too_many.profile_public_keys = Some(vec!["aa".repeat(32); 3]);
+        assert!(Handler::try_from(&too_many).is_err());
+
+        // P2-15: IPv6 authority bracketing
+        assert_eq!(format_default_authority("2001:db8::1", 443), "[2001:db8::1]");
+        assert_eq!(
+            format_default_authority("2001:db8::1", 8443),
+            "[2001:db8::1]:8443"
+        );
     }
 }
