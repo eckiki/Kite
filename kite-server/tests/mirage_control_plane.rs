@@ -165,6 +165,7 @@ async fn test_k5_controller_loopback_auth_and_443_isolation() {
         max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: None,
         stats,
+        preauth_budget: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -182,7 +183,8 @@ async fn test_k5_controller_loopback_auth_and_443_isolation() {
     assert_eq!(s_ok, 200);
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["protocol"], "kite");
-    assert_eq!(v["wire_version"], 1);
+    assert_eq!(v["wire_version"], 3);
+    assert_eq!(v["supported_wire_versions"], serde_json::json!([1, 3]));
 
     // 4. Probe public Kite 443 H2 server for controller endpoints -> MUST NOT exist (404 Cover)!
     let tcp = TcpStream::connect(kite_addr).await.unwrap();
@@ -311,6 +313,7 @@ async fn test_k1_k4_hot_reload_users_key_epoch_and_removed_user_kick() {
         max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: Some(resolver),
         stats: Arc::clone(&stats),
+        preauth_budget: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -470,6 +473,7 @@ async fn test_k2_per_user_64mib_download_and_initial_payload_upload_reset() {
         max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: None,
         stats,
+        preauth_budget: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -577,6 +581,7 @@ async fn test_k3_k4_connections_registry_and_delete_kick_sends_drain() {
         max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: None,
         stats,
+        preauth_budget: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -713,6 +718,7 @@ async fn test_k6_cert_mismatch_reload_retains_old_certificate() {
         max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: Some(Arc::clone(&resolver)),
         stats,
+        preauth_budget: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -1032,9 +1038,9 @@ async fn test_p0_2_global_mem_evict_across_multiple_connections() {
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    // Process-wide ΣG MUST aggregate across BOTH connections (~8 MiB)
+    // Process-wide ΣG MUST aggregate across BOTH connections (v1.2 R-1 demand-driven: 2 × 512 KiB ≈ 1 MiB)
     assert!(
-        budget.sum_granted() >= 4 * 1024 * 1024,
+        budget.sum_granted() >= 768 * 1024,
         "process-wide ΣG must aggregate across connections, got {}",
         budget.sum_granted()
     );
@@ -1127,6 +1133,7 @@ async fn test_p1_12_concurrent_put_secret_rotation_and_authed_revocation() {
         max_seen_profile_ver: Arc::new(AtomicU32::new(0)),
         cert_resolver: Some(resolver),
         stats,
+        preauth_budget: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -1442,6 +1449,7 @@ async fn test_p1_d_and_p2_8_revocation_race_and_profile_disable_rollback_guard()
         max_seen_profile_ver: Arc::new(AtomicU32::new(2)),
         cert_resolver: Some(resolver),
         stats: Arc::clone(&stats),
+        preauth_budget: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;

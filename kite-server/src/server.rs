@@ -13,37 +13,40 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize;
 
 use kite_core::credit::GlobalCreditBudget;
 use kite_core::crypto::{
-    SessionToken, compute_server_mac_for_version, decode_strict_b64url, encode_auth_response_json,
-    encode_one_step_etag, normalize_authority, open_auth_token_with_method,
-    run_matched_dummy_step1_kem_with_method,
+    SessionToken, compute_server_mac_for_version, compute_server_mac_v3, decode_strict_b64url,
+    encode_auth_response_json, encode_one_step_etag, normalize_authority, open_auth_header_v3,
+    open_auth_token_with_method, open_early_envelope_v3, run_matched_dummy_step1_kem_with_method,
 };
-use kite_core::frame::{ErrCode, PROFILE_PUSH_PAYLOAD_LEN};
+use kite_core::frame::{ErrCode, PROFILE_PUSH_PAYLOAD_LEN, RawFrame};
 use kite_core::scheduler::TierManifest;
 use kite_core::ssrf::{SsrfError, connect_validated};
 use kite_core::transport::{
     ConnectionAbortHandle, CountingIo, IncomingKiteStream, KiteServerCarrier,
-    build_h2_server_builder, configure_tcp_socket, export_tls_binding_server,
+    build_h2_server_builder_v1_2, configure_tcp_socket, export_tls_binding_server,
 };
 use kite_core::{
-    AUTH_TOKEN_B64_LEN, CONTROL_ZERO_PROGRESS_TIMEOUT_MS, H2_MAX_HEADER_LIST_SIZE,
-    PATH_SYNC_CHANNEL, PATH_SYNC_SESSION, PROTOCOL_VERSION_V1_1, RAW_TOKEN_LEN,
-    SESSION_TOKEN_B64_LEN,
+    AUTH_TOKEN_B64_LEN, CONTROL_ZERO_PROGRESS_TIMEOUT_MS, EARLY_ENVELOPE_MAX, EARLY_LEN_MAX,
+    EARLY_LEN_MIN, EARLY_MAX_PENDING_GLOBAL_DEFAULT, EARLY_MAX_PENDING_GLOBAL_HARD_MAX,
+    EARLY_READ_TIMEOUT_DEFAULT_MS, EARLY_READ_TIMEOUT_HARD_MAX_MS, H2_MAX_HEADER_LIST_SIZE,
+    PATH_SYNC_CHANNEL, PATH_SYNC_SESSION, PREAUTH_BUDGET_BYTES_DEFAULT,
+    PREAUTH_BUDGET_BYTES_HARD_MAX, PREAUTH_MAX_CONNS_DEFAULT, PREAUTH_MAX_CONNS_HARD_MAX,
+    PROTOCOL_VERSION_V1_2, RAW_TOKEN_LEN, SESSION_TOKEN_B64_LEN,
 };
 
 use crate::config::CredentialStore;
@@ -60,6 +63,227 @@ pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_H2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_H2_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Global node-level pre-auth & `EarlyPending` resource budget governor (v1.2 C4 / §4.4).
+///
+/// Hot-reloadable for new connections via `update_limits(...)` while rejecting any value
+/// exceeding frozen hard upper bounds. All permits/bytes are RAII-released on drop!
+#[derive(Debug)]
+pub struct PreAuthBudget {
+    early_read_timeout_ms: AtomicU64,
+    early_max_pending_global: AtomicUsize,
+    preauth_budget_bytes: AtomicUsize,
+    preauth_max_conns: AtomicUsize,
+    pending_early_count: AtomicUsize,
+    allocated_preauth_bytes: AtomicUsize,
+    active_preauth_conns: AtomicUsize,
+}
+
+impl Default for PreAuthBudget {
+    fn default() -> Self {
+        Self {
+            early_read_timeout_ms: AtomicU64::new(EARLY_READ_TIMEOUT_DEFAULT_MS),
+            early_max_pending_global: AtomicUsize::new(EARLY_MAX_PENDING_GLOBAL_DEFAULT),
+            preauth_budget_bytes: AtomicUsize::new(PREAUTH_BUDGET_BYTES_DEFAULT),
+            preauth_max_conns: AtomicUsize::new(PREAUTH_MAX_CONNS_DEFAULT),
+            pending_early_count: AtomicUsize::new(0),
+            allocated_preauth_bytes: AtomicUsize::new(0),
+            active_preauth_conns: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl PreAuthBudget {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn with_limits(
+        early_read_timeout_ms: u64,
+        early_max_pending_global: usize,
+        preauth_budget_bytes: usize,
+        preauth_max_conns: usize,
+    ) -> Result<Arc<Self>, String> {
+        let b = Self::new();
+        b.update_limits(
+            early_read_timeout_ms,
+            early_max_pending_global,
+            preauth_budget_bytes,
+            preauth_max_conns,
+        )?;
+        Ok(b)
+    }
+
+    /// Hot-reload pre-auth limits for new connections, enforcing frozen §4.4 hard upper bounds.
+    pub fn update_limits(
+        &self,
+        early_read_timeout_ms: u64,
+        early_max_pending_global: usize,
+        preauth_budget_bytes: usize,
+        preauth_max_conns: usize,
+    ) -> Result<(), String> {
+        if early_read_timeout_ms == 0 || early_read_timeout_ms > EARLY_READ_TIMEOUT_HARD_MAX_MS {
+            return Err(format!(
+                "early_read_timeout_ms {early_read_timeout_ms} exceeds hard max {EARLY_READ_TIMEOUT_HARD_MAX_MS}"
+            ));
+        }
+        if early_max_pending_global == 0
+            || early_max_pending_global > EARLY_MAX_PENDING_GLOBAL_HARD_MAX
+        {
+            return Err(format!(
+                "early_max_pending_global {early_max_pending_global} exceeds hard max {EARLY_MAX_PENDING_GLOBAL_HARD_MAX}"
+            ));
+        }
+        if preauth_budget_bytes < EARLY_ENVELOPE_MAX
+            || preauth_budget_bytes > PREAUTH_BUDGET_BYTES_HARD_MAX
+        {
+            return Err(format!(
+                "preauth_budget_bytes {preauth_budget_bytes} out of range {EARLY_ENVELOPE_MAX}..={PREAUTH_BUDGET_BYTES_HARD_MAX}"
+            ));
+        }
+        if preauth_max_conns == 0 || preauth_max_conns > PREAUTH_MAX_CONNS_HARD_MAX {
+            return Err(format!(
+                "preauth_max_conns {preauth_max_conns} exceeds hard max {PREAUTH_MAX_CONNS_HARD_MAX}"
+            ));
+        }
+        self.early_read_timeout_ms
+            .store(early_read_timeout_ms, Ordering::Release);
+        self.early_max_pending_global
+            .store(early_max_pending_global, Ordering::Release);
+        self.preauth_budget_bytes
+            .store(preauth_budget_bytes, Ordering::Release);
+        self.preauth_max_conns
+            .store(preauth_max_conns, Ordering::Release);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn early_read_timeout(&self) -> Duration {
+        Duration::from_millis(self.early_read_timeout_ms.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    pub fn pending_early_count(&self) -> usize {
+        self.pending_early_count.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn allocated_preauth_bytes(&self) -> usize {
+        self.allocated_preauth_bytes.load(Ordering::Acquire)
+    }
+
+    /// Atomically claim a pre-auth connection slot (released when entering `ChannelActive` or closing).
+    pub fn try_acquire_preauth_conn(self: &Arc<Self>) -> Option<PreAuthConnGuard> {
+        let mut cur = self.active_preauth_conns.load(Ordering::Acquire);
+        loop {
+            let cap = self.preauth_max_conns.load(Ordering::Acquire);
+            if cur >= cap {
+                return None;
+            }
+            match self.active_preauth_conns.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(PreAuthConnGuard {
+                        budget: Arc::clone(self),
+                        active: true,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically claim one global `EarlyPending` slot AND `reserve_bytes` from `PREAUTH_BUDGET_BYTES` (C4).
+    /// Returns `None` on overload (caller immediately returns Cover 429, NOT counted as auth failure).
+    pub fn try_acquire_early_pending(
+        self: &Arc<Self>,
+        reserve_bytes: usize,
+    ) -> Option<EarlyBudgetTicket> {
+        // 1. Reserve global EarlyPending slot
+        let mut cur_cnt = self.pending_early_count.load(Ordering::Acquire);
+        loop {
+            let cap = self.early_max_pending_global.load(Ordering::Acquire);
+            if cur_cnt >= cap {
+                return None;
+            }
+            match self.pending_early_count.compare_exchange_weak(
+                cur_cnt,
+                cur_cnt + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_cnt = actual,
+            }
+        }
+
+        // 2. Reserve pre-auth memory bytes (roll back slot on failure)
+        let mut cur_bytes = self.allocated_preauth_bytes.load(Ordering::Acquire);
+        loop {
+            let cap = self.preauth_budget_bytes.load(Ordering::Acquire);
+            if cur_bytes.saturating_add(reserve_bytes) > cap {
+                self.pending_early_count.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+            match self.allocated_preauth_bytes.compare_exchange_weak(
+                cur_bytes,
+                cur_bytes + reserve_bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(EarlyBudgetTicket {
+                        budget: Arc::clone(self),
+                        reserved_bytes: reserve_bytes,
+                    });
+                }
+                Err(actual) => cur_bytes = actual,
+            }
+        }
+    }
+}
+
+pub struct PreAuthConnGuard {
+    budget: Arc<PreAuthBudget>,
+    active: bool,
+}
+
+impl PreAuthConnGuard {
+    pub fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            self.budget
+                .active_preauth_conns
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for PreAuthConnGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+pub struct EarlyBudgetTicket {
+    budget: Arc<PreAuthBudget>,
+    reserved_bytes: usize,
+}
+
+impl Drop for EarlyBudgetTicket {
+    fn drop(&mut self) {
+        self.budget
+            .allocated_preauth_bytes
+            .fetch_sub(self.reserved_bytes, Ordering::AcqRel);
+        self.budget
+            .pending_early_count
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Runtime options for `KiteServer`.
 #[derive(Clone)]
 pub struct KiteServerOptions {
@@ -73,10 +297,15 @@ pub struct KiteServerOptions {
     pub stats: Arc<StatsAndRegistry>,
     /// Process-wide (node-level) `ΣG` & cached cgroup `memory.current` (P0-2, P1-14).
     pub global_budget: Arc<GlobalCreditBudget>,
-    /// Node-wide v1.1 UDP resource governor, DNS cache, and anti-abuse rate limits (v1.1 P0-3..P0-6).
+    /// Node-wide v1.2 `EarlyPending` & pre-auth budget governor (C4 / §4.4).
+    pub preauth_budget: Arc<PreAuthBudget>,
+    /// Node-wide UDP resource governor, DNS cache, and anti-abuse rate limits (v1.2 P1 #11/#12).
     pub udp_limits: Arc<UdpNodeLimits>,
     pub limiter: AntiDosLimiter,
+    /// v1.0 (`0x01`) shaping manifest (frozen `baseline_v1()`).
     pub manifest: TierManifest,
+    /// v1.2 (`0x03`) low-overhead shaping manifest (`v1_2_low_overhead()`, `tier_id: 2`, P0 #5).
+    pub manifest_v1_2: TierManifest,
     /// `false` = `T7-OFF` (disable Kite auth/channel middleware; all requests go to Cover).
     pub kite_enabled: bool,
     /// `false` = `Ablation-OFF` (auth enabled, traffic shaping disabled).
@@ -106,9 +335,11 @@ impl KiteServerOptions {
             profile_push_payload: Arc::new(ArcSwap::from_pointee(None)),
             stats: StatsAndRegistry::new(),
             global_budget: GlobalCreditBudget::new(),
+            preauth_budget: PreAuthBudget::new(),
             udp_limits: UdpNodeLimits::default_production(),
             limiter: AntiDosLimiter::default_production(),
             manifest: TierManifest::baseline_v1(),
+            manifest_v1_2: TierManifest::v1_2_low_overhead(),
             kite_enabled: true,
             shaping_enabled: true,
             connect_timeout: Duration::from_millis(kite_core::DEFAULT_CONNECT_TIMEOUT_MS),
@@ -121,7 +352,7 @@ impl KiteServerOptions {
     }
 }
 
-/// Per-physical-connection private authentication state (NO global session map! §3.4).
+/// Per-physical-connection private authentication state (NO global session map! §3.4, §4.2 C1).
 enum ConnAuthState {
     Unauth,
     Authed {
@@ -130,6 +361,11 @@ enum ConnAuthState {
         user_name: String,
         secret_hash: [u8; 32],
         session_token: SessionToken,
+    },
+    /// v1.2 (`0x03`) single-owner claim while reading `EarlyEnvelope` (mutually exclusive with GET & other POSTs).
+    /// Any failure transitions strictly to `Closed` (NEVER back to `Unauth`!).
+    EarlyPending {
+        owner_id: u64,
     },
     ChannelActive,
     Closed,
@@ -152,6 +388,7 @@ impl Drop for ConnAuthState {
 struct ConnContext {
     state: ConnAuthState,
     auth_failures: u32,
+    next_owner_id: u64,
 }
 
 impl ConnContext {
@@ -159,6 +396,36 @@ impl ConnContext {
         Self {
             state: ConnAuthState::Unauth,
             auth_failures: 0,
+            next_owner_id: 1,
+        }
+    }
+}
+
+/// C1 RAII guard owning `EarlyPending` state transition, global pending slot, and pre-auth memory budget.
+/// If dropped without calling `commit()`, atomically transitions `EarlyPending(owner) -> Closed`!
+struct EarlyPendingGuard {
+    owner_id: u64,
+    conn_ctx: Arc<Mutex<ConnContext>>,
+    budget_ticket: Option<EarlyBudgetTicket>,
+    committed: bool,
+}
+
+impl EarlyPendingGuard {
+    fn commit(&mut self) {
+        self.committed = true;
+        self.budget_ticket = None;
+    }
+}
+
+impl Drop for EarlyPendingGuard {
+    fn drop(&mut self) {
+        self.budget_ticket = None;
+        if !self.committed {
+            let mut ctx = self.conn_ctx.lock().unwrap();
+            if matches!(ctx.state, ConnAuthState::EarlyPending { owner_id } if owner_id == self.owner_id)
+            {
+                ctx.state = ConnAuthState::Closed;
+            }
         }
     }
 }
@@ -270,7 +537,7 @@ pub async fn handle_h2_connection<IO>(
 {
     let mut h2_conn = match timeout(
         opts.h2_handshake_timeout,
-        build_h2_server_builder().handshake(io),
+        build_h2_server_builder_v1_2().handshake(io),
     )
     .await
     {
@@ -284,6 +551,14 @@ pub async fn handle_h2_connection<IO>(
             return;
         }
     };
+
+    // C4: Pre-auth connection slot held until connection promotes to ChannelActive or closes.
+    let preauth_conn_slot: Arc<Mutex<Option<PreAuthConnGuard>>> =
+        Arc::new(Mutex::new(opts.preauth_budget.try_acquire_preauth_conn()));
+    if preauth_conn_slot.lock().unwrap().is_none() {
+        tracing::warn!(peer = %peer_addr, "preauth_max_conns reached; dropping unauthenticated H2 connection");
+        return;
+    }
 
     let conn_ctx = Arc::new(Mutex::new(ConnContext::new()));
     let conn_cancel = CancellationToken::new();
@@ -359,6 +634,7 @@ pub async fn handle_h2_connection<IO>(
                 let conn_abort = conn_abort.clone();
                 let active_carrier = Arc::clone(&active_carrier);
                 let carrier_notify = Arc::clone(&carrier_state_notify);
+                let preauth_conn_slot = Arc::clone(&preauth_conn_slot);
                 tokio::spawn(async move {
                     let _in_flight_guard = in_flight_guard;
                     handle_http_request(
@@ -372,6 +648,7 @@ pub async fn handle_h2_connection<IO>(
                         conn_abort,
                         active_carrier,
                         carrier_notify,
+                        preauth_conn_slot,
                         opts,
                     )
                     .await;
@@ -483,6 +760,7 @@ async fn handle_http_request(
     conn_abort: ConnectionAbortHandle,
     active_carrier: Arc<Mutex<Option<Arc<KiteServerCarrier>>>>,
     carrier_state_notify: Arc<Notify>,
+    preauth_conn_slot: Arc<Mutex<Option<PreAuthConnGuard>>>,
     opts: KiteServerOptions,
 ) {
     let method = req.method().clone();
@@ -663,44 +941,80 @@ async fn handle_http_request(
         return;
     }
 
-    // Route 2: POST /v1/sync/channel (supports BOTH v1.0/v1.1 2-step 43-char token AND v1.1 Option B 3-RTT 123-char AuthToken!)
+    // Route 2: POST /v1/sync/channel
+    // - 123-char AuthToken -> Kite v1.2 (0x03) true 3-RTT EarlyEnvelope (C1/C4/C5/D4)
+    // - 43-char SessionToken -> Kite v1.0 (0x01) 2-step flow (frozen)
+    // - Unreleased 0x02 single-step branch deleted per D4!
     if method == Method::POST && path_raw == PATH_SYNC_CHANNEL {
         let presented = headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "));
 
-        // Option B 3-RTT branch: 123-char Base64URL AuthToken directly on POST /v1/sync/channel (`Version = 0x02`)
-        let (authed_version, authed_user_id, user_name, authed_secret_hash, one_step_etag) =
-            if let Some(tok) = presented.filter(|t| t.len() == AUTH_TOKEN_B64_LEN) {
-                let decoded_raw = decode_strict_b64url(tok)
-                    .ok()
-                    .filter(|v| v.len() == RAW_TOKEN_LEN);
-                let Some(raw_92) = decoded_raw else {
-                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                        too_many_requests_response(&method, &path_raw, &headers)
-                    } else {
-                        handle_cover_request(&method, &path_raw, &headers)
-                    };
-                    send_simple_response(respond, r, b);
-                    return;
-                };
+        let (
+            authed_version,
+            authed_user_id,
+            user_name,
+            authed_secret_hash,
+            one_step_etag,
+            recv_stream,
+            prelude_frame,
+            prelude_tail,
+        ) = if let Some(tok) = presented.filter(|t| t.len() == AUTH_TOKEN_B64_LEN) {
+            // Stage 3: strict 123-char canonical Base64URL pre-check BEFORE KEM quota (P1 #14: NEVER counts auth failure!)
+            let decoded_raw = decode_strict_b64url(tok)
+                .ok()
+                .filter(|v| v.len() == RAW_TOKEN_LEN);
+            let Some(raw_92) = decoded_raw else {
+                let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                send_simple_response(respond, r, b);
+                return;
+            };
 
-                let Some(_kem_permit) = opts.limiter.try_acquire_kem(peer_addr.ip()) else {
-                    tracing::warn!(peer = %peer_addr, "KEM rate-limit triggered on 1-step /v1/sync/channel");
-                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
-                    send_simple_response(respond, r, b);
-                    return;
-                };
+            // Stage 4: heavy-crypto resource gate (identical on T7-OFF and Kite-ON)
+            let Some(kem_permit) = opts.limiter.try_acquire_kem(peer_addr.ip()) else {
+                tracing::warn!(peer = %peer_addr, "KEM rate-limit triggered on 3-RTT /v1/sync/channel");
+                let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                send_simple_response(respond, r, b);
+                return;
+            };
 
-                if !opts.kite_enabled {
-                    run_t7_off_matched_dummy_kem(
-                        "POST",
-                        &raw_92,
-                        &authority_norm,
-                        &path_raw,
-                        &tls_binding,
-                    );
+            if !opts.kite_enabled {
+                run_t7_off_matched_dummy_kem(
+                    "POST",
+                    &raw_92,
+                    &authority_norm,
+                    &path_raw,
+                    &tls_binding,
+                );
+                drop(kem_permit);
+                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                    too_many_requests_response(&method, &path_raw, &headers)
+                } else {
+                    handle_cover_request(&method, &path_raw, &headers)
+                };
+                send_simple_response(respond, r, b);
+                return;
+            }
+
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let creds = opts.credentials.load();
+            // D4: open_auth_header_v3 accepts ONLY Version == 0x03 (0x01/0x02/other -> UnsupportedVersion, NEVER reads body!)
+            let opened = match open_auth_header_v3(
+                tok,
+                &authority_norm,
+                &path_raw,
+                &tls_binding,
+                now_unix,
+                |ep| creds.key_epochs.get(&ep).copied(),
+                |uid| creds.users.get(uid).map(|u| u.secret),
+            ) {
+                Ok(o) => o,
+                Err(_) => {
+                    drop(kem_permit);
                     let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                         too_many_requests_response(&method, &path_raw, &headers)
                     } else {
@@ -709,24 +1023,116 @@ async fn handle_http_request(
                     send_simple_response(respond, r, b);
                     return;
                 }
+            };
 
-                let now_unix = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let creds = opts.credentials.load();
-                let opened = match open_auth_token_with_method(
-                    "POST",
-                    tok,
-                    &authority_norm,
-                    &path_raw,
-                    &tls_binding,
-                    now_unix,
-                    |ep| creds.key_epochs.get(&ep).copied(),
-                    |uid| creds.users.get(uid).map(|u| u.secret),
-                ) {
-                    Ok(o) if o.version == PROTOCOL_VERSION_V1_1 => o,
+            let Some(user_rec) = creds.users.get(&opened.user_id) else {
+                drop(kem_permit);
+                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                    too_many_requests_response(&method, &path_raw, &headers)
+                } else {
+                    handle_cover_request(&method, &path_raw, &headers)
+                };
+                send_simple_response(respond, r, b);
+                return;
+            };
+            let uname = user_rec.name.clone();
+            let shash = user_rec.secret_hash;
+
+            // C4 (§4.4): Reserve global EarlyPending slot + pre-auth memory budget BEFORE claiming EarlyPending.
+            // Over-budget returns Cover 429 immediately, NOT counted as auth failure!
+            let Some(budget_ticket) = opts
+                .preauth_budget
+                .try_acquire_early_pending(EARLY_ENVELOPE_MAX)
+            else {
+                drop(kem_permit);
+                tracing::warn!(peer = %peer_addr, "EarlyPending / pre-auth budget saturated; returning 429");
+                let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                send_simple_response(respond, r, b);
+                return;
+            };
+
+            // C1 (§4.2): Atomically claim `Unauth -> EarlyPending(owner_id)` BEFORE reading body.
+            let owner_id = {
+                let mut ctx = conn_ctx.lock().unwrap();
+                match ctx.state {
+                    ConnAuthState::Unauth => {
+                        let oid = ctx.next_owner_id;
+                        ctx.next_owner_id = ctx.next_owner_id.saturating_add(1);
+                        ctx.state = ConnAuthState::EarlyPending { owner_id: oid };
+                        Some(oid)
+                    }
                     _ => {
+                        let over = ctx.auth_failures >= MAX_CONN_AUTH_FAILURES;
+                        if !over {
+                            ctx.auth_failures = ctx.auth_failures.saturating_add(1);
+                        }
+                        drop(ctx);
+                        drop(budget_ticket);
+                        drop(kem_permit);
+                        let (r, b) = if over {
+                            too_many_requests_response(&method, &path_raw, &headers)
+                        } else {
+                            handle_cover_request(&method, &path_raw, &headers)
+                        };
+                        send_simple_response(respond, r, b);
+                        return;
+                    }
+                }
+            }
+            .unwrap();
+
+            // Attach RAII EarlyPendingGuard (transitions EarlyPending(owner) -> Closed & releases budget on ANY early return!)
+            let mut early_guard = EarlyPendingGuard {
+                owner_id,
+                conn_ctx: Arc::clone(&conn_ctx),
+                budget_ticket: Some(budget_ticket),
+                committed: false,
+            };
+
+            // §4.4: Release KEM permit AFTER claiming EarlyPending and BEFORE awaiting EarlyEnvelope bytes!
+            drop(kem_permit);
+
+            // Absolute read deadline from claim instant (NOT idle reset!)
+            let read_deadline =
+                tokio::time::Instant::from_std(Instant::now() + opts.preauth_budget.early_read_timeout());
+            let mut recv_stream = req.into_body();
+            let mut early_buf = BytesMut::with_capacity(2048);
+            let mut expected_total: Option<usize> = None;
+
+            loop {
+                if let Some(need) = expected_total {
+                    if early_buf.len() >= need {
+                        break;
+                    }
+                }
+                match timeout_at(read_deadline, recv_stream.data()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        let n = chunk.len();
+                        if n > 0 {
+                            early_buf.extend_from_slice(&chunk);
+                            let _ = recv_stream.flow_control().release_capacity(n);
+                        }
+                        if expected_total.is_none() && early_buf.len() >= 2 {
+                            let early_len = u16::from_be_bytes([early_buf[0], early_buf[1]]) as usize;
+                            if !(EARLY_LEN_MIN..=EARLY_LEN_MAX).contains(&early_len) {
+                                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                                    too_many_requests_response(&method, &path_raw, &headers)
+                                } else {
+                                    handle_cover_request(&method, &path_raw, &headers)
+                                };
+                                send_simple_response(respond, r, b);
+                                return;
+                            }
+                            expected_total = Some(2 + early_len);
+                        }
+                        if let Some(need) = expected_total {
+                            if early_buf.len() >= need {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Some(Err(_))) | Ok(None) | Err(_) => {
+                        // Premature EOF, RST, H2 error, or absolute timeout -> Closed, count failure, Cover 401
                         let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                             too_many_requests_response(&method, &path_raw, &headers)
                         } else {
@@ -735,9 +1141,28 @@ async fn handle_http_request(
                         send_simple_response(respond, r, b);
                         return;
                     }
-                };
+                }
+            }
 
-                let Some(user_rec) = creds.users.get(&opened.user_id) else {
+            let need = expected_total.unwrap();
+            // §4.2: Complete envelope with END_STREAM = 1 MUST be rejected (POST channel must stay open!)
+            if recv_stream.is_end_stream() {
+                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                    too_many_requests_response(&method, &path_raw, &headers)
+                } else {
+                    handle_cover_request(&method, &path_raw, &headers)
+                };
+                send_simple_response(respond, r, b);
+                return;
+            }
+
+            let early_envelope = early_buf.split_to(need).freeze();
+            let prelude_tail = early_buf.freeze();
+
+            // Decrypt EarlyEnvelope and run strict single-frame v3 parser (§2.3, §3.3, C5)
+            let early_pt = match open_early_envelope_v3(&opened, &early_envelope) {
+                Ok(pt) => pt,
+                Err(_) => {
                     let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                         too_many_requests_response(&method, &path_raw, &headers)
                     } else {
@@ -745,110 +1170,153 @@ async fn handle_http_request(
                     };
                     send_simple_response(respond, r, b);
                     return;
-                };
-                let uname = user_rec.name.clone();
-                let shash = user_rec.secret_hash;
-
-                let session_token = SessionToken::generate();
-                let (_, mac_b64) = compute_server_mac_for_version(
-                    PROTOCOL_VERSION_V1_1,
-                    &opened.k_srv.0,
-                    &opened.aad_common,
-                    session_token.as_str(),
-                );
-                let Ok(etag) = encode_one_step_etag(session_token.as_str(), &mac_b64) else {
-                    let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                }
+            };
+            let early_frame = match RawFrame::decode_v3_early_strict(&early_pt) {
+                Ok(f) => f,
+                Err(_) => {
+                    drop(early_pt);
+                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                        too_many_requests_response(&method, &path_raw, &headers)
+                    } else {
+                        handle_cover_request(&method, &path_raw, &headers)
+                    };
                     send_simple_response(respond, r, b);
                     return;
-                };
+                }
+            };
+            drop(early_pt); // Zeroizing drops & scrubs plaintext immediately!
 
-                // Transition connection-private state: UNAUTH -> CHANNEL_ACTIVE atomically
-                {
+            let session_token = SessionToken::generate();
+            let (_, mac_b64) = compute_server_mac_v3(
+                &opened.early_keys.k_ack.0,
+                &opened.aad_common,
+                session_token.as_str(),
+                &early_envelope,
+            );
+            let Ok(etag) = encode_one_step_etag(session_token.as_str(), &mac_b64) else {
+                let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                send_simple_response(respond, r, b);
+                return;
+            };
+            let authed_uid = opened.user_id;
+            let authed_epoch = opened.key_epoch;
+            drop(opened); // ZeroizeOnDrop scrubs EarlyKeys immediately!
+
+            // Linearization Point (§4.1 #5, §4.2): under conn_ctx lock, verify owner_id AND live credentials + key_epoch!
+            {
+                let live_creds = opts.credentials.load();
+                let cred_ok = live_creds.key_epochs.contains_key(&authed_epoch)
+                    && live_creds
+                        .users
+                        .get(&authed_uid)
+                        .is_some_and(|u| u.secret_hash == shash && u.name == uname);
+                let mut ctx = conn_ctx.lock().unwrap();
+                let owner_ok = matches!(ctx.state, ConnAuthState::EarlyPending { owner_id: o } if o == owner_id);
+                if !owner_ok || !cred_ok {
+                    let over = ctx.auth_failures >= MAX_CONN_AUTH_FAILURES;
+                    if !over {
+                        ctx.auth_failures = ctx.auth_failures.saturating_add(1);
+                    }
+                    ctx.state = ConnAuthState::Closed;
+                    drop(ctx);
+                    let (r, b) = if over {
+                        too_many_requests_response(&method, &path_raw, &headers)
+                    } else {
+                        handle_cover_request(&method, &path_raw, &headers)
+                    };
+                    send_simple_response(respond, r, b);
+                    return;
+                }
+                ctx.state = ConnAuthState::ChannelActive;
+                early_guard.commit();
+            }
+            // Connection promoted to ChannelActive: release pre-auth connection slot (C4)
+            if let Some(mut g) = preauth_conn_slot.lock().unwrap().take() {
+                g.release();
+            }
+
+            (
+                PROTOCOL_VERSION_V1_2,
+                authed_uid,
+                uname,
+                shash,
+                Some(etag),
+                recv_stream,
+                Some(early_frame),
+                prelude_tail,
+            )
+        } else {
+            // Standard v1.0 (0x01) 2-step flow (43-char SessionToken from GET /v1/sync/session)
+            if !opts.kite_enabled {
+                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                    too_many_requests_response(&method, &path_raw, &headers)
+                } else {
+                    handle_cover_request(&method, &path_raw, &headers)
+                };
+                send_simple_response(respond, r, b);
+                return;
+            }
+
+            let authed_identity = match presented {
+                Some(tok) if tok.len() == SESSION_TOKEN_B64_LEN => {
+                    let live_creds = opts.credentials.load();
                     let mut ctx = conn_ctx.lock().unwrap();
-                    match ctx.state {
-                        ConnAuthState::Unauth => {
-                            ctx.state = ConnAuthState::ChannelActive;
-                        }
-                        _ => {
-                            let (r, b) = if ctx.auth_failures >= MAX_CONN_AUTH_FAILURES {
-                                too_many_requests_response(&method, &path_raw, &headers)
+                    match &ctx.state {
+                        ConnAuthState::Authed {
+                            version,
+                            user_id,
+                            user_name,
+                            secret_hash,
+                            session_token,
+                        } if session_token.ct_eq_bytes(tok.as_bytes()) => {
+                            let still_valid = live_creds
+                                .users
+                                .get(user_id)
+                                .map(|u| u.secret_hash == *secret_hash && u.name == *user_name)
+                                .unwrap_or(false);
+                            if still_valid {
+                                let ver = *version;
+                                let uid = *user_id;
+                                let name = user_name.clone();
+                                let sh = *secret_hash;
+                                ctx.state = ConnAuthState::ChannelActive;
+                                Some((ver, uid, name, sh))
                             } else {
-                                ctx.auth_failures = ctx.auth_failures.saturating_add(1);
-                                handle_cover_request(&method, &path_raw, &headers)
-                            };
-                            drop(ctx);
-                            send_simple_response(respond, r, b);
-                            return;
-                        }
-                    }
-                }
-
-                (
-                    PROTOCOL_VERSION_V1_1,
-                    opened.user_id,
-                    uname,
-                    shash,
-                    Some(etag),
-                )
-            } else {
-                // Standard 2-step flow (43-char SessionToken from GET /v1/sync/session)
-                if !opts.kite_enabled {
-                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                        too_many_requests_response(&method, &path_raw, &headers)
-                    } else {
-                        handle_cover_request(&method, &path_raw, &headers)
-                    };
-                    send_simple_response(respond, r, b);
-                    return;
-                }
-
-                let authed_identity = match presented {
-                    Some(tok) if tok.len() == SESSION_TOKEN_B64_LEN => {
-                        let live_creds = opts.credentials.load();
-                        let mut ctx = conn_ctx.lock().unwrap();
-                        match &ctx.state {
-                            ConnAuthState::Authed {
-                                version,
-                                user_id,
-                                user_name,
-                                secret_hash,
-                                session_token,
-                            } if session_token.ct_eq_bytes(tok.as_bytes()) => {
-                                let still_valid = live_creds
-                                    .users
-                                    .get(user_id)
-                                    .map(|u| u.secret_hash == *secret_hash && u.name == *user_name)
-                                    .unwrap_or(false);
-                                if still_valid {
-                                    let ver = *version;
-                                    let uid = *user_id;
-                                    let name = user_name.clone();
-                                    let sh = *secret_hash;
-                                    ctx.state = ConnAuthState::ChannelActive;
-                                    Some((ver, uid, name, sh))
-                                } else {
-                                    None
-                                }
+                                None
                             }
-                            _ => None,
                         }
+                        _ => None,
                     }
-                    _ => None,
-                };
-
-                let Some((ver, uid, uname, shash)) = authed_identity else {
-                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                        too_many_requests_response(&method, &path_raw, &headers)
-                    } else {
-                        handle_cover_request(&method, &path_raw, &headers)
-                    };
-                    send_simple_response(respond, r, b);
-                    return;
-                };
-                (ver, uid, uname, shash, None)
+                }
+                _ => None,
             };
 
-        // §3.4 Full-duplex: MUST immediately send 200 OK headers BEFORE awaiting recv_stream.data()!
+            let Some((ver, uid, uname, shash)) = authed_identity else {
+                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
+                    too_many_requests_response(&method, &path_raw, &headers)
+                } else {
+                    handle_cover_request(&method, &path_raw, &headers)
+                };
+                send_simple_response(respond, r, b);
+                return;
+            };
+            if let Some(mut g) = preauth_conn_slot.lock().unwrap().take() {
+                g.release();
+            }
+            (
+                ver,
+                uid,
+                uname,
+                shash,
+                None,
+                req.into_body(),
+                None,
+                Bytes::new(),
+            )
+        };
+
+        // §3.4 / §4.2: Send 200 OK (+ ETag for 0x03). If 200 write fails -> Closed, do NOT start carrier or count failure!
         let mut resp_builder = Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "application/octet-stream")
@@ -861,21 +1329,32 @@ async fn handle_http_request(
 
         let send_stream = match respond.send_response(resp, false) {
             Ok(s) => s,
-            Err(_) => return,
+            Err(_) => {
+                conn_ctx.lock().unwrap().state = ConnAuthState::Closed;
+                return;
+            }
         };
-        let recv_stream = req.into_body();
 
-        let (carrier, mut incoming_rx) = KiteServerCarrier::spawn_with_version(
+        // P0 #5: Select low-overhead v1.2 manifest (`tier_id: 2`) for 0x03, frozen baseline_v1 for 0x01!
+        let carrier_manifest = if authed_version == PROTOCOL_VERSION_V1_2 {
+            opts.manifest_v1_2.clone()
+        } else {
+            opts.manifest.clone()
+        };
+
+        let (carrier, mut incoming_rx) = KiteServerCarrier::spawn_with_v3_prelude(
             send_stream,
             recv_stream,
             written_counter,
             conn_abort,
-            opts.manifest.clone(),
+            carrier_manifest,
             opts.shaping_enabled,
             Arc::clone(&opts.global_budget),
             None,
             Duration::from_millis(CONTROL_ZERO_PROGRESS_TIMEOUT_MS),
             authed_version,
+            prelude_frame,
+            prelude_tail,
         );
         let carrier = Arc::new(carrier);
 
@@ -1021,6 +1500,7 @@ async fn proxy_incoming_stream(
     tokio::select! {
         biased;
         _ = conn_cancel.cancelled() => {}
-        _ = tokio::io::copy_bidirectional(&mut inc.stream, &mut outbound) => {}
+        // v1.2 P0 #5 & P1 #10: 64 KiB copy buffers prevent 8 KiB fragmentation & cut CPU s/GB!
+        _ = tokio::io::copy_bidirectional_with_sizes(&mut inc.stream, &mut outbound, 64 * 1024, 64 * 1024) => {}
     }
 }

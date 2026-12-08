@@ -1,9 +1,9 @@
 [package]
 name = "kite-core"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Kite v1.1 HTTP/2 encrypted transport protocol core (TCP + native UDP)"
+description = "Kite v1.2 HTTP/2 encrypted transport protocol core (3-RTT EarlyEnvelope + TCP + native UDP)"
 
 [features]
 default = []
@@ -32,6 +32,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["loggin
 tracing = "0.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 hex = "0.4"

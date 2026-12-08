@@ -32,13 +32,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use crate::credit::{RecvCreditLedger, SendCreditLedger};
+use crate::credit::{max_stream_credit_for_version, RecvCreditLedger, SendCreditLedger};
 use crate::crypto::verify_profile_push_sig;
 use crate::frame::{
     ErrCode, FLAG_UDP, FrameError, FrameType, ProfilePushPayload, RawFrame, StreamOpenPayload,
     decode_profile_push_payload, decode_stream_open_payload,
 };
-use crate::udp::MAX_ACTIVE_UDP_STREAMS_PER_CARRIER;
+use crate::udp::{MAX_ACTIVE_UDP_STREAMS_PER_CARRIER, UdpRecordDecoder};
 use crate::{PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1};
 
 /// Maximum legal StreamID (`0xFFFF_FFFD`). `0xFFFF_FFFF` is explicitly forbidden (Step 1 fatal).
@@ -114,7 +114,18 @@ impl ActiveStreamState {
         initial_payload_len: u32,
         now: Instant,
     ) -> Result<Self, ErrCode> {
-        let mut send_credit = SendCreditLedger::new();
+        Self::new_client_with_version(stream_id, kind, initial_payload_len, now, PROTOCOL_VERSION)
+    }
+
+    pub fn new_client_with_version(
+        stream_id: u32,
+        kind: StreamKind,
+        initial_payload_len: u32,
+        now: Instant,
+        negotiated_version: u8,
+    ) -> Result<Self, ErrCode> {
+        let max_c = max_stream_credit_for_version(negotiated_version);
+        let mut send_credit = SendCreditLedger::new_with_max(max_c);
         if initial_payload_len > 0 && !send_credit.try_consume(initial_payload_len) {
             return Err(ErrCode::ProtoErr);
         }
@@ -125,7 +136,7 @@ impl ActiveStreamState {
             next_send_seq: 1,     // C->S OPEN occupied 0
             peer_fin_received: false,
             local_fin_sent: false,
-            recv_credit: RecvCreditLedger::new(now),
+            recv_credit: RecvCreditLedger::new_with_max(now, max_c),
             send_credit,
         })
     }
@@ -135,6 +146,16 @@ impl ActiveStreamState {
     }
 
     pub fn new_server_with_kind(stream_id: u32, kind: StreamKind, now: Instant) -> Self {
+        Self::new_server_with_version(stream_id, kind, now, PROTOCOL_VERSION)
+    }
+
+    pub fn new_server_with_version(
+        stream_id: u32,
+        kind: StreamKind,
+        now: Instant,
+        negotiated_version: u8,
+    ) -> Self {
+        let max_c = max_stream_credit_for_version(negotiated_version);
         Self {
             stream_id,
             kind,
@@ -142,8 +163,8 @@ impl ActiveStreamState {
             next_send_seq: 0,     // S->C starts at 0
             peer_fin_received: false,
             local_fin_sent: false,
-            recv_credit: RecvCreditLedger::new(now),
-            send_credit: SendCreditLedger::new(),
+            recv_credit: RecvCreditLedger::new_with_max(now, max_c),
+            send_credit: SendCreditLedger::new_with_max(max_c),
         }
     }
 
@@ -307,7 +328,13 @@ impl CarrierValidator {
             self.stream_id_exhausted = true;
             return None;
         }
-        let state = match ActiveStreamState::new_client_with_kind(sid, kind, initial_payload_len, now) {
+        let state = match ActiveStreamState::new_client_with_version(
+            sid,
+            kind,
+            initial_payload_len,
+            now,
+            self.negotiated_version,
+        ) {
             Ok(s) => s,
             Err(e) => return Some(Err(e)),
         };
@@ -557,12 +584,41 @@ impl CarrierValidator {
                 };
             }
 
+            // F-3 (v1.2 P0 #8 / §4.6): For `FLAG_UDP` + `BUNDLE_OPEN`, decode & validate ALL
+            // `UdpRecord`s in `initial_payload` BEFORE registering active_streams or emitting any
+            // `STREAM_CREDIT`! Any decode error or trailing truncated record returns `STREAM_RST(ProtoErr)`
+            // with 0 CREDIT and 0 residual active_streams / ΣG!
+            if is_udp && !open.initial_payload.is_empty() {
+                let mut dec = UdpRecordDecoder::new(self.role == EndpointRole::Server);
+                dec.push_bytes(&open.initial_payload);
+                let mut count = 0usize;
+                loop {
+                    match dec.try_decode_next() {
+                        Ok(Some(_)) => count += 1,
+                        Ok(None) => break,
+                        Err(_) => {
+                            return ValidationAction::StreamRst {
+                                stream_id: sid,
+                                err_code: ErrCode::ProtoErr,
+                            };
+                        }
+                    }
+                }
+                if count == 0 || dec.buffered_len() > 0 {
+                    return ValidationAction::StreamRst {
+                        stream_id: sid,
+                        err_code: ErrCode::ProtoErr,
+                    };
+                }
+            }
+
             let kind = if is_udp {
                 StreamKind::Udp
             } else {
                 StreamKind::Tcp
             };
-            let mut st = ActiveStreamState::new_server_with_kind(sid, kind, now);
+            let mut st =
+                ActiveStreamState::new_server_with_version(sid, kind, now, self.negotiated_version);
             if !open.initial_payload.is_empty() {
                 let n = open.initial_payload.len() as u32;
                 if st.recv_credit.on_receive_payload(n).is_err() {

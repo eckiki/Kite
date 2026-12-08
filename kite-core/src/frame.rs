@@ -1,7 +1,7 @@
 //! Kite v1.0 frozen 12-byte base header, Flag bitmap, exact payload encoders/decoders,
 //! and pre-allocation total frame length checks (`TotalFrameLen <= 65,568`).
 
-use crate::{PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1};
+use crate::{EARLY_PLAINTEXT_MAX, EARLY_PLAINTEXT_MIN, PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1};
 use bytes::{BufMut, Bytes, BytesMut};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use thiserror::Error;
@@ -172,6 +172,14 @@ pub enum FrameError {
     EmptyBundleOpenPayload,
     #[error("stream proto error: trailing bytes in non-BUNDLE_OPEN STREAM_OPEN")]
     TrailingBytesInStreamOpen,
+    #[error("early envelope fatal: illegal frame type or header fields")]
+    IllegalEarlyFrame,
+    #[error("early envelope fatal: exact single frame required (length mismatch or trailing bytes)")]
+    EarlyFrameLengthMismatch,
+    #[error("early envelope fatal: non-zero padding byte in EarlyPlaintext")]
+    NonZeroEarlyPadding,
+    #[error("early envelope fatal: non-zero payload byte in early CHAFF_NOISE")]
+    NonZeroEarlyChaffPayload,
 }
 
 impl RawFrame {
@@ -374,6 +382,95 @@ impl RawFrame {
             payload,
             pad_len: pad_bytes,
         }))
+    }
+
+    /// Strict single-frame parser for Kite v1.2 (`Version = 0x03`) `EarlyPlaintext` (§2.3, C5).
+    ///
+    /// Enforces:
+    /// 1. `12 <= plaintext.len() <= 16,357` and `TotalFrameLen == plaintext.len()` (exactly 1 frame, 0 trailing bytes).
+    /// 2. ONLY `STREAM_OPEN (0x1)` (`stream_id == 1`, `stream_seq == 0`, `(flags & 0x08) == 0`) OR
+    ///    `CHAFF_NOISE (0xA)` (`stream_id == 0`, `stream_seq == 0`, `(flags & !FLAG_EXT_PAD) == 0`, all payload bytes `0x00`).
+    /// 3. EVERY padding byte (both base `PadLen` AND `ExtPadLen`) MUST be `0x00`.
+    pub fn decode_v3_early_strict(plaintext: &[u8]) -> Result<Self, FrameError> {
+        if !(EARLY_PLAINTEXT_MIN..=EARLY_PLAINTEXT_MAX).contains(&plaintext.len()) {
+            return Err(FrameError::EarlyFrameLengthMismatch);
+        }
+        let byte0 = plaintext[0];
+        let type_nibble = byte0 >> 4;
+        let flags = byte0 & 0x0F;
+        let base_pad_len = plaintext[1];
+        let payload_len = u16::from_be_bytes([plaintext[2], plaintext[3]]) as usize;
+        let stream_id = u32::from_be_bytes([plaintext[4], plaintext[5], plaintext[6], plaintext[7]]);
+        let stream_seq =
+            u32::from_be_bytes([plaintext[8], plaintext[9], plaintext[10], plaintext[11]]);
+
+        let frame_type =
+            FrameType::from_nibble(type_nibble).ok_or(FrameError::UnknownType(type_nibble))?;
+
+        match frame_type {
+            FrameType::StreamOpen => {
+                if (flags & FLAG_RESERVED_MASK_V1_1) != 0 {
+                    return Err(FrameError::ReservedFlagSet(flags));
+                }
+                if stream_id != 1 || stream_seq != 0 {
+                    return Err(FrameError::IllegalEarlyFrame);
+                }
+            }
+            FrameType::ChaffNoise => {
+                if (flags & !FLAG_EXT_PAD) != 0 {
+                    return Err(FrameError::IllegalEarlyFrame);
+                }
+                if stream_id != 0 || stream_seq != 0 {
+                    return Err(FrameError::IllegalEarlyFrame);
+                }
+            }
+            _ => return Err(FrameError::IllegalEarlyFrame),
+        }
+
+        let ext_pad = (flags & FLAG_EXT_PAD) != 0;
+        if ext_pad && base_pad_len != 0 {
+            return Err(FrameError::NonZeroBasePadWithExtPad(base_pad_len));
+        }
+
+        let opt_len = Self::opt_len(frame_type, flags);
+        if plaintext.len() < BASE_HEADER_LEN + opt_len {
+            return Err(FrameError::EarlyFrameLengthMismatch);
+        }
+
+        let pad_bytes = if ext_pad {
+            u16::from_be_bytes([plaintext[BASE_HEADER_LEN], plaintext[BASE_HEADER_LEN + 1]])
+        } else {
+            base_pad_len as u16
+        };
+
+        let payload_start = BASE_HEADER_LEN + opt_len;
+        let total_len = payload_start + payload_len + pad_bytes as usize;
+        if total_len != plaintext.len() || total_len > EARLY_PLAINTEXT_MAX {
+            return Err(FrameError::EarlyFrameLengthMismatch);
+        }
+
+        let payload_slice = &plaintext[payload_start..payload_start + payload_len];
+        let pad_slice = &plaintext[payload_start + payload_len..total_len];
+
+        // §2.3: ALL padding bytes (both base PadLen and ExtPadLen) MUST be 0x00.
+        if pad_slice.iter().any(|&b| b != 0) {
+            return Err(FrameError::NonZeroEarlyPadding);
+        }
+
+        // §2.3: Early CHAFF_NOISE payload MUST be all 0x00.
+        if frame_type == FrameType::ChaffNoise && payload_slice.iter().any(|&b| b != 0) {
+            return Err(FrameError::NonZeroEarlyChaffPayload);
+        }
+
+        Ok(Self {
+            frame_type,
+            flags,
+            stream_id,
+            stream_seq,
+            ext_type: None,
+            payload: Bytes::copy_from_slice(payload_slice),
+            pad_len: pad_bytes,
+        })
     }
 }
 

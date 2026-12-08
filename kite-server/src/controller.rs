@@ -33,6 +33,7 @@ use crate::config::{
     CredentialStore, ServerFileConfig, StaticServerSettings, parse_profile_push_payload,
     profile_push_version,
 };
+use crate::server::PreAuthBudget;
 use crate::stats::StatsAndRegistry;
 
 const MAX_CONTROLLER_HEADERS: usize = 64;
@@ -63,6 +64,8 @@ pub struct ControllerState {
     pub max_seen_profile_ver: Arc<AtomicU32>,
     pub cert_resolver: Option<Arc<ReloadableCertResolver>>,
     pub stats: Arc<StatsAndRegistry>,
+    /// Optional live `PreAuthBudget` updated on hot reload for new connections (C4 / §4.4).
+    pub preauth_budget: Option<Arc<PreAuthBudget>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -70,6 +73,7 @@ struct VersionResponse {
     version: &'static str,
     protocol: &'static str,
     wire_version: u8,
+    supported_wire_versions: &'static [u8],
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,7 +282,11 @@ async fn handle_controller_conn(stream: TcpStream, state: ControllerState) -> io
             let payload = serde_json::to_vec(&VersionResponse {
                 version: env!("CARGO_PKG_VERSION"),
                 protocol: "kite",
-                wire_version: kite_core::PROTOCOL_VERSION,
+                wire_version: kite_core::PROTOCOL_VERSION_V1_2,
+                supported_wire_versions: &[
+                    kite_core::PROTOCOL_VERSION,
+                    kite_core::PROTOCOL_VERSION_V1_2,
+                ],
             })
             .unwrap();
             write_http_response(&mut stream, "200 OK", Some("application/json"), &payload).await
@@ -377,13 +385,15 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
     let new_cfg: ServerFileConfig =
         toml::from_str(&raw).map_err(|e| format!("failed to parse TOML config: {e}"))?;
 
-    // P2-9: Reject changes to ANY non-hot-reloadable field with 400 so mirage-node restarts
+    // P2-9 + P1 #15: Reject changes to ANY non-hot-reloadable field with 400 so mirage-node restarts
     let new_static = StaticServerSettings::from_file_config(&new_cfg);
     if new_static != state.static_settings {
         return Err(
-            "non-hot-reloadable server settings changed (listen_addr/kite_enabled/shaping_enabled/connect_timeout_ms/cgroup/cert_reload_secs); restart required".into(),
+            "non-hot-reloadable server settings changed; restart required".into(),
         );
     }
+    // C4 / §4.4: Enforce frozen hard upper bounds on pre-auth budget & UDP fields before applying!
+    new_cfg.validate_v1_2_bounds()?;
 
     let new_creds = CredentialStore::from_config(&new_cfg)?;
     let new_profile = parse_profile_push_payload(&new_cfg)?;
@@ -418,7 +428,15 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
     let revoked_users = old_creds.revoked_user_names(&new_creds);
     let user_count = new_creds.users.len();
 
-    // Atomically commit new credentials and profile_push
+    // Atomically commit new credentials, profile_push, and hot-reloadable pre-auth budget limits (§4.4)
+    if let Some(budget) = &state.preauth_budget {
+        budget.update_limits(
+            new_cfg.early_read_timeout_ms,
+            new_cfg.early_max_pending_global,
+            new_cfg.preauth_budget_bytes,
+            new_cfg.preauth_max_conns,
+        )?;
+    }
     state.credentials.store(Arc::new(new_creds));
     state.profile_push_payload.store(Arc::new(new_profile));
     if let Some(new_p) = new_profile {

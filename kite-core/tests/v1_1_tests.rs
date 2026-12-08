@@ -42,10 +42,11 @@ use kite_core::udp::{
 use kite_core::validator::{CarrierValidator, EndpointRole, ValidationAction};
 use kite_core::{
     PATH_SYNC_CHANNEL, PATH_SYNC_SESSION, PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1,
+    PROTOCOL_VERSION_V1_2,
 };
 
 #[test]
-fn test_v1_1_kat_version_0x02_auth_and_option_b_etag() {
+fn test_v1_2_d4_version_matrix_rejects_unreleased_0x02() {
     let srv_priv: [u8; 32] = hex::decode(
         "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
     )
@@ -78,107 +79,44 @@ fn test_v1_1_kat_version_0x02_auth_and_option_b_etag() {
     .unwrap();
     let timestamp = 1_765_000_000u32;
 
-    // 1. Frozen Appendix A-v1.1 GET /v1/sync/session Version = 0x02 exact KAT vectors
-    let sealed = seal_auth_token_deterministic_with_options(
-        1,
-        &srv_pub,
-        &ek_priv,
-        &user_id,
-        &user_secret,
-        &nonce_auth,
-        timestamp,
-        "GET",
-        "sync.example.com",
-        PATH_SYNC_SESSION,
-        &tls_binding,
-        PROTOCOL_VERSION_V1_1,
-    )
-    .unwrap();
-    assert_eq!(
-        hex::encode(&sealed.raw_token[69..92]),
-        "e56fe819c75e67d4e711785d3bdb5c56e4631e1e0a20e7"
-    );
-    assert_eq!(
-        sealed.auth_token_123,
-        "ATTkLUr175SgejqEIBuInUzRp0PLJ7EbahBDio_rjlhHQM54T8iwcEahmm10ujidRoVBEruA1kOkcHFyc3R1dnd4eXp75W_oGcdeZ9TnEXhdO9tcVuRjHh4KIOc"
-    );
-
-    let opened = open_auth_token_with_method(
-        "GET",
-        &sealed.auth_token_123,
-        "sync.example.com",
-        PATH_SYNC_SESSION,
-        &tls_binding,
-        timestamp as u64,
-        |ep| (ep == 1).then_some(srv_priv),
-        |uid| (*uid == user_id).then_some(user_secret),
-    )
-    .unwrap();
-    assert_eq!(opened.version, PROTOCOL_VERSION_V1_1);
-
-    let session_token_43 = "A".repeat(43);
-    let session_token_43 = session_token_43.as_str();
-    let (mac_raw, mac_b64) = compute_server_mac_for_version(
-        PROTOCOL_VERSION_V1_1,
-        &opened.k_srv.0,
-        &opened.aad_common,
-        session_token_43,
-    );
-    assert_eq!(
-        hex::encode(mac_raw),
-        "863b11e8848c4942bb7d44ff8213fe75e658c486b2a79bcbff054b321cf495e5"
-    );
-    assert_eq!(mac_b64, "hjsR6ISMSUK7fUT_ghP-deZYxIayp5vL_wVLMhz0leU");
-    // Cross-version mac MUST fail verification!
+    // D4: Version 0x02 is explicitly rejected on BOTH GET and POST
     assert!(
-        verify_server_mac_for_version(
-            PROTOCOL_VERSION,
-            &sealed.k_srv.0,
-            &sealed.aad_common,
-            session_token_43,
-            &mac_b64,
+        seal_auth_token_deterministic_with_options(
+            1,
+            &srv_pub,
+            &ek_priv,
+            &user_id,
+            &user_secret,
+            &nonce_auth,
+            timestamp,
+            "GET",
+            "sync.example.com",
+            PATH_SYNC_SESSION,
+            &tls_binding,
+            PROTOCOL_VERSION_V1_1,
         )
         .is_err()
     );
-    verify_server_mac_for_version(
-        PROTOCOL_VERSION_V1_1,
-        &sealed.k_srv.0,
-        &sealed.aad_common,
-        session_token_43,
-        &mac_b64,
-    )
-    .unwrap();
+    // Captured legacy v1.1 GET 0x02 token MUST be rejected by v1.2 server with UnsupportedVersion(0x02)
+    let legacy_v2_get_token = "ATTkLUr175SgejqEIBuInUzRp0PLJ7EbahBDio_rjlhHQM54T8iwcEahmm10ujidRoVBEruA1kOkcHFyc3R1dnd4eXp75W_oGcdeZ9TnEXhdO9tcVuRjHh4KIOc";
+    assert_eq!(
+        open_auth_token_with_method(
+            "GET",
+            legacy_v2_get_token,
+            "sync.example.com",
+            PATH_SYNC_SESSION,
+            &tls_binding,
+            timestamp as u64,
+            |ep| (ep == 1).then_some(srv_priv),
+            |uid| (*uid == user_id).then_some(user_secret),
+        )
+        .err(),
+        Some(kite_core::crypto::CryptoError::UnsupportedVersion(
+            PROTOCOL_VERSION_V1_1
+        ))
+    );
 
-    // 2. Option B 3-RTT POST /v1/sync/channel token + ETag roundtrip
-    let sealed_post = seal_auth_token_deterministic_with_options(
-        1,
-        &srv_pub,
-        &ek_priv,
-        &user_id,
-        &user_secret,
-        &nonce_auth,
-        timestamp,
-        "POST",
-        "sync.example.com",
-        PATH_SYNC_CHANNEL,
-        &tls_binding,
-        PROTOCOL_VERSION_V1_1,
-    )
-    .unwrap();
-    let opened_post = open_auth_token_with_method(
-        "POST",
-        &sealed_post.auth_token_123,
-        "sync.example.com",
-        PATH_SYNC_CHANNEL,
-        &tls_binding,
-        timestamp as u64,
-        |ep| (ep == 1).then_some(srv_priv),
-        |uid| (*uid == user_id).then_some(user_secret),
-    )
-    .unwrap();
-    assert_eq!(opened_post.version, PROTOCOL_VERSION_V1_1);
-
-    // Version 0x01 MUST be rejected on Option B POST!
+    // Version 0x01 on POST MUST also be rejected (D4)
     let sealed_v1_post = seal_auth_token_deterministic_with_options(
         1,
         &srv_pub,
@@ -208,13 +146,23 @@ fn test_v1_1_kat_version_0x02_auth_and_option_b_etag() {
         .is_err()
     );
 
+    // ETag encode/decode roundtrip remains intact
+    let session_token_43 = "A".repeat(43);
     let (_, post_mac) = compute_server_mac_for_version(
-        PROTOCOL_VERSION_V1_1,
-        &opened_post.k_srv.0,
-        &opened_post.aad_common,
-        session_token_43,
+        PROTOCOL_VERSION_V1_2,
+        &sealed_v1_post.k_srv.0,
+        &sealed_v1_post.aad_common,
+        &session_token_43,
     );
-    let etag = encode_one_step_etag(session_token_43, &post_mac).unwrap();
+    verify_server_mac_for_version(
+        PROTOCOL_VERSION_V1_2,
+        &sealed_v1_post.k_srv.0,
+        &sealed_v1_post.aad_common,
+        &session_token_43,
+        &post_mac,
+    )
+    .unwrap();
+    let etag = encode_one_step_etag(&session_token_43, &post_mac).unwrap();
     let (tok_out, sig_out) = decode_one_step_etag(&etag).unwrap();
     assert_eq!(tok_out.as_str(), session_token_43);
     assert_eq!(sig_out, post_mac);

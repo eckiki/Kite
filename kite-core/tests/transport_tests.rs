@@ -183,7 +183,8 @@ async fn test_p0_1_backpressure_bounded_send_buffer() {
         let chunk = vec![0x7Au8; 16 * 1024];
         let mut written = 0usize;
         while written < 2 * 1024 * 1024 {
-            let n = srv_inc.stream.write(&chunk).await.unwrap();
+            let rem = 2 * 1024 * 1024 - written;
+            let n = srv_inc.stream.write(&chunk[..rem.min(chunk.len())]).await.unwrap();
             written += n;
         }
         srv_inc.stream.flush().await.unwrap();

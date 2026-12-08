@@ -36,6 +36,8 @@ pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
     // Disable Nagle's algorithm so that small writes (e.g. HTTP response
     // headers arriving from the proxy side) are forwarded to the client
     // immediately without waiting for a full TCP segment.
+    // v1.2 P0 #4: Also apply `TCP_NOTSENT_LOWAT = 16 KiB` on Linux/macOS/iOS via kite_core!
+    kite_core::transport::configure_tcp_socket(s);
     s.set_nodelay(true)
 }
 

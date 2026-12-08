@@ -39,6 +39,7 @@ jemallocator = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 
 aws-lc-rs = ["dep:aws-lc-rs", "clash-lib/aws-lc-rs"]
 ring = ["clash-lib/ring"]
+tls-btls = ["clash-lib/tls-btls"]
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }

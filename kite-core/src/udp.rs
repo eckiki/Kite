@@ -247,12 +247,15 @@ struct QueuedUdpRecord {
     enqueued_at: Instant,
 }
 
-/// Bounded `32 KiB` / `250 ms` head-drop queue for a single UDP stream (P0-1, P0-2, P1-4).
+/// Bounded `32 KiB` / `250 ms` head-drop queue for a single UDP stream (P0-1, P0-2, P1-4, v1.2 P0 #3).
 ///
-/// Never blocks upstream producers; drops oldest records on byte-cap overflow or age expiry,
-/// and tracks `full_since` so the carrier can emit `STREAM_RST(Timeout)` if the queue stays
-/// congested with zero send progress for `15 s` (P0-1).
+/// Never blocks upstream producers; drops ONLY whole unstarted records in `entries` on byte-cap
+/// overflow or age expiry. Once a record has begun transmitting via `take_bytes`, its remainder
+/// moves into the non-evictable `in_flight_record` slot so half-sent records can NEVER be dropped
+/// (eliminating peer `UdpRecordDecoder` stream desync & `STREAM_RST(ProtoErr)`!).
 pub struct UdpBoundedQueue {
+    /// Remainder of a record already partially emitted onto the stream; NEVER dropped or expired!
+    in_flight_record: Option<Bytes>,
     entries: VecDeque<QueuedUdpRecord>,
     total_bytes: usize,
     max_bytes: usize,
@@ -269,6 +272,7 @@ impl UdpBoundedQueue {
 
     pub fn with_limits(max_bytes: usize, max_age: Duration) -> Self {
         Self {
+            in_flight_record: None,
             entries: VecDeque::new(),
             total_bytes: 0,
             max_bytes,
@@ -285,10 +289,10 @@ impl UdpBoundedQueue {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.in_flight_record.is_none() && self.entries.is_empty()
     }
 
-    /// Evict expired records older than `max_age`. Returns count evicted.
+    /// Evict expired WHOLE unstarted records older than `max_age` (NEVER touches `in_flight_record`).
     pub fn evict_expired(&mut self, now: Instant) -> usize {
         let mut evicted = 0usize;
         while let Some(front) = self.entries.front() {
@@ -304,8 +308,9 @@ impl UdpBoundedQueue {
         evicted
     }
 
-    /// Push one complete encoded `UdpRecord`, head-dropping oldest records if needed to stay `<= max_bytes`.
-    /// Returns number of dropped records (never errors!).
+    /// Push one complete encoded `UdpRecord`, head-dropping oldest WHOLE unstarted records if needed
+    /// to stay `<= max_bytes`. If `in_flight_record` alone leaves insufficient room, drops the incoming
+    /// record cleanly (never corrupts `in_flight_record`!).
     pub fn push_record(&mut self, record_bytes: Bytes, now: Instant) -> usize {
         let mut dropped = self.evict_expired(now);
         let rec_len = record_bytes.len();
@@ -321,7 +326,13 @@ impl UdpBoundedQueue {
                 dropped += 1;
                 overflowed = true;
             } else {
-                break;
+                // Only `in_flight_record` remains and cannot be dropped; drop incoming record instead.
+                self.dropped_count += 1;
+                dropped += 1;
+                if self.full_since.is_none() {
+                    self.full_since = Some(now);
+                }
+                return dropped;
             }
         }
         if overflowed && self.full_since.is_none() {
@@ -335,8 +346,13 @@ impl UdpBoundedQueue {
         dropped
     }
 
-    /// Pop the next non-expired complete record bytes (resets `full_since` on outbound progress).
+    /// Pop the next non-expired complete record bytes (draining `in_flight_record` first if any).
     pub fn pop_fresh(&mut self, now: Instant) -> Option<Bytes> {
+        if let Some(rem) = self.in_flight_record.take() {
+            self.total_bytes = self.total_bytes.saturating_sub(rem.len());
+            self.full_since = None;
+            return Some(rem);
+        }
         self.evict_expired(now);
         let rec = self.entries.pop_front()?;
         self.total_bytes = self.total_bytes.saturating_sub(rec.bytes.len());
@@ -344,24 +360,43 @@ impl UdpBoundedQueue {
         Some(rec.bytes)
     }
 
-    /// Split up to `max_len` bytes from the front record (preserving record byte order on stream),
-    /// clearing `full_since` on progress.
+    /// Split up to `max_len` bytes preserving strict `UdpRecord` framing boundaries:
+    /// always finishes `in_flight_record` first; when starting a new record that exceeds `max_len`,
+    /// moves its remainder into non-evictable `in_flight_record` so it can NEVER be head-dropped!
     pub fn take_bytes(&mut self, max_len: usize, now: Instant) -> Option<Bytes> {
         if max_len == 0 {
             return None;
         }
+        if let Some(mut rem) = self.in_flight_record.take() {
+            self.full_since = None;
+            if rem.len() <= max_len {
+                self.total_bytes = self.total_bytes.saturating_sub(rem.len());
+                return Some(rem);
+            } else {
+                let piece = rem.split_to(max_len);
+                self.total_bytes = self.total_bytes.saturating_sub(piece.len());
+                self.in_flight_record = Some(rem);
+                return Some(piece);
+            }
+        }
         self.evict_expired(now);
-        let front = self.entries.front_mut()?;
+        let mut rec = self.entries.pop_front()?;
         self.full_since = None;
-        if front.bytes.len() <= max_len {
-            let rec = self.entries.pop_front().unwrap();
+        if rec.bytes.len() <= max_len {
             self.total_bytes = self.total_bytes.saturating_sub(rec.bytes.len());
             Some(rec.bytes)
         } else {
-            let piece = front.bytes.split_to(max_len);
+            let piece = rec.bytes.split_to(max_len);
             self.total_bytes = self.total_bytes.saturating_sub(piece.len());
+            self.in_flight_record = Some(rec.bytes);
             Some(piece)
         }
+    }
+
+    /// Deadline at which this queue will hit the 15s send-stall timeout (for event-driven `next_wakeup`).
+    #[inline]
+    pub fn next_stall_deadline(&self, stall_timeout: Duration) -> Option<Instant> {
+        self.full_since.map(|since| since + stall_timeout)
     }
 
     /// Check P0-1 15s full-queue zero-progress stall condition.
@@ -371,6 +406,7 @@ impl UdpBoundedQueue {
     }
 
     pub fn clear(&mut self) {
+        self.in_flight_record = None;
         self.entries.clear();
         self.total_bytes = 0;
         self.full_since = None;

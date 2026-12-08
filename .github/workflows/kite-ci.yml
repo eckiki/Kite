@@ -1,4 +1,4 @@
-name: Kite v1.0 CI
+name: Kite v1.2 CI
 
 on:
   push:
@@ -23,14 +23,20 @@ jobs:
             exit 1
           fi
 
-      - name: Run kite-core Appendix A KATs and unit tests
+      - name: Run kite-core Appendix A / A-v1.2 KATs and unit tests
         run: cargo test -p kite-core --all-targets
 
-      - name: Run kite-server T1 & T7 integration test suite
+      - name: Run kite-server T1, T7, UDP & 3-RTT integration test suite
         run: cargo test -p kite-server --all-targets
 
       - name: Check clash-lib with Kite outbound (ring feature)
         run: cargo test -p clash-lib --lib --no-default-features --features zero_copy,ring kite
+
+      - name: Verify kite-core & clash-lib compile with tls-btls (BoringSSL Chrome/Safari fingerprint)
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake golang-go perl
+          cargo check -p kite-core --features tls-btls
+          cargo check -p clash-lib --lib --no-default-features --features zero_copy,ring,tls-btls
 
   # Linux x86_64 kite-server for node deployment (1C1G nodes cannot build Rust).
   kite-server-linux:

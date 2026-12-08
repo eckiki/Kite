@@ -95,6 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(&cli.config_path)
         .map_err(|e| format!("failed to read config {}: {e}", cli.config_path.display()))?;
     let file_cfg: ServerFileConfig = toml::from_str(&raw)?;
+    file_cfg.validate_v1_2_bounds()?;
     let creds = CredentialStore::from_config(&file_cfg)?;
     let profile_push = parse_profile_push_payload(&file_cfg)?;
 
@@ -176,10 +177,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     opts.shaping_enabled = file_cfg.shaping_enabled;
     opts.connect_timeout = Duration::from_millis(file_cfg.connect_timeout_ms);
     opts.max_connections = file_cfg.max_connections.max(1);
-    opts.udp_limits = UdpNodeLimits::new(
+    opts.preauth_budget.update_limits(
+        file_cfg.early_read_timeout_ms,
+        file_cfg.early_max_pending_global,
+        file_cfg.preauth_budget_bytes,
+        file_cfg.preauth_max_conns,
+    )?;
+    opts.udp_limits = UdpNodeLimits::new_with_rates(
         file_cfg.udp_max_global_streams,
         file_cfg.udp_max_user_streams,
         file_cfg.allow_udp_443,
+        file_cfg.udp_user_max_pps,
+        file_cfg.udp_global_max_pps,
+        file_cfg.udp_user_max_bps,
+        file_cfg.udp_global_max_bps,
     );
 
     // v1.1 P2: Configure high-watermark thresholds (explicit TOML > cgroup memory.max 65%/55% > 550/480 MiB)
@@ -225,6 +236,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_seen_profile_ver: Arc::new(AtomicU32::new(init_profile_ver)),
             cert_resolver: Some(Arc::clone(&resolver)),
             stats: Arc::clone(&opts.stats),
+            preauth_budget: Some(Arc::clone(&opts.preauth_budget)),
         };
         tracing::info!(controller = %ctrl_local, "kite-server loopback controller listening");
         tokio::spawn(async move {
@@ -256,7 +268,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shaping_enabled = opts.shaping_enabled,
         high_wm_enter_mb = opts.global_budget.enter_threshold_bytes() / (1024 * 1024),
         high_wm_exit_mb = opts.global_budget.exit_threshold_bytes() / (1024 * 1024),
-        "kite-server v1.1 listening (TLS 1.3 ring, ALPN h2 only)"
+        "kite-server v1.2 listening (TLS 1.3 ring, ALPN h2 only, wire versions 0x01 & 0x03)"
     );
     run_server(listener, opts).await?;
     Ok(())

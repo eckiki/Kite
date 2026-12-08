@@ -1,9 +1,9 @@
 [package]
 name = "kite-server"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Kite v1.1 1C1G single-binary HTTP/2 server (TCP + UDP) with same-process Cover"
+description = "Kite v1.2 1C1G single-binary HTTP/2 server (3-RTT 0x03 + TCP + UDP) with same-process Cover"
 
 [dependencies]
 arc-swap = "1"

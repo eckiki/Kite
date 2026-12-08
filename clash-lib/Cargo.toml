@@ -58,6 +58,8 @@ tun = [
 ]
 redir = []
 zero_copy = []
+# Enable BoringSSL Chrome/Safari TLS ClientHello fingerprint in kite-core (DPI R4/R9).
+tls-btls = ["kite-core/tls-btls"]
 bench = ["dep:criterion"]
 telemetry = ["tokio/tracing", "dep:tracing-opentelemetry", "dep:tracing-chrome", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:opentelemetry-semantic-conventions"]
 dashboard = ["dep:rust-embed"]

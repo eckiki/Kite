@@ -14,6 +14,7 @@
 //!    on a blocking thread (P1-17, P2-8).
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -21,25 +22,28 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use erased_serde::Serialize as ErasedSerialize;
 use futures::{Sink, Stream};
 use kite_core::crypto::normalize_authority;
-use kite_core::frame::{TargetAddr, validate_fqdn};
-use kite_core::scheduler::{TierManifest, baseline_tier_manifest_hash};
+use kite_core::frame::{BASE_HEADER_LEN, TargetAddr, encode_stream_open_payload, validate_fqdn};
+use kite_core::scheduler::{
+    TierManifest, baseline_tier_manifest_hash, v1_2_tier_manifest_hash,
+};
 use kite_core::tls_profile::ClientFingerprint;
 use kite_core::transport::{
-    KiteClientCarrier, KiteClientConfig, KiteConnectOptions, KiteStream, KiteUdpStream,
-    ProfileAppliedCallback, StreamSlotReservation, TransportError, build_client_tls_config,
+    FirstFrameIntent, KiteClientCarrier, KiteClientConfig, KiteConnectOptions, KiteStream,
+    KiteUdpStream, ProfileAppliedCallback, StreamSlotReservation, TransportError,
+    build_client_tls_config,
 };
 use kite_core::udp::{
     MAX_ACTIVE_UDP_STREAMS_PER_CARRIER, UdpPacket as KiteUdpPacket, canonicalize_ip,
 };
 use kite_core::validator::{DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER, ProfileVerifyContext};
-use kite_core::{PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1};
+use kite_core::{EARLY_PLAINTEXT_MAX, PROTOCOL_VERSION, PROTOCOL_VERSION_V1_2};
 use rustls::RootCertStore;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
@@ -67,11 +71,21 @@ const CARRIER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Reap excess zero-stream idle carriers after 60s while retaining 1 warm carrier per key (v1.1 K-4).
 const IDLE_CARRIER_REAP_AFTER: Duration = Duration::from_secs(60);
 
-/// Soft per-carrier concurrency threshold before scaling out to parallel carriers (v1.1 P0-4).
-const PARALLEL_CARRIER_SOFT_TARGET: usize = 16;
+/// Soft per-carrier concurrency threshold before scaling out to parallel carriers (v1.2 P1 #9: >= 2 active streams).
+const PARALLEL_CARRIER_SOFT_TARGET: usize = 2;
 
 /// Maximum parallel carriers automatically scaled out per pool key before saturating 128/carrier.
 const MAX_SOFT_PARALLEL_CARRIERS: usize = 4;
+
+/// C2 (§5.1): Maximum wait on `poll_read` before triggering empty-OPEN lazy dial for server-speaks-first protocols.
+const LAZY_DIAL_FALLBACK_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Recent real early envelope sample window for prewarm CHAFF length sampling (§2.4).
+const RECENT_ENVELOPE_SAMPLE_CAP: usize = 64;
+
+/// Consecutive node failure threshold before exponential backoff (`1s -> 2s -> ... -> 30s`, §5.4).
+const CONSECUTIVE_FAILURE_BACKOFF_THRESHOLD: u32 = 3;
+const MAX_NODE_BACKOFF_SECS: u64 = 30;
 
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -119,29 +133,41 @@ impl AsyncWrite for SyncKiteStream {
 impl ProxyStream for SyncKiteStream {}
 
 /// Bounded per-UDP-stream reverse lookup table restoring original Fake-IP / domain `SocksAddr`
-/// on multi-target replies from server (`AddrType = 0x01/0x04`) (v1.1 P1-1).
+/// on multi-target replies from server (`AddrType = 0x01/0x04`) (v1.2 P0 #3).
+///
+/// Tracks exact `(canonical_ip, port)` with true bounded LRU (`<= 256`) and marks any port shared
+/// by `> 1` distinct domain as `Ambiguous` so two domains on the same port NEVER cross-contaminate!
 const FAKE_IP_REVERSE_CAP: usize = 256;
 
+#[derive(Clone, PartialEq, Eq)]
+enum PortDomainBinding {
+    Unique(SocksAddr),
+    Ambiguous,
+}
+
 struct FakeIpReverseMap {
-    initial_dst: Option<(u16, SocksAddr)>,
-    by_ip_port: HashMap<(IpAddr, u16), SocksAddr>,
-    by_port: HashMap<u16, SocksAddr>,
-    order: VecDeque<(IpAddr, u16)>,
+    by_ip_port: HashMap<(IpAddr, u16), (SocksAddr, u64)>,
+    by_port: HashMap<u16, PortDomainBinding>,
+    order: VecDeque<((IpAddr, u16), u64)>,
+    seq: u64,
 }
 
 impl FakeIpReverseMap {
     fn new(initial_dst: Option<SocksAddr>) -> Self {
-        let init = initial_dst.map(|sa| (sa.port(), sa));
-        let mut by_port = HashMap::new();
-        if let Some((port, ref sa)) = init {
-            by_port.insert(port, sa.clone());
-        }
-        Self {
-            initial_dst: init,
+        let mut map = Self {
             by_ip_port: HashMap::new(),
-            by_port,
+            by_port: HashMap::new(),
             order: VecDeque::new(),
+            seq: 0,
+        };
+        if let Some(sa) = initial_dst {
+            let resolved = match &sa {
+                SocksAddr::Ip(sock) => Some(sock.ip()),
+                SocksAddr::Domain(host, _) => host.parse::<IpAddr>().ok(),
+            };
+            map.record_outbound(&sa, resolved);
         }
+        map
     }
 
     fn record_outbound(&mut self, logical_dst: &SocksAddr, resolved_ip: Option<IpAddr>) {
@@ -151,31 +177,51 @@ impl FakeIpReverseMap {
         }
         if let Some(ip) = resolved_ip {
             let ip = canonicalize_ip(ip);
-            self.by_ip_port.insert((ip, port), logical_dst.clone());
-            self.order.push_back((ip, port));
+            self.seq = self.seq.wrapping_add(1);
+            let stamp = self.seq;
+            self.by_ip_port
+                .insert((ip, port), (logical_dst.clone(), stamp));
+            self.order.push_back(((ip, port), stamp));
             while self.by_ip_port.len() > FAKE_IP_REVERSE_CAP {
-                if let Some(old) = self.order.pop_front() {
-                    self.by_ip_port.remove(&old);
+                if let Some((old_key, old_stamp)) = self.order.pop_front() {
+                    if self
+                        .by_ip_port
+                        .get(&old_key)
+                        .is_some_and(|(_, s)| *s == old_stamp)
+                    {
+                        self.by_ip_port.remove(&old_key);
+                    }
                 } else {
                     break;
                 }
             }
         }
-        self.by_port.insert(port, logical_dst.clone());
+        if matches!(logical_dst, SocksAddr::Domain(_, _)) {
+            match self.by_port.get_mut(&port) {
+                None => {
+                    self.by_port
+                        .insert(port, PortDomainBinding::Unique(logical_dst.clone()));
+                }
+                Some(PortDomainBinding::Unique(existing)) if existing != logical_dst => {
+                    *self.by_port.get_mut(&port).unwrap() = PortDomainBinding::Ambiguous;
+                }
+                _ => {}
+            }
+        }
     }
 
     fn restore_src_addr(&self, wire_addr: &TargetAddr, wire_port: u16) -> SocksAddr {
         let wire_sa = match wire_addr {
             TargetAddr::Ipv4(v4) => {
                 let ip = IpAddr::V4(*v4);
-                if let Some(orig) = self.by_ip_port.get(&(ip, wire_port)) {
+                if let Some((orig, _)) = self.by_ip_port.get(&(ip, wire_port)) {
                     return orig.clone();
                 }
                 SocksAddr::Ip(SocketAddr::new(ip, wire_port))
             }
             TargetAddr::Ipv6(v6) => {
                 let ip = canonicalize_ip(IpAddr::V6(*v6));
-                if let Some(orig) = self.by_ip_port.get(&(ip, wire_port)) {
+                if let Some((orig, _)) = self.by_ip_port.get(&(ip, wire_port)) {
                     return orig.clone();
                 }
                 SocksAddr::Ip(SocketAddr::new(ip, wire_port))
@@ -183,15 +229,9 @@ impl FakeIpReverseMap {
             TargetAddr::Fqdn(d) => SocksAddr::Domain(d.clone(), wire_port),
         };
 
-        if let Some(mapped) = self.by_port.get(&wire_port) {
-            if matches!(mapped, SocksAddr::Domain(_, _)) {
-                return mapped.clone();
-            }
-        }
-        if let Some((init_port, ref init_sa)) = self.initial_dst {
-            if init_port == wire_port && matches!(init_sa, SocksAddr::Domain(_, _)) {
-                return init_sa.clone();
-            }
+        // Only fall back to domain-by-port when EXACTLY ONE domain was ever sent on `wire_port`!
+        if let Some(PortDomainBinding::Unique(mapped)) = self.by_port.get(&wire_port) {
+            return mapped.clone();
         }
         wire_sa
     }
@@ -473,16 +513,60 @@ impl Drop for InFlightDialGuard<'_> {
     }
 }
 
-/// Private per-handler physical-connection pool (`KiteCarrierPool`, §1.2 P2-7, P1-13, F1, F6, F7):
-/// - Segregated by unambiguous `(connector_chain, iface, so_mark)` (F6)
+struct NodeFailureBackoff {
+    consecutive_failures: u32,
+    backoff_until: Option<Instant>,
+}
+
+impl NodeFailureBackoff {
+    fn new() -> Self {
+        Self {
+            consecutive_failures: 0,
+            backoff_until: None,
+        }
+    }
+
+    fn check_backoff(&self) -> Option<Duration> {
+        let until = self.backoff_until?;
+        let now = Instant::now();
+        if now < until {
+            Some(until.saturating_duration_since(now))
+        } else {
+            None
+        }
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+    }
+
+    fn record_failure(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= CONSECUTIVE_FAILURE_BACKOFF_THRESHOLD {
+            let exp = self
+                .consecutive_failures
+                .saturating_sub(CONSECUTIVE_FAILURE_BACKOFF_THRESHOLD)
+                .min(5);
+            let secs = (1u64 << exp).min(MAX_NODE_BACKOFF_SECS);
+            self.backoff_until = Some(Instant::now() + Duration::from_secs(secs));
+        }
+    }
+}
+
+/// Private per-handler physical-connection pool (`KiteCarrierPool`, §1.2 P2-7, P1-13, F1, F6, F7, v1.2 C2):
+/// - Segregated by unambiguous `(connector_chain, iface, so_mark, protocol_version)` (F6)
 /// - Multi-carrier overflow per route key once a carrier reaches 128 active/reserved streams (F1)
-/// - Automatic dead/draining slot cleanup on access
+/// - Automatic dead/draining slot cleanup on access + background K-4 idle reaper
 /// - Per-key singleflight dial sharing BOTH success AND failure within a single 15s budget (F7)
-/// - Generation-based CAS invalidation (never evicts sibling or fresh carriers)
+/// - Tracks recent 64 real early envelope lengths for prewarm CHAFF sampling (§2.4)
+/// - Enforces consecutive-failure exponential backoff `1s -> 2s -> ... -> 30s` (§5.4)
 struct KiteCarrierPool {
     next_gen: AtomicU64,
     slots: Mutex<HashMap<CarrierPoolKey, Vec<PooledCarrierEntry>>>,
     in_flight_dials: Mutex<HashMap<CarrierPoolKey, watch::Receiver<DialWatchResult>>>,
+    recent_envelope_lens: Mutex<VecDeque<usize>>,
+    failure_backoff: Mutex<NodeFailureBackoff>,
 }
 
 impl KiteCarrierPool {
@@ -491,7 +575,51 @@ impl KiteCarrierPool {
             next_gen: AtomicU64::new(1),
             slots: Mutex::new(HashMap::new()),
             in_flight_dials: Mutex::new(HashMap::new()),
+            recent_envelope_lens: Mutex::new(VecDeque::with_capacity(RECENT_ENVELOPE_SAMPLE_CAP)),
+            failure_backoff: Mutex::new(NodeFailureBackoff::new()),
         }
+    }
+
+    fn record_envelope_len(&self, len: usize) {
+        let mut q = self.recent_envelope_lens.lock().unwrap();
+        if q.len() >= RECENT_ENVELOPE_SAMPLE_CAP {
+            q.pop_front();
+        }
+        q.push_back(len);
+    }
+
+    /// Sample prewarm `CHAFF_NOISE` payload length from recent 64 real early envelopes, or `U[128, 1400]` (§2.4).
+    fn sample_prewarm_chaff_len(&self) -> usize {
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        let q = self.recent_envelope_lens.lock().unwrap();
+        if q.is_empty() {
+            rng.random_range(128..=1400)
+        } else {
+            let idx = rng.random_range(0..q.len());
+            q[idx].saturating_sub(BASE_HEADER_LEN).clamp(64, 4096)
+        }
+    }
+
+    fn check_node_backoff(&self) -> io::Result<()> {
+        if let Some(rem) = self.failure_backoff.lock().unwrap().check_backoff() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!(
+                    "kite node dial backoff active ({}ms remaining after consecutive failures)",
+                    rem.as_millis()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_dial_success(&self) {
+        self.failure_backoff.lock().unwrap().record_success();
+    }
+
+    fn record_dial_failure(&self) {
+        self.failure_backoff.lock().unwrap().record_failure();
     }
 
     fn purge_dead_slots(guard: &mut HashMap<CarrierPoolKey, Vec<PooledCarrierEntry>>) {
@@ -685,7 +813,6 @@ impl KiteCarrierPool {
     }
 
     /// Reap excess idle zero-stream carriers across all pool keys (v1.1 K-4).
-    #[allow(dead_code)]
     fn reap_idle(&self) {
         let mut guard = self.slots.lock().unwrap();
         Self::purge_dead_slots(&mut guard);
@@ -818,6 +945,716 @@ impl KiteCarrierPool {
             }
         }
     }
+    /// C2 (§5.1): Singleflight v1.2 `0x03` 3-RTT dial with `FirstFrameIntent`:
+    /// - If a warm carrier already exists in pool -> opens a normal stream with `BUNDLE_OPEN` (1 RTT!).
+    /// - If NO carrier exists and we become the singleflight **leader** -> consumes `FirstFrameIntent`
+    ///   into `EarlyEnvelope` (3 RTT!), installs carrier on 200+ETag, and returns stream 1!
+    /// - If we become a singleflight **follower** -> waits for leader's carrier to become ACTIVE, then
+    ///   opens a normal `STREAM_OPEN(+BUNDLE_OPEN)` on it!
+    /// - On `EarlyEnvelopeMayHaveBeenDelivered` -> NEVER retries, NEVER downgrades, returns `ConnectionAborted`!
+    async fn acquire_or_dial_v3_with_intent<F, Fut>(
+        &self,
+        key: &CarrierPoolKey,
+        intent: FirstFrameIntent,
+        total_timeout: Duration,
+        dial_leader_fn: F,
+    ) -> io::Result<KiteStream>
+    where
+        F: FnOnce(FirstFrameIntent) -> Fut,
+        Fut: Future<Output = Result<(KiteClientCarrier, Option<KiteStream>), TransportError>>,
+    {
+        self.check_node_backoff()?;
+        let deadline = TokioInstant::now() + total_timeout;
+        let is_udp = intent.is_udp;
+        let mut dial_leader_opt = Some(dial_leader_fn);
+
+        loop {
+            // Fast path: warm carrier already exists in pool
+            let warm = if is_udp {
+                self.try_acquire_udp_slot(
+                    key,
+                    DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
+                    MAX_ACTIVE_UDP_STREAMS_PER_CARRIER,
+                )
+            } else {
+                self.try_acquire_slot(key, DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER)
+            };
+            if let Some((entry, res)) = warm {
+                let open_res = entry
+                    .carrier
+                    .open_stream_with_kind_and_reservation(
+                        res,
+                        intent.addr.clone(),
+                        intent.port,
+                        intent.initial.clone(),
+                        is_udp,
+                    )
+                    .await;
+                match open_res {
+                    Ok(s) => return Ok(s),
+                    Err(TransportError::CarrierClosed) => {
+                        self.invalidate_if_gen(key, entry.generation);
+                        continue;
+                    }
+                    Err(e) => return Err(io::Error::other(format!("kite open_stream failed: {e}"))),
+                }
+            }
+
+            enum Role<'a> {
+                Leader(InFlightDialGuard<'a>),
+                Waiter(watch::Receiver<DialWatchResult>),
+                RetryWarm,
+            }
+
+            let role = {
+                let mut in_flight = self.in_flight_dials.lock().unwrap();
+                let still_warm = if is_udp {
+                    self.try_acquire_udp_slot(
+                        key,
+                        DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
+                        MAX_ACTIVE_UDP_STREAMS_PER_CARRIER,
+                    )
+                    .is_some()
+                } else {
+                    self.try_acquire_slot(key, DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER)
+                        .is_some()
+                };
+                if still_warm {
+                    Role::RetryWarm
+                } else if let Some(rx) = in_flight.get(key) {
+                    Role::Waiter(rx.clone())
+                } else if dial_leader_opt.is_some() {
+                    let (tx, rx) = watch::channel(None);
+                    in_flight.insert(key.clone(), rx);
+                    Role::Leader(InFlightDialGuard {
+                        pool: self,
+                        key: key.clone(),
+                        tx: Some(tx),
+                    })
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "kite v3 early intent already consumed (never replayed)",
+                    ));
+                }
+            };
+
+            match role {
+                Role::RetryWarm => continue,
+                Role::Waiter(mut rx) => {
+                    let wait_res = timeout_at(deadline, rx.wait_for(|v| v.is_some())).await;
+                    match wait_res {
+                        Err(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "kite carrier connect timed out (15s)",
+                            ));
+                        }
+                        Ok(Err(_)) => continue,
+                        Ok(Ok(guard)) => match guard.as_ref() {
+                            Some(Ok(_)) => continue,
+                            Some(Err(msg)) => return Err(io::Error::other(msg.clone())),
+                            None => continue,
+                        },
+                    }
+                }
+                Role::Leader(dial_guard) => {
+                    let env_approx = BASE_HEADER_LEN + intent.initial.len() + 32;
+                    let dial_fn = dial_leader_opt.take().unwrap();
+                    let dial_res = match timeout_at(deadline, dial_fn(intent)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(
+                            "carrier connect timed out (15s)".into(),
+                        )),
+                    };
+
+                    match dial_res {
+                        Ok((carrier, Some(stream_1))) => {
+                            self.record_envelope_len(env_approx);
+                            self.record_dial_success();
+                            let entry = self.install(key.clone(), carrier);
+                            dial_guard.finish(Ok(entry.generation));
+                            return Ok(stream_1);
+                        }
+                        Ok((carrier, None)) => {
+                            self.record_dial_success();
+                            let entry = self.install(key.clone(), carrier);
+                            dial_guard.finish(Ok(entry.generation));
+                            return Err(io::Error::other(
+                                "kite v3 leader returned no early stream",
+                            ));
+                        }
+                        Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(reason)) => {
+                            // §5.4: NEVER retry, NEVER downgrade, NEVER replay!
+                            self.record_dial_failure();
+                            let msg = format!(
+                                "kite v3 early envelope failed (may have been delivered): {reason}"
+                            );
+                            dial_guard.finish(Err(msg.clone()));
+                            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, msg));
+                        }
+                        Err(e) => {
+                            self.record_dial_failure();
+                            let msg = format!("kite v3 carrier connect failed: {e}");
+                            dial_guard.finish(Err(msg.clone()));
+                            return Err(io::Error::other(msg));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Owned `'static` context allowing `LazyKiteStream` / `LazyKiteOutboundDatagram` to perform
+/// true 3-RTT lazy dial on first write (or 50ms fallback) (C2 / §5.1).
+struct LazyDialContext {
+    server: String,
+    port: u16,
+    sni: String,
+    authority: String,
+    key_epoch: u8,
+    server_public_key: [u8; 32],
+    user_id: [u8; 8],
+    user_secret: ZeroizedSecret32,
+    shaping_enabled: bool,
+    client_fingerprint: ClientFingerprint,
+    tls_config: Arc<rustls::ClientConfig>,
+    profile_ctx: Option<ProfileVerifyContext>,
+    profile_cb: Option<ProfileAppliedCallback>,
+    pool: Arc<KiteCarrierPool>,
+    pool_key: Option<CarrierPoolKey>,
+    connector: Arc<dyn RemoteConnector>,
+    resolver: ThreadSafeDNSResolver,
+    iface: Option<crate::app::net::OutboundInterface>,
+    so_mark: Option<crate::app::net::SocketMark>,
+    target_addr: TargetAddr,
+    target_port: u16,
+    is_udp: bool,
+}
+
+impl LazyDialContext {
+    /// Maximum initial payload bytes that fit inside one `EarlyPlaintext` (`<= 16,357 B`, §2.2).
+    fn max_early_initial_len(&self) -> usize {
+        let empty_open = kite_core::frame::StreamOpenPayload {
+            addr: self.target_addr.clone(),
+            port: self.target_port,
+            initial_payload: Bytes::new(),
+        };
+        let overhead = BASE_HEADER_LEN
+            + encode_stream_open_payload(&empty_open)
+                .map(|b| b.len())
+                .unwrap_or(260);
+        EARLY_PLAINTEXT_MAX.saturating_sub(overhead)
+    }
+
+    async fn execute_dial(self, initial: Bytes) -> io::Result<(KiteStream, usize)> {
+        let initial_len = initial.len();
+        let intent = FirstFrameIntent {
+            addr: self.target_addr.clone(),
+            port: self.target_port,
+            is_udp: self.is_udp,
+            initial,
+        };
+
+        let dial_one = |it: FirstFrameIntent| {
+            let server = self.server.clone();
+            let port = self.port;
+            let sni = self.sni.clone();
+            let authority = self.authority.clone();
+            let key_epoch = self.key_epoch;
+            let server_public_key = self.server_public_key;
+            let user_id = self.user_id;
+            let user_secret = self.user_secret.clone();
+            let shaping_enabled = self.shaping_enabled;
+            let client_fingerprint = self.client_fingerprint;
+            let tls_config = Arc::clone(&self.tls_config);
+            let profile_ctx = self.profile_ctx.clone();
+            let profile_cb = self.profile_cb.clone();
+            let connector = Arc::clone(&self.connector);
+            let resolver = self.resolver.clone();
+            let iface = self.iface.clone();
+            let so_mark = self.so_mark;
+
+            async move {
+                let raw_tcp = connector
+                    .connect_stream(resolver, server.as_str(), port, iface.as_ref(), so_mark)
+                    .await
+                    .map_err(TransportError::Io)?;
+                let connect_opts = KiteConnectOptions {
+                    protocol_version: PROTOCOL_VERSION_V1_2,
+                    one_step_auth: true,
+                    fingerprint: client_fingerprint,
+                    on_profile_applied: profile_cb,
+                };
+                KiteClientCarrier::connect_over_stream_v3_with_intent(
+                    raw_tcp,
+                    KiteClientConfig {
+                        server_addr: format!("{server}:{port}"),
+                        server_name: sni,
+                        authority,
+                        key_epoch,
+                        server_static_pub: server_public_key,
+                        user_id,
+                        user_secret: user_secret.0,
+                        tls_config,
+                        manifest: TierManifest::v1_2_low_overhead(),
+                        shaping_enabled,
+                        profile_ctx,
+                    },
+                    connect_opts,
+                    Some(it),
+                    None,
+                )
+                .await
+            }
+        };
+
+        if let Some(ref key) = self.pool_key {
+            let stream = self
+                .pool
+                .acquire_or_dial_v3_with_intent(key, intent, CARRIER_CONNECT_TIMEOUT, dial_one)
+                .await?;
+            Ok((stream, initial_len))
+        } else {
+            self.pool.check_node_backoff()?;
+            let res = timeout(CARRIER_CONNECT_TIMEOUT, dial_one(intent))
+                .await
+                .map_err(|_| {
+                    self.pool.record_dial_failure();
+                    io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "kite v3 early envelope timed out (may have been delivered)",
+                    )
+                })?;
+            match res {
+                Ok((_, Some(stream_1))) => {
+                    self.pool.record_dial_success();
+                    Ok((stream_1, initial_len))
+                }
+                Ok((_, None)) => Err(io::Error::other("kite v3 unpooled dial returned no stream")),
+                Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(reason)) => {
+                    self.pool.record_dial_failure();
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!(
+                            "kite v3 early envelope failed (may have been delivered): {reason}"
+                        ),
+                    ))
+                }
+                Err(e) => {
+                    self.pool.record_dial_failure();
+                    Err(io::Error::other(format!("kite v3 dial failed: {e}")))
+                }
+            }
+        }
+    }
+}
+
+type LazyDialFuture = Pin<Box<dyn Future<Output = io::Result<(KiteStream, usize)>> + Send>>;
+
+enum LazyStreamState {
+    Pending {
+        ctx: Option<Box<LazyDialContext>>,
+        fallback_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    },
+    Dialing {
+        fut: LazyDialFuture,
+        triggered_by_write: bool,
+    },
+    Ready(KiteStream),
+    Failed(io::ErrorKind, String),
+}
+
+/// Kite v1.2 (`Version = 0x03`) lazy-dial TCP stream (C2 / §5.1):
+/// - First `poll_write` immediately captures up to `EarlyPlaintext` bytes into `FirstFrameIntent`
+///   and dials in true 3 RTT!
+/// - Server-speaks-first protocols hitting `poll_read` wait at most 50ms before triggering empty-OPEN dial.
+/// - Never downgrades or replays sealed bytes on failure (`ConnectionAborted`).
+pub struct LazyKiteStream(Mutex<LazyStreamState>);
+
+impl LazyKiteStream {
+    fn new(ctx: LazyDialContext) -> Self {
+        Self(Mutex::new(LazyStreamState::Pending {
+            ctx: Some(Box::new(ctx)),
+            fallback_sleep: None,
+        }))
+    }
+}
+
+impl AsyncRead for LazyKiteStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let state = self.0.get_mut().expect("lazy kite stream mutex poisoned");
+        loop {
+            match state {
+                LazyStreamState::Ready(s) => return Pin::new(s).poll_read(cx, buf),
+                LazyStreamState::Failed(kind, msg) => {
+                    return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
+                }
+                LazyStreamState::Pending {
+                    ctx,
+                    fallback_sleep,
+                } => {
+                    let sleep = fallback_sleep.get_or_insert_with(|| {
+                        Box::pin(tokio::time::sleep(LAZY_DIAL_FALLBACK_TIMEOUT))
+                    });
+                    match sleep.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(()) => {
+                            let dial_ctx = ctx.take().expect("lazy dial ctx present");
+                            let fut = Box::pin(dial_ctx.execute_dial(Bytes::new()));
+                            *state = LazyStreamState::Dialing {
+                                fut,
+                                triggered_by_write: false,
+                            };
+                        }
+                    }
+                }
+                LazyStreamState::Dialing { fut, .. } => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok((stream, _))) => {
+                        *state = LazyStreamState::Ready(stream);
+                    }
+                    Poll::Ready(Err(e)) => {
+                        let kind = e.kind();
+                        let msg = e.to_string();
+                        *state = LazyStreamState::Failed(kind, msg);
+                    }
+                },
+            }
+        }
+    }
+}
+
+impl AsyncWrite for LazyKiteStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let state = self.0.get_mut().expect("lazy kite stream mutex poisoned");
+        loop {
+            match state {
+                LazyStreamState::Ready(s) => return Pin::new(s).poll_write(cx, buf),
+                LazyStreamState::Failed(kind, msg) => {
+                    return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
+                }
+                LazyStreamState::Pending { ctx, .. } => {
+                    let dial_ctx = ctx.take().expect("lazy dial ctx present");
+                    let max_fit = dial_ctx.max_early_initial_len();
+                    let take = buf.len().min(max_fit);
+                    let initial = Bytes::copy_from_slice(&buf[..take]);
+                    let fut = Box::pin(dial_ctx.execute_dial(initial));
+                    *state = LazyStreamState::Dialing {
+                        fut,
+                        triggered_by_write: true,
+                    };
+                }
+                LazyStreamState::Dialing {
+                    fut,
+                    triggered_by_write,
+                } => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok((stream, early_written))) => {
+                        let by_write = *triggered_by_write;
+                        *state = LazyStreamState::Ready(stream);
+                        if by_write {
+                            return Poll::Ready(Ok(early_written));
+                        }
+                        // Was triggered by 50ms read fallback (empty OPEN): now write `buf` to Ready stream!
+                    }
+                    Poll::Ready(Err(e)) => {
+                        let kind = e.kind();
+                        let msg = e.to_string();
+                        *state = LazyStreamState::Failed(kind, msg);
+                    }
+                },
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let state = self.0.get_mut().expect("lazy kite stream mutex poisoned");
+        loop {
+            match state {
+                LazyStreamState::Ready(s) => return Pin::new(s).poll_flush(cx),
+                LazyStreamState::Failed(kind, msg) => {
+                    return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
+                }
+                LazyStreamState::Pending { ctx, .. } => {
+                    let dial_ctx = ctx.take().expect("lazy dial ctx present");
+                    let fut = Box::pin(dial_ctx.execute_dial(Bytes::new()));
+                    *state = LazyStreamState::Dialing {
+                        fut,
+                        triggered_by_write: false,
+                    };
+                }
+                LazyStreamState::Dialing { fut, .. } => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok((stream, _))) => {
+                        *state = LazyStreamState::Ready(stream);
+                    }
+                    Poll::Ready(Err(e)) => {
+                        let kind = e.kind();
+                        let msg = e.to_string();
+                        *state = LazyStreamState::Failed(kind, msg);
+                    }
+                },
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let state = self.0.get_mut().expect("lazy kite stream mutex poisoned");
+        loop {
+            match state {
+                LazyStreamState::Ready(s) => return Pin::new(s).poll_shutdown(cx),
+                LazyStreamState::Failed(_, _) => return Poll::Ready(Ok(())),
+                LazyStreamState::Pending { ctx, .. } => {
+                    let dial_ctx = ctx.take().expect("lazy dial ctx present");
+                    let fut = Box::pin(dial_ctx.execute_dial(Bytes::new()));
+                    *state = LazyStreamState::Dialing {
+                        fut,
+                        triggered_by_write: false,
+                    };
+                }
+                LazyStreamState::Dialing { fut, .. } => match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok((stream, _))) => {
+                        *state = LazyStreamState::Ready(stream);
+                    }
+                    Poll::Ready(Err(e)) => {
+                        let kind = e.kind();
+                        let msg = e.to_string();
+                        *state = LazyStreamState::Failed(kind, msg);
+                    }
+                },
+            }
+        }
+    }
+}
+
+impl ProxyStream for LazyKiteStream {}
+
+enum LazyUdpState {
+    Pending(Option<Box<LazyDialContext>>),
+    Dialing {
+        fut: LazyDialFuture,
+        queued_after_first: VecDeque<KiteUdpPacket>,
+    },
+    Ready(KiteUdpStream),
+    Failed(io::ErrorKind, String),
+}
+
+/// Kite v1.2 (`Version = 0x03`) lazy-dial UDP datagram adapter (C2 / P-2):
+/// packs the first arriving `UdpRecord` directly into the `EarlyEnvelope` for true 3-RTT DNS/UDP cold start!
+pub struct LazyKiteOutboundDatagram {
+    state: Mutex<LazyUdpState>,
+    local_src_addr: SocksAddr,
+    allow_udp_443: bool,
+    reverse_map: Mutex<FakeIpReverseMap>,
+    pub dropped_packets: AtomicU64,
+}
+
+impl LazyKiteOutboundDatagram {
+    fn new(
+        ctx: LazyDialContext,
+        local_src_addr: SocksAddr,
+        initial_dst: Option<SocksAddr>,
+        allow_udp_443: bool,
+    ) -> Self {
+        Self {
+            state: Mutex::new(LazyUdpState::Pending(Some(Box::new(ctx)))),
+            local_src_addr,
+            allow_udp_443,
+            reverse_map: Mutex::new(FakeIpReverseMap::new(initial_dst)),
+            dropped_packets: AtomicU64::new(0),
+        }
+    }
+
+    fn poll_advance_dial(&self, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        let mut guard = self.state.lock().unwrap();
+        match &mut *guard {
+            LazyUdpState::Ready(_) | LazyUdpState::Pending(_) => Poll::Ready(Ok(())),
+            LazyUdpState::Failed(kind, msg) => {
+                Poll::Ready(Err(io::Error::new(*kind, msg.clone())))
+            }
+            LazyUdpState::Dialing {
+                fut,
+                queued_after_first,
+            } => match fut.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok((stream, _))) => {
+                    let udp_stream = stream.into_udp();
+                    for pkt in queued_after_first.drain(..) {
+                        let _ = udp_stream.try_send_packet(&pkt);
+                    }
+                    *guard = LazyUdpState::Ready(udp_stream);
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(Err(e)) => {
+                    let kind = e.kind();
+                    let msg = e.to_string();
+                    *guard = LazyUdpState::Failed(kind, msg.clone());
+                    Poll::Ready(Err(io::Error::new(kind, msg)))
+                }
+            },
+        }
+    }
+}
+
+impl Stream for LazyKiteOutboundDatagram {
+    type Item = ClashUdpPacket;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let _ = self.poll_advance_dial(cx);
+        let mut guard = self.state.lock().unwrap();
+        match &mut *guard {
+            LazyUdpState::Pending(_) | LazyUdpState::Dialing { .. } => Poll::Pending,
+            LazyUdpState::Failed(_, _) => Poll::Ready(None),
+            LazyUdpState::Ready(udp_stream) => match udp_stream.poll_recv_packet(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(Some((pkt, _)))) => {
+                    let src_addr = self
+                        .reverse_map
+                        .lock()
+                        .unwrap()
+                        .restore_src_addr(&pkt.addr, pkt.port);
+                    Poll::Ready(Some(ClashUdpPacket::new(
+                        pkt.payload.to_vec(),
+                        src_addr,
+                        self.local_src_addr.clone(),
+                    )))
+                }
+                Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) => Poll::Ready(None),
+            },
+        }
+    }
+}
+
+impl Sink<ClashUdpPacket> for LazyKiteOutboundDatagram {
+    type Error = io::Error;
+
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let _ = self.poll_advance_dial(cx);
+        let guard = self.state.lock().unwrap();
+        if let LazyUdpState::Failed(kind, msg) = &*guard {
+            return Poll::Ready(Err(io::Error::new(*kind, msg.clone())));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn start_send(self: Pin<&mut Self>, item: ClashUdpPacket) -> Result<(), Self::Error> {
+        let port = item.dst_addr.port();
+        if port == 0 || (port == 443 && !self.allow_udp_443) {
+            self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let (target_addr, resolved_ip) = match &item.dst_addr {
+            SocksAddr::Ip(sa) => {
+                let ip = canonicalize_ip(sa.ip());
+                let ta = match ip {
+                    IpAddr::V4(v4) => TargetAddr::Ipv4(v4),
+                    IpAddr::V6(v6) => TargetAddr::Ipv6(v6),
+                };
+                (ta, Some(ip))
+            }
+            SocksAddr::Domain(host, _) => {
+                if let Ok(ip) = host.parse::<IpAddr>() {
+                    let ip = canonicalize_ip(ip);
+                    let ta = match ip {
+                        IpAddr::V4(v4) => TargetAddr::Ipv4(v4),
+                        IpAddr::V6(v6) => TargetAddr::Ipv6(v6),
+                    };
+                    (ta, Some(ip))
+                } else if validate_fqdn(host) {
+                    (TargetAddr::Fqdn(host.clone()), None)
+                } else {
+                    self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+        };
+        self.reverse_map
+            .lock()
+            .unwrap()
+            .record_outbound(&item.dst_addr, resolved_ip);
+
+        let kite_pkt = KiteUdpPacket {
+            addr: target_addr,
+            port,
+            payload: Bytes::from(item.data),
+        };
+
+        let mut guard = self.state.lock().unwrap();
+        match &mut *guard {
+            LazyUdpState::Pending(ctx_opt) => {
+                let encoded = match kite_pkt.encode_to_bytes() {
+                    Ok(b) => b,
+                    Err(_) => {
+                        self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                };
+                let dial_ctx = ctx_opt.take().expect("lazy udp dial ctx present");
+                let max_fit = dial_ctx.max_early_initial_len();
+                let (initial, queued_after_first) = if encoded.len() <= max_fit {
+                    (encoded, VecDeque::new())
+                } else {
+                    let mut q = VecDeque::new();
+                    q.push_back(kite_pkt);
+                    (Bytes::new(), q)
+                };
+                let fut = Box::pin(dial_ctx.execute_dial(initial));
+                *guard = LazyUdpState::Dialing {
+                    fut,
+                    queued_after_first,
+                };
+                Ok(())
+            }
+            LazyUdpState::Dialing {
+                queued_after_first, ..
+            } => {
+                if queued_after_first.len() >= 16 {
+                    queued_after_first.pop_front();
+                    self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                }
+                queued_after_first.push_back(kite_pkt);
+                Ok(())
+            }
+            LazyUdpState::Ready(udp_stream) => match udp_stream.try_send_packet(&kite_pkt) {
+                Ok(dropped) => {
+                    if dropped > 0 {
+                        self.dropped_packets
+                            .fetch_add(dropped as u64, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }
+                Err(TransportError::UdpCodec(_)) => {
+                    self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+                Err(e) => Err(sink_closed(io::ErrorKind::BrokenPipe, e.to_string())),
+            },
+            LazyUdpState::Failed(kind, msg) => Err(io::Error::new(*kind, msg.clone())),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.poll_advance_dial(cx)
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let mut guard = self.state.lock().unwrap();
+        if let LazyUdpState::Ready(udp_stream) = &mut *guard {
+            udp_stream.reset(kite_core::frame::ErrCode::Refused);
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 pub struct Handler {
@@ -826,7 +1663,7 @@ pub struct Handler {
     persisted_profile_ver: Arc<AtomicU32>,
     profile_persist_lock: Arc<Mutex<()>>,
     tls_config: Arc<rustls::ClientConfig>,
-    pool: KiteCarrierPool,
+    pool: Arc<KiteCarrierPool>,
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
 }
 
@@ -856,13 +1693,30 @@ impl Handler {
             .map(|p| load_persisted_profile_ver(p, &authority_norm))
             .unwrap_or(0);
 
+        let pool = Arc::new(KiteCarrierPool::new());
+        // v1.2 P1 #15 (K-4): Spawn lightweight background idle carrier reaper using Weak<KiteCarrierPool>
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak_pool = Arc::downgrade(&pool);
+            handle.spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let Some(p) = weak_pool.upgrade() else {
+                        break;
+                    };
+                    p.reap_idle();
+                }
+            });
+        }
+
         Ok(Self {
             opts,
             authority_norm,
             persisted_profile_ver: Arc::new(AtomicU32::new(initial_ver)),
             profile_persist_lock: Arc::new(Mutex::new(())),
             tls_config,
-            pool: KiteCarrierPool::new(),
+            pool,
             connector: Default::default(),
         })
     }
@@ -876,6 +1730,7 @@ impl Handler {
         };
         let mut known_tiers = HashMap::new();
         known_tiers.insert(1u16, baseline_tier_manifest_hash());
+        known_tiers.insert(2u16, v1_2_tier_manifest_hash());
 
         let persisted_ver = self.persisted_profile_ver.load(Ordering::Acquire);
         let ctx = ProfileVerifyContext {
@@ -999,9 +1854,46 @@ impl Handler {
     #[inline]
     fn protocol_version(&self) -> u8 {
         if self.opts.udp {
-            PROTOCOL_VERSION_V1_1
+            PROTOCOL_VERSION_V1_2
         } else {
             PROTOCOL_VERSION
+        }
+    }
+
+    fn build_lazy_dial_context(
+        &self,
+        sess: &Session,
+        resolver: ThreadSafeDNSResolver,
+        connector: Arc<dyn RemoteConnector>,
+        pool_key: Option<CarrierPoolKey>,
+        target_addr: TargetAddr,
+        target_port: u16,
+        is_udp: bool,
+    ) -> LazyDialContext {
+        let (profile_ctx, profile_cb) = self.build_profile_verify_context();
+        LazyDialContext {
+            server: self.opts.server.clone(),
+            port: self.opts.port,
+            sni: self.opts.sni.clone(),
+            authority: self.opts.authority.clone(),
+            key_epoch: self.opts.key_epoch,
+            server_public_key: self.opts.server_public_key,
+            user_id: self.opts.user_id,
+            user_secret: self.opts.user_secret.clone(),
+            shaping_enabled: self.opts.shaping_enabled,
+            client_fingerprint: self.opts.client_fingerprint,
+            tls_config: Arc::clone(&self.tls_config),
+            profile_ctx,
+            profile_cb,
+            pool: Arc::clone(&self.pool),
+            pool_key,
+            connector,
+            resolver,
+            iface: sess.iface.clone(),
+            so_mark: sess.so_mark,
+            target_addr,
+            target_port,
+            is_udp,
         }
     }
 
@@ -1012,6 +1904,7 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<KiteClientCarrier> {
+        self.pool.check_node_backoff()?;
         let raw_tcp: AnyStream = connector
             .connect_stream(
                 resolver,
@@ -1024,36 +1917,54 @@ impl Handler {
 
         let (profile_ctx, profile_cb) = self.build_profile_verify_context();
         let proto_ver = self.protocol_version();
-        let manifest = if proto_ver == PROTOCOL_VERSION_V1_1 {
-            TierManifest::v1_1_low_overhead()
+        let manifest = if proto_ver == PROTOCOL_VERSION_V1_2 {
+            TierManifest::v1_2_low_overhead()
         } else {
             TierManifest::baseline_v1()
         };
         let connect_opts = KiteConnectOptions {
             protocol_version: proto_ver,
-            one_step_auth: proto_ver == PROTOCOL_VERSION_V1_1,
+            one_step_auth: proto_ver == PROTOCOL_VERSION_V1_2,
             fingerprint: self.opts.client_fingerprint,
             on_profile_applied: profile_cb,
         };
-        KiteClientCarrier::connect_over_stream_with_options(
-            raw_tcp,
-            KiteClientConfig {
-                server_addr: format!("{}:{}", self.opts.server, self.opts.port),
-                server_name: self.opts.sni.clone(),
-                authority: self.opts.authority.clone(),
-                key_epoch: self.opts.key_epoch,
-                server_static_pub: self.opts.server_public_key,
-                user_id: self.opts.user_id,
-                user_secret: self.opts.user_secret.0,
-                tls_config: Arc::clone(&self.tls_config),
-                manifest,
-                shaping_enabled: self.opts.shaping_enabled,
-                profile_ctx,
-            },
-            connect_opts,
-        )
-        .await
-        .map_err(|e| io::Error::other(format!("kite carrier connect failed: {e}")))
+        let cfg = KiteClientConfig {
+            server_addr: format!("{}:{}", self.opts.server, self.opts.port),
+            server_name: self.opts.sni.clone(),
+            authority: self.opts.authority.clone(),
+            key_epoch: self.opts.key_epoch,
+            server_static_pub: self.opts.server_public_key,
+            user_id: self.opts.user_id,
+            user_secret: self.opts.user_secret.0,
+            tls_config: Arc::clone(&self.tls_config),
+            manifest,
+            shaping_enabled: self.opts.shaping_enabled,
+            profile_ctx,
+        };
+        let res = if proto_ver == PROTOCOL_VERSION_V1_2 {
+            let chaff_len = self.pool.sample_prewarm_chaff_len();
+            KiteClientCarrier::connect_over_stream_v3_with_intent(
+                raw_tcp,
+                cfg,
+                connect_opts,
+                None,
+                Some(chaff_len),
+            )
+            .await
+            .map(|(c, _)| c)
+        } else {
+            KiteClientCarrier::connect_over_stream_with_options(raw_tcp, cfg, connect_opts).await
+        };
+        match res {
+            Ok(c) => {
+                self.pool.record_dial_success();
+                Ok(c)
+            }
+            Err(e) => {
+                self.pool.record_dial_failure();
+                Err(io::Error::other(format!("kite carrier connect failed: {e}")))
+            }
+        }
     }
 
     /// Dial one fresh unpooled physical Kite carrier under `CARRIER_CONNECT_TIMEOUT` (15s).
@@ -1141,15 +2052,58 @@ impl OutboundHandler for Handler {
         if let Some(dialer) = dialer.as_ref() {
             debug!("{:?} is connecting via {:?}", self, dialer);
         }
-        self.connect_stream_with_connector(
-            sess,
-            resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
-        )
-        .await
+        let conn_arc: Arc<dyn RemoteConnector> = dialer
+            .clone()
+            .unwrap_or_else(|| GLOBAL_DIRECT_CONNECTOR.clone());
+        drop(dialer);
+
+        // C2 (§5.1): In Kite v1.2 (0x03) mode, when no warm pooled carrier exists, return
+        // `LazyKiteStream` immediately so the first write (or 50ms fallback) seals `STREAM_OPEN`
+        // into `EarlyEnvelope` for true 3-RTT cold start!
+        if self.protocol_version() == PROTOCOL_VERSION_V1_2 {
+            let (target_addr, target_port) = Self::resolve_target_addr(sess, &resolver).await?;
+            let pool_key =
+                CarrierPoolKey::from_session(sess, conn_arc.as_ref(), PROTOCOL_VERSION_V1_2);
+            if let Some(ref key) = pool_key {
+                if let Some((entry, reservation)) = self
+                    .pool
+                    .try_acquire_slot(key, DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER)
+                {
+                    if let Ok(s) = entry
+                        .carrier
+                        .open_stream_with_reservation(
+                            reservation,
+                            target_addr.clone(),
+                            target_port,
+                            Bytes::new(),
+                        )
+                        .await
+                    {
+                        let boxed: AnyStream = Box::new(SyncKiteStream::new(s));
+                        let chained = InstrumentedStreamWrapper::new(boxed);
+                        chained.append_to_chain(self.name()).await;
+                        return Ok(Box::new(chained));
+                    }
+                    self.pool.invalidate_if_gen(key, entry.generation);
+                }
+            }
+            let lazy_ctx = self.build_lazy_dial_context(
+                sess,
+                resolver,
+                conn_arc,
+                pool_key,
+                target_addr,
+                target_port,
+                false,
+            );
+            let boxed: AnyStream = Box::new(LazyKiteStream::new(lazy_ctx));
+            let chained = InstrumentedStreamWrapper::new(boxed);
+            chained.append_to_chain(self.name()).await;
+            return Ok(Box::new(chained));
+        }
+
+        self.connect_stream_with_connector(sess, resolver, conn_arc.as_ref())
+            .await
     }
 
     async fn connect_datagram(
@@ -1158,15 +2112,74 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<BoxedInstrumentedDatagram> {
         let dialer = self.connector.read().await;
-        self.connect_datagram_with_connector(
-            sess,
-            resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
-        )
-        .await
+        let conn_arc: Arc<dyn RemoteConnector> = dialer
+            .clone()
+            .unwrap_or_else(|| GLOBAL_DIRECT_CONNECTOR.clone());
+        drop(dialer);
+
+        // C2 (P-2): In Kite v1.2 (0x03) mode, when no warm carrier exists, return
+        // `LazyKiteOutboundDatagram` so the first UDP packet (e.g. DNS query) rides inside `EarlyEnvelope` in 3 RTT!
+        if self.opts.udp {
+            let (target_addr, target_port) = Self::resolve_target_addr(sess, &resolver).await?;
+            if target_port == 443 && !self.opts.allow_udp_443 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "kite v1.2 rejects UDP/443 (QUIC) by default; set allow-udp-443: true to enable",
+                ));
+            }
+            let pool_key =
+                CarrierPoolKey::from_session(sess, conn_arc.as_ref(), PROTOCOL_VERSION_V1_2);
+            if let Some(ref key) = pool_key {
+                if let Some((entry, reservation)) = self.pool.try_acquire_udp_slot(
+                    key,
+                    DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
+                    MAX_ACTIVE_UDP_STREAMS_PER_CARRIER,
+                ) {
+                    if let Ok(kite_udp) = entry
+                        .carrier
+                        .open_udp_stream_with_reservation(
+                            reservation,
+                            target_addr.clone(),
+                            target_port,
+                            Bytes::new(),
+                        )
+                        .await
+                    {
+                        let dgram: AnyOutboundDatagram = Box::new(KiteOutboundDatagram::new(
+                            kite_udp,
+                            SocksAddr::Ip(sess.source),
+                            Some(sess.destination.clone()),
+                            self.opts.allow_udp_443,
+                        ));
+                        let wrapped = InstrumentedDatagramWrapper::new(dgram);
+                        wrapped.append_to_chain(self.name()).await;
+                        return Ok(Box::new(wrapped));
+                    }
+                    self.pool.invalidate_if_gen(key, entry.generation);
+                }
+            }
+            let lazy_ctx = self.build_lazy_dial_context(
+                sess,
+                resolver,
+                conn_arc,
+                pool_key,
+                target_addr,
+                target_port,
+                true,
+            );
+            let dgram: AnyOutboundDatagram = Box::new(LazyKiteOutboundDatagram::new(
+                lazy_ctx,
+                SocksAddr::Ip(sess.source),
+                Some(sess.destination.clone()),
+                self.opts.allow_udp_443,
+            ));
+            let wrapped = InstrumentedDatagramWrapper::new(dgram);
+            wrapped.append_to_chain(self.name()).await;
+            return Ok(Box::new(wrapped));
+        }
+
+        self.connect_datagram_with_connector(sess, resolver, conn_arc.as_ref())
+            .await
     }
 
     async fn connect_datagram_with_connector(
@@ -1834,9 +2847,10 @@ mod tests {
         })
         .unwrap();
         assert!(h_v2.support_udp().await);
-        assert_eq!(h_v2.protocol_version(), PROTOCOL_VERSION_V1_1);
+        assert_eq!(h_v2.protocol_version(), PROTOCOL_VERSION_V1_2);
 
-        // 3. P1-1 Fake-IP multi-target reverse map restores logical domain on IPv4/IPv6 replies
+        // 3. P1-1 & v1.2 P0 #3: Fake-IP multi-target reverse map restores unique domain on port,
+        //    AND marks port Ambiguous when two distinct domains share the same port (zero cross-talk)!
         let mut rmap = FakeIpReverseMap::new(Some(SocksAddr::Domain("dns.google".to_string(), 53)));
         rmap.record_outbound(
             &SocksAddr::Domain("stun.example.com".to_string(), 3478),
@@ -1850,5 +2864,39 @@ mod tests {
             rmap.restore_src_addr(&TargetAddr::Ipv4(std::net::Ipv4Addr::new(93, 184, 216, 34)), 3478),
             SocksAddr::Domain("stun.example.com".to_string(), 3478)
         );
+        // Second distinct domain on port 53 -> port 53 becomes Ambiguous, never misattributes to domain B!
+        rmap.record_outbound(
+            &SocksAddr::Domain("one.one.one.one".to_string(), 53),
+            None,
+        );
+        assert_eq!(
+            rmap.restore_src_addr(&TargetAddr::Ipv4(std::net::Ipv4Addr::new(8, 8, 8, 8)), 53),
+            SocksAddr::Ip(SocketAddr::new(
+                IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)),
+                53
+            ))
+        );
+        // Bounded LRU <= 256
+        for i in 0..300u32 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8));
+            rmap.record_outbound(&SocksAddr::Ip(SocketAddr::new(ip, 5000)), Some(ip));
+        }
+        assert!(rmap.by_ip_port.len() <= FAKE_IP_REVERSE_CAP);
+
+        // 4. §5.4 NodeFailureBackoff: 3 consecutive failures trigger exponential backoff 1s -> 2s -> 4s
+        let mut bo = NodeFailureBackoff::new();
+        assert!(bo.check_backoff().is_none());
+        bo.record_failure();
+        assert!(bo.check_backoff().is_none());
+        bo.record_failure();
+        assert!(bo.check_backoff().is_none());
+        bo.record_failure();
+        let d1 = bo.check_backoff().expect("3rd failure must arm 1s backoff");
+        assert!(d1 <= Duration::from_secs(1));
+        bo.record_failure();
+        let d2 = bo.check_backoff().expect("4th failure must arm 2s backoff");
+        assert!(d2 > Duration::from_secs(1) && d2 <= Duration::from_secs(2));
+        bo.record_success();
+        assert!(bo.check_backoff().is_none());
     }
 }

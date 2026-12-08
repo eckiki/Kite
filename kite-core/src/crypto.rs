@@ -2,9 +2,11 @@
 //! 121-byte canonical `200 OK` JSON, Pure Ed25519 `PROFILE_PUSH`, and TLS 1.3 Exporter.
 
 use crate::{
-    AUTH_RESPONSE_JSON_LEN, AUTH_TOKEN_B64_LEN, INFO_AUTH_KEY, INFO_LOC_KEY, INFO_LOC_NONCE,
-    INFO_SRV_MAC, PREFIX_PROFILE_V1, PREFIX_SRV_ACK, PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1,
-    RAW_TOKEN_LEN, SESSION_TOKEN_B64_LEN, SESSION_TOKEN_RAW_LEN, TIMESTAMP_WINDOW_SECS,
+    AUTH_RESPONSE_JSON_LEN, AUTH_TOKEN_B64_LEN, EARLY_ENVELOPE_MAX, EARLY_ENVELOPE_MIN,
+    EARLY_LEN_MAX, EARLY_LEN_MIN, EARLY_PLAINTEXT_MAX, EARLY_PLAINTEXT_MIN, INFO_AUTH_KEY,
+    INFO_EARLY_ACK, INFO_EARLY_KEY, INFO_EARLY_NONCE, INFO_LOC_KEY, INFO_LOC_NONCE, INFO_SRV_MAC,
+    PREFIX_PROFILE_V1, PREFIX_SRV_ACK, PROTOCOL_VERSION, PROTOCOL_VERSION_V1_2, RAW_TOKEN_LEN,
+    SESSION_TOKEN_B64_LEN, SESSION_TOKEN_RAW_LEN, TIMESTAMP_WINDOW_SECS,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -42,7 +44,7 @@ pub enum CryptoError {
     NonZeroFlags(u8),
     #[error("non-zero pad len (P=0 required): {0}")]
     InvalidPadLen(u8),
-    #[error("timestamp outside ±120s window")]
+    #[error("timestamp outside Â±120s window")]
     TimestampOutOfWindow,
     #[error("invalid server_mac")]
     InvalidServerMac,
@@ -166,7 +168,7 @@ pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], len: usize) -> Vec<u8> {
     out
 }
 
-/// RFC 8446 §7.1 `HKDF-Expand-Label` with SHA-256.
+/// RFC 8446 Â§7.1 `HKDF-Expand-Label` with SHA-256.
 pub fn hkdf_expand_label_sha256(secret: &[u8; 32], label: &[u8], context: &[u8], len: usize) -> Vec<u8> {
     let mut full_label = Vec::with_capacity(6 + label.len());
     full_label.extend_from_slice(b"tls13 ");
@@ -181,7 +183,7 @@ pub fn hkdf_expand_label_sha256(secret: &[u8; 32], label: &[u8], context: &[u8],
     hkdf_expand(secret, &hkdf_label, len)
 }
 
-/// RFC 8446 §7.5 `TLS-Exporter(label, context, key_length)` using SHA-256.
+/// RFC 8446 Â§7.5 `TLS-Exporter(label, context, key_length)` using SHA-256.
 pub fn tls13_exporter_sha256(
     exporter_master_secret: &[u8; 32],
     label: &[u8],
@@ -256,7 +258,7 @@ pub fn build_aad_common(
     out
 }
 
-/// Explicit constant-time X25519 scalar multiplication rejecting all-zero shared secrets (RFC 7748 §6.1).
+/// Explicit constant-time X25519 scalar multiplication rejecting all-zero shared secrets (RFC 7748 Â§6.1).
 pub fn x25519_checked(priv_bytes: &[u8; 32], peer_pub_bytes: &[u8; 32]) -> Result<SecretBytes32, CryptoError> {
     let secret = X25519StaticSecret::from(*priv_bytes);
     let peer_pub = X25519PublicKey::from(*peer_pub_bytes);
@@ -334,7 +336,7 @@ pub fn seal_auth_token_deterministic_with_options(
     tls_binding: &[u8; 32],
     protocol_version: u8,
 ) -> Result<SealedAuth, CryptoError> {
-    if protocol_version != PROTOCOL_VERSION && protocol_version != PROTOCOL_VERSION_V1_1 {
+    if protocol_version != PROTOCOL_VERSION && protocol_version != PROTOCOL_VERSION_V1_2 {
         return Err(CryptoError::UnsupportedVersion(protocol_version));
     }
     let ek_pub = x25519_public_from_secret(ek_priv_bytes);
@@ -510,7 +512,7 @@ pub struct OpenedAuth {
     pub aad_common: Vec<u8>,
 }
 
-/// Matched constant-work Step 1 KEM + 2× HKDF-Expand + ChaCha20-Poly1305 AEAD decrypt (`GET`).
+/// Matched constant-work Step 1 KEM + 2Ã— HKDF-Expand + ChaCha20-Poly1305 AEAD decrypt (`GET`).
 pub fn run_matched_dummy_step1_kem(
     raw_92: &[u8],
     authority_norm: &str,
@@ -520,7 +522,7 @@ pub fn run_matched_dummy_step1_kem(
     run_matched_dummy_step1_kem_with_method("GET", raw_92, authority_norm, path_raw, tls_binding);
 }
 
-/// Matched constant-work Step 1 KEM + 2× HKDF-Expand + ChaCha20-Poly1305 AEAD decrypt for any HTTP method.
+/// Matched constant-work Step 1 KEM + 2Ã— HKDF-Expand + ChaCha20-Poly1305 AEAD decrypt for any HTTP method.
 pub fn run_matched_dummy_step1_kem_with_method(
     method: &str,
     raw_92: &[u8],
@@ -635,7 +637,7 @@ where
     let mut srv_priv = match lookup_server_priv(key_epoch) {
         Some(k) => k,
         None => {
-            // P1-e / F5: Execute the exact same full Step 1 KEM + 2× HKDF-Expand + AEAD work
+            // P1-e / F5: Execute the exact same full Step 1 KEM + 2Ã— HKDF-Expand + AEAD work
             // as T7-OFF and known-epoch AEAD failures.
             run_matched_dummy_step1_kem_with_method(
                 method,
@@ -732,10 +734,11 @@ where
         return Err(CryptoError::InvalidLength);
     }
     let version = pt[0];
+    // D4 Version Matrix: GET accepts ONLY 0x01; POST accepts ONLY 0x03 (0x02 explicitly rejected).
     let version_ok = if method == "POST" {
-        version == PROTOCOL_VERSION_V1_1
+        version == PROTOCOL_VERSION_V1_2
     } else {
-        version == PROTOCOL_VERSION || version == PROTOCOL_VERSION_V1_1
+        version == PROTOCOL_VERSION
     };
     if !version_ok {
         return Err(CryptoError::UnsupportedVersion(version));
@@ -899,6 +902,525 @@ pub fn decode_auth_response_json(body: &[u8]) -> Result<(SessionToken, String), 
         return Err(CryptoError::InvalidAuthResponseJson);
     }
     Ok((token, sig_str.to_string()))
+}
+
+/// Zeroizing derived keys for Kite v1.2 (`Version = 0x03`) 3-RTT EarlyEnvelope (Â§3.2).
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct EarlyKeys {
+    pub k_early: SecretBytes32,
+    pub nonce_early: [u8; 12],
+    pub k_ack: SecretBytes32,
+}
+
+impl std::fmt::Debug for EarlyKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EarlyKeys(<redacted>)")
+    }
+}
+
+/// Derive `(K_early, Nonce_early, K_ack)` from joint `IKM = kem_ss || UserSecret` (Â§3.2, C3).
+pub fn derive_early_keys(
+    tls_binding: &[u8; 32],
+    ek_pub: &[u8; 32],
+    user_id: &[u8; 8],
+    kem_ss: &[u8; 32],
+    user_secret: &[u8; 32],
+    key_epoch: u8,
+) -> EarlyKeys {
+    let mut salt_early = Vec::with_capacity(72);
+    salt_early.extend_from_slice(tls_binding);
+    salt_early.extend_from_slice(ek_pub);
+    salt_early.extend_from_slice(user_id);
+
+    let mut ikm_early = Zeroizing::new([0u8; 64]);
+    ikm_early[0..32].copy_from_slice(kem_ss);
+    ikm_early[32..64].copy_from_slice(user_secret);
+
+    let prk_early = Zeroizing::new(hkdf_extract(&salt_early, &*ikm_early));
+
+    let mut info_key = Vec::with_capacity(INFO_EARLY_KEY.len() + 1);
+    info_key.extend_from_slice(INFO_EARLY_KEY);
+    info_key.push(key_epoch);
+    let k_early_v = Zeroizing::new(hkdf_expand(&prk_early, &info_key, 32));
+    let mut k_early = [0u8; 32];
+    k_early.copy_from_slice(&k_early_v);
+
+    let mut info_nonce = Vec::with_capacity(INFO_EARLY_NONCE.len() + 1);
+    info_nonce.extend_from_slice(INFO_EARLY_NONCE);
+    info_nonce.push(key_epoch);
+    let nonce_v = Zeroizing::new(hkdf_expand(&prk_early, &info_nonce, 12));
+    let mut nonce_early = [0u8; 12];
+    nonce_early.copy_from_slice(&nonce_v);
+
+    let mut info_ack = Vec::with_capacity(INFO_EARLY_ACK.len() + 1);
+    info_ack.extend_from_slice(INFO_EARLY_ACK);
+    info_ack.push(key_epoch);
+    let k_ack_v = Zeroizing::new(hkdf_expand(&prk_early, &info_ack, 32));
+    let mut k_ack = [0u8; 32];
+    k_ack.copy_from_slice(&k_ack_v);
+
+    EarlyKeys {
+        k_early: SecretBytes32(k_early),
+        nonce_early,
+        k_ack: SecretBytes32(k_ack),
+    }
+}
+
+/// Output of one-shot client-side Kite v1.2 (`Version = 0x03`) EarlyEnvelope sealing (D3).
+/// Intentionally does NOT retain `K_early` or `Nonce_early` so key+nonce reuse is impossible by type.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct SealedEarlyV3 {
+    #[zeroize(skip)]
+    pub raw_token: [u8; RAW_TOKEN_LEN],
+    #[zeroize(skip)]
+    pub auth_token_123: String,
+    #[zeroize(skip)]
+    pub early_envelope: Vec<u8>,
+    #[zeroize(skip)]
+    pub early_envelope_sha256: [u8; 32],
+    pub k_ack: SecretBytes32,
+    #[zeroize(skip)]
+    pub aad_common: Vec<u8>,
+}
+
+/// Deterministic Kite v1.2 (`Version = 0x03`) AuthToken + EarlyEnvelope sealing for Appendix A-v1.2 KATs ONLY.
+/// Production code MUST call [`seal_early_once`].
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn seal_early_v3_deterministic(
+    key_epoch: u8,
+    server_static_pub: &[u8; 32],
+    ek_priv_bytes: &[u8; 32],
+    user_id: &[u8; 8],
+    user_secret: &[u8; 32],
+    nonce_auth: &[u8; 12],
+    timestamp: u32,
+    authority_norm: &str,
+    path_raw: &str,
+    tls_binding: &[u8; 32],
+    early_plaintext: &[u8],
+) -> Result<SealedEarlyV3, CryptoError> {
+    if !(EARLY_PLAINTEXT_MIN..=EARLY_PLAINTEXT_MAX).contains(&early_plaintext.len()) {
+        return Err(CryptoError::InvalidLength);
+    }
+
+    let ek_pub = x25519_public_from_secret(ek_priv_bytes);
+    let kem_ss = x25519_checked(ek_priv_bytes, server_static_pub)?;
+    let aad_common = build_aad_common("POST", authority_norm, path_raw, tls_binding);
+
+    // Step 1: KEM User Locator
+    let mut salt_loc = Vec::with_capacity(64);
+    salt_loc.extend_from_slice(tls_binding);
+    salt_loc.extend_from_slice(&ek_pub);
+    let prk_loc = Zeroizing::new(hkdf_extract(&salt_loc, &kem_ss.0));
+
+    let mut info_loc_key = Vec::with_capacity(INFO_LOC_KEY.len() + 1);
+    info_loc_key.extend_from_slice(INFO_LOC_KEY);
+    info_loc_key.push(key_epoch);
+    let k_loc_v = Zeroizing::new(hkdf_expand(&prk_loc, &info_loc_key, 32));
+
+    let mut info_loc_nonce = Vec::with_capacity(INFO_LOC_NONCE.len() + 1);
+    info_loc_nonce.extend_from_slice(INFO_LOC_NONCE);
+    info_loc_nonce.push(key_epoch);
+    let nonce_loc_v = Zeroizing::new(hkdf_expand(&prk_loc, &info_loc_nonce, 12));
+
+    let mut aad_loc = Vec::with_capacity(aad_common.len() + 1);
+    aad_loc.extend_from_slice(&aad_common);
+    aad_loc.push(key_epoch);
+
+    let cipher_loc = ChaCha20Poly1305::new(Key::from_slice(&k_loc_v));
+    let enc_user_id = cipher_loc
+        .encrypt(
+            Nonce::from_slice(&nonce_loc_v),
+            Payload {
+                msg: user_id,
+                aad: &aad_loc,
+            },
+        )
+        .map_err(|_| CryptoError::AeadFailed)?;
+
+    // Step 2: User Auth Envelope (Version = 0x03)
+    let mut salt_auth = Vec::with_capacity(72);
+    salt_auth.extend_from_slice(tls_binding);
+    salt_auth.extend_from_slice(&ek_pub);
+    salt_auth.extend_from_slice(user_id);
+    let prk_auth = Zeroizing::new(hkdf_extract(&salt_auth, user_secret));
+
+    let mut info_auth_key = Vec::with_capacity(INFO_AUTH_KEY.len() + 1);
+    info_auth_key.extend_from_slice(INFO_AUTH_KEY);
+    info_auth_key.push(key_epoch);
+    let k_auth_v = Zeroizing::new(hkdf_expand(&prk_auth, &info_auth_key, 32));
+
+    let mut plaintext = [0u8; 7];
+    plaintext[0] = PROTOCOL_VERSION_V1_2;
+    plaintext[1] = 0x00;
+    plaintext[2..6].copy_from_slice(&timestamp.to_be_bytes());
+    plaintext[6] = 0x00;
+
+    let mut aad_auth = Vec::with_capacity(aad_common.len() + 1 + enc_user_id.len());
+    aad_auth.extend_from_slice(&aad_common);
+    aad_auth.push(key_epoch);
+    aad_auth.extend_from_slice(&enc_user_id);
+
+    let cipher_auth = ChaCha20Poly1305::new(Key::from_slice(&k_auth_v));
+    let auth_body = cipher_auth
+        .encrypt(
+            Nonce::from_slice(nonce_auth),
+            Payload {
+                msg: &plaintext,
+                aad: &aad_auth,
+            },
+        )
+        .map_err(|_| CryptoError::AeadFailed)?;
+
+    let mut raw_token = [0u8; RAW_TOKEN_LEN];
+    raw_token[0] = key_epoch;
+    raw_token[1..33].copy_from_slice(&ek_pub);
+    raw_token[33..57].copy_from_slice(&enc_user_id);
+    raw_token[57..69].copy_from_slice(nonce_auth);
+    raw_token[69..92].copy_from_slice(&auth_body);
+    let auth_token_123 = URL_SAFE_NO_PAD.encode(raw_token);
+    debug_assert_eq!(auth_token_123.len(), AUTH_TOKEN_B64_LEN);
+
+    // Step 3: Joint KEM + UserSecret EarlyKeys & single-shot EarlyEnvelope AEAD (Â§3.2-3.3)
+    let early_keys = derive_early_keys(
+        tls_binding,
+        &ek_pub,
+        user_id,
+        &kem_ss.0,
+        user_secret,
+        key_epoch,
+    );
+    let mut aad_early = Vec::with_capacity(aad_common.len() + RAW_TOKEN_LEN);
+    aad_early.extend_from_slice(&aad_common);
+    aad_early.extend_from_slice(&raw_token);
+
+    let cipher_early = ChaCha20Poly1305::new(Key::from_slice(&early_keys.k_early.0));
+    let early_ct = cipher_early
+        .encrypt(
+            Nonce::from_slice(&early_keys.nonce_early),
+            Payload {
+                msg: early_plaintext,
+                aad: &aad_early,
+            },
+        )
+        .map_err(|_| CryptoError::AeadFailed)?;
+
+    let early_len = early_ct.len();
+    debug_assert!((EARLY_LEN_MIN..=EARLY_LEN_MAX).contains(&early_len));
+    let mut early_envelope = Vec::with_capacity(2 + early_len);
+    early_envelope.extend_from_slice(&(early_len as u16).to_be_bytes());
+    early_envelope.extend_from_slice(&early_ct);
+    debug_assert!((EARLY_ENVELOPE_MIN..=EARLY_ENVELOPE_MAX).contains(&early_envelope.len()));
+
+    let early_envelope_sha256: [u8; 32] = Sha256::digest(&early_envelope).into();
+    let k_ack = SecretBytes32(early_keys.k_ack.0);
+    // `early_keys` drops here, zeroizing `k_early`, `nonce_early`, and its copy of `k_ack`.
+
+    Ok(SealedEarlyV3 {
+        raw_token,
+        auth_token_123,
+        early_envelope,
+        early_envelope_sha256,
+        k_ack,
+        aad_common,
+    })
+}
+
+/// Production one-shot client sealing for Kite v1.2 (`Version = 0x03`, `POST /v1/sync/channel`, D3).
+/// Generates fresh CSPRNG `ek_priv` and `nonce_auth`, seals AuthToken + EarlyEnvelope once,
+/// and zeroizes all ephemeral keys immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_early_once(
+    key_epoch: u8,
+    server_static_pub: &[u8; 32],
+    user_id: &[u8; 8],
+    user_secret: &[u8; 32],
+    timestamp: u32,
+    authority_norm: &str,
+    path_raw: &str,
+    tls_binding: &[u8; 32],
+    early_plaintext: &[u8],
+) -> Result<SealedEarlyV3, CryptoError> {
+    let mut ek_priv = Zeroizing::new([0u8; 32]);
+    let mut nonce_auth = Zeroizing::new([0u8; 12]);
+    OsRng.fill_bytes(&mut *ek_priv);
+    OsRng.fill_bytes(&mut *nonce_auth);
+    seal_early_v3_deterministic(
+        key_epoch,
+        server_static_pub,
+        &ek_priv,
+        user_id,
+        user_secret,
+        &nonce_auth,
+        timestamp,
+        authority_norm,
+        path_raw,
+        tls_binding,
+        early_plaintext,
+    )
+}
+
+/// Verified server-side Kite v1.2 (`Version = 0x03`) `POST` header auth outcome.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct OpenedAuthV3 {
+    #[zeroize(skip)]
+    pub version: u8,
+    #[zeroize(skip)]
+    pub user_id: [u8; 8],
+    #[zeroize(skip)]
+    pub key_epoch: u8,
+    #[zeroize(skip)]
+    pub timestamp: u32,
+    #[zeroize(skip)]
+    pub raw_token: [u8; RAW_TOKEN_LEN],
+    #[zeroize(skip)]
+    pub aad_common: Vec<u8>,
+    pub early_keys: EarlyKeys,
+}
+
+/// Server-side Kite v1.2 (`Version = 0x03`) `POST /v1/sync/channel` header auth verification.
+/// Enforces D4 (`Version == 0x03` ONLY; `0x01`/`0x02`/other return `UnsupportedVersion`).
+#[allow(clippy::too_many_arguments)]
+pub fn open_auth_header_v3<FKey, FUser>(
+    token_123: &str,
+    authority_norm: &str,
+    path_raw: &str,
+    tls_binding: &[u8; 32],
+    now_unix: u64,
+    lookup_server_priv: FKey,
+    lookup_user_secret: FUser,
+) -> Result<OpenedAuthV3, CryptoError>
+where
+    FKey: Fn(u8) -> Option<[u8; 32]>,
+    FUser: Fn(&[u8; 8]) -> Option<[u8; 32]>,
+{
+    if token_123.len() != AUTH_TOKEN_B64_LEN {
+        return Err(CryptoError::InvalidLength);
+    }
+    let raw = decode_strict_b64url(token_123)?;
+    if raw.len() != RAW_TOKEN_LEN {
+        return Err(CryptoError::InvalidLength);
+    }
+    let mut raw_token = [0u8; RAW_TOKEN_LEN];
+    raw_token.copy_from_slice(&raw);
+
+    let key_epoch = raw_token[0];
+    let mut ek_pub = [0u8; 32];
+    ek_pub.copy_from_slice(&raw_token[1..33]);
+    let enc_user_id = &raw_token[33..57];
+    let nonce_auth = &raw_token[57..69];
+    let auth_body = &raw_token[69..92];
+
+    let mut srv_priv = match lookup_server_priv(key_epoch) {
+        Some(k) => k,
+        None => {
+            run_matched_dummy_step1_kem_with_method(
+                "POST",
+                &raw_token,
+                authority_norm,
+                path_raw,
+                tls_binding,
+            );
+            return Err(CryptoError::UnknownKeyEpoch);
+        }
+    };
+    let kem_ss = x25519_checked(&srv_priv, &ek_pub);
+    srv_priv.zeroize();
+    let kem_ss = kem_ss?;
+
+    let aad_common = build_aad_common("POST", authority_norm, path_raw, tls_binding);
+
+    // Step 1: KEM User Locator
+    let mut salt_loc = Vec::with_capacity(64);
+    salt_loc.extend_from_slice(tls_binding);
+    salt_loc.extend_from_slice(&ek_pub);
+    let prk_loc = Zeroizing::new(hkdf_extract(&salt_loc, &kem_ss.0));
+
+    let mut info_loc_key = Vec::with_capacity(INFO_LOC_KEY.len() + 1);
+    info_loc_key.extend_from_slice(INFO_LOC_KEY);
+    info_loc_key.push(key_epoch);
+    let k_loc_v = Zeroizing::new(hkdf_expand(&prk_loc, &info_loc_key, 32));
+
+    let mut info_loc_nonce = Vec::with_capacity(INFO_LOC_NONCE.len() + 1);
+    info_loc_nonce.extend_from_slice(INFO_LOC_NONCE);
+    info_loc_nonce.push(key_epoch);
+    let nonce_loc_v = Zeroizing::new(hkdf_expand(&prk_loc, &info_loc_nonce, 12));
+
+    let mut aad_loc = Vec::with_capacity(aad_common.len() + 1);
+    aad_loc.extend_from_slice(&aad_common);
+    aad_loc.push(key_epoch);
+
+    let cipher_loc = ChaCha20Poly1305::new(Key::from_slice(&k_loc_v));
+    let uid_vec = cipher_loc
+        .decrypt(
+            Nonce::from_slice(&nonce_loc_v),
+            Payload {
+                msg: enc_user_id,
+                aad: &aad_loc,
+            },
+        )
+        .map_err(|_| CryptoError::AeadFailed)?;
+    if uid_vec.len() != 8 {
+        return Err(CryptoError::InvalidLength);
+    }
+    let mut user_id = [0u8; 8];
+    user_id.copy_from_slice(&uid_vec);
+
+    // Step 2: User Auth Envelope
+    let user_secret = Zeroizing::new(lookup_user_secret(&user_id).ok_or(CryptoError::UnknownUser)?);
+    let mut salt_auth = Vec::with_capacity(72);
+    salt_auth.extend_from_slice(tls_binding);
+    salt_auth.extend_from_slice(&ek_pub);
+    salt_auth.extend_from_slice(&user_id);
+    let prk_auth = Zeroizing::new(hkdf_extract(&salt_auth, &*user_secret));
+
+    let mut info_auth_key = Vec::with_capacity(INFO_AUTH_KEY.len() + 1);
+    info_auth_key.extend_from_slice(INFO_AUTH_KEY);
+    info_auth_key.push(key_epoch);
+    let k_auth_v = Zeroizing::new(hkdf_expand(&prk_auth, &info_auth_key, 32));
+
+    let mut aad_auth = Vec::with_capacity(aad_common.len() + 1 + enc_user_id.len());
+    aad_auth.extend_from_slice(&aad_common);
+    aad_auth.push(key_epoch);
+    aad_auth.extend_from_slice(enc_user_id);
+
+    let cipher_auth = ChaCha20Poly1305::new(Key::from_slice(&k_auth_v));
+    let pt = Zeroizing::new(
+        cipher_auth
+            .decrypt(
+                Nonce::from_slice(nonce_auth),
+                Payload {
+                    msg: auth_body,
+                    aad: &aad_auth,
+                },
+            )
+            .map_err(|_| CryptoError::AeadFailed)?,
+    );
+
+    if pt.len() != 7 {
+        return Err(CryptoError::InvalidLength);
+    }
+    let version = pt[0];
+    if version != PROTOCOL_VERSION_V1_2 {
+        return Err(CryptoError::UnsupportedVersion(version));
+    }
+    if pt[1] != 0x00 {
+        return Err(CryptoError::NonZeroFlags(pt[1]));
+    }
+    if pt[6] != 0x00 {
+        return Err(CryptoError::InvalidPadLen(pt[6]));
+    }
+    let timestamp = u32::from_be_bytes([pt[2], pt[3], pt[4], pt[5]]);
+    let diff = now_unix.abs_diff(timestamp as u64);
+    if diff > TIMESTAMP_WINDOW_SECS {
+        return Err(CryptoError::TimestampOutOfWindow);
+    }
+
+    let early_keys = derive_early_keys(
+        tls_binding,
+        &ek_pub,
+        &user_id,
+        &kem_ss.0,
+        &user_secret,
+        key_epoch,
+    );
+
+    Ok(OpenedAuthV3 {
+        version,
+        user_id,
+        key_epoch,
+        timestamp,
+        raw_token,
+        aad_common,
+        early_keys,
+    })
+}
+
+/// Server-side decryption of `EarlyEnvelope = EarlyLen(2B BE) || EarlyCiphertext` (Â§2.2, Â§3.3).
+pub fn open_early_envelope_v3(
+    auth: &OpenedAuthV3,
+    early_envelope: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    if !(EARLY_ENVELOPE_MIN..=EARLY_ENVELOPE_MAX).contains(&early_envelope.len()) {
+        return Err(CryptoError::InvalidLength);
+    }
+    let early_len = u16::from_be_bytes([early_envelope[0], early_envelope[1]]) as usize;
+    if !(EARLY_LEN_MIN..=EARLY_LEN_MAX).contains(&early_len) || early_envelope.len() != 2 + early_len
+    {
+        return Err(CryptoError::InvalidLength);
+    }
+    let mut aad_early = Vec::with_capacity(auth.aad_common.len() + RAW_TOKEN_LEN);
+    aad_early.extend_from_slice(&auth.aad_common);
+    aad_early.extend_from_slice(&auth.raw_token);
+
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&auth.early_keys.k_early.0));
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(&auth.early_keys.nonce_early),
+                Payload {
+                    msg: &early_envelope[2..],
+                    aad: &aad_early,
+                },
+            )
+            .map_err(|_| CryptoError::AeadFailed)?,
+    );
+    if !(EARLY_PLAINTEXT_MIN..=EARLY_PLAINTEXT_MAX).contains(&pt.len()) {
+        return Err(CryptoError::InvalidLength);
+    }
+    Ok(pt)
+}
+
+/// Compute 43-char Base64URL `server_mac_v3` using KEM-bound `K_ack` and `SHA-256(EarlyEnvelope)` (Â§3.4, C3).
+pub fn compute_server_mac_v3(
+    k_ack: &[u8; 32],
+    aad_common: &[u8],
+    session_token_43: &str,
+    early_envelope: &[u8],
+) -> ([u8; 32], String) {
+    let early_hash = Sha256::digest(early_envelope);
+    compute_server_mac_v3_from_hash(k_ack, aad_common, session_token_43, &early_hash.into())
+}
+
+/// Compute `server_mac_v3` from precomputed `SHA-256(EarlyEnvelope)`.
+pub fn compute_server_mac_v3_from_hash(
+    k_ack: &[u8; 32],
+    aad_common: &[u8],
+    session_token_43: &str,
+    early_envelope_sha256: &[u8; 32],
+) -> ([u8; 32], String) {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(k_ack).expect("HMAC accepts any key length");
+    mac.update(PREFIX_SRV_ACK);
+    mac.update(&[PROTOCOL_VERSION_V1_2]);
+    mac.update(aad_common);
+    mac.update(session_token_43.as_bytes());
+    mac.update(early_envelope_sha256);
+    let res = mac.finalize().into_bytes();
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(&res);
+    let b64 = URL_SAFE_NO_PAD.encode(raw);
+    (raw, b64)
+}
+
+/// Verify `server_mac_v3` in constant time using `K_ack` and `SHA-256(EarlyEnvelope)`.
+pub fn verify_server_mac_v3(
+    k_ack: &[u8; 32],
+    aad_common: &[u8],
+    session_token_43: &str,
+    early_envelope_sha256: &[u8; 32],
+    sig_43: &str,
+) -> Result<(), CryptoError> {
+    if sig_43.len() != SESSION_TOKEN_B64_LEN {
+        return Err(CryptoError::InvalidServerMac);
+    }
+    let (_, expected) =
+        compute_server_mac_v3_from_hash(k_ack, aad_common, session_token_43, early_envelope_sha256);
+    if bool::from(expected.as_bytes().ct_eq(sig_43.as_bytes())) {
+        Ok(())
+    } else {
+        Err(CryptoError::InvalidServerMac)
+    }
 }
 
 /// Build the exact fixed 92-byte `PROFILE_PUSH` RFC 8032 Pure Ed25519 signing input.

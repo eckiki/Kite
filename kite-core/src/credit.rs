@@ -17,10 +17,23 @@ use std::time::{Duration, Instant};
 
 use rand::Rng;
 
-use crate::{HIGH_WATERMARK_ENTER_BYTES, HIGH_WATERMARK_EXIT_BYTES};
+use crate::{HIGH_WATERMARK_ENTER_BYTES, HIGH_WATERMARK_EXIT_BYTES, PROTOCOL_VERSION_V1_2};
 
-/// Unique wire maximum credit ceiling per stream (4 MiB).
+/// Unique wire maximum credit ceiling per stream for Kite v1.0 (`0x01`, 4 MiB).
 pub const MAX_STREAM_CREDIT: u32 = 4_194_304;
+
+/// High-BDP wire maximum credit ceiling per stream for Kite v1.2 (`0x03`, 16 MiB, P1 #9).
+pub const MAX_STREAM_CREDIT_V1_2: u32 = 16 * 1024 * 1024;
+
+/// Return the maximum per-stream credit ceiling for the negotiated protocol version.
+#[inline]
+pub fn max_stream_credit_for_version(version: u8) -> u32 {
+    if version >= PROTOCOL_VERSION_V1_2 {
+        MAX_STREAM_CREDIT_V1_2
+    } else {
+        MAX_STREAM_CREDIT
+    }
+}
 
 /// Uniform initial stream credit for all streams (256 KiB).
 pub const INIT_STREAM_CREDIT: u32 = 262_144;
@@ -28,12 +41,24 @@ pub const INIT_STREAM_CREDIT: u32 = 262_144;
 /// Pure-unidirectional fallback interval (100 ms from `max(last_grant, stream_open)`).
 pub const CREDIT_FALLBACK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Default steady-state consumption trigger ratio `r` (~25% for high-RTT BDP utilization).
+/// Maximum exponential backoff for credit retry when `ΣG` budget gate returns `delta == 0` (R-1 fix).
+pub const CREDIT_RETRY_MAX_BACKOFF_MS: u64 = 1_000;
+
+/// Default steady-state consumption trigger ratio `r` (~25% for v1.0, ~12.5% for v1.2).
 pub const DEFAULT_TRIGGER_RATIO: f64 = 0.25;
 
-/// Sample a fresh trigger ratio `r ∈ [0.20, 0.30]` after each credit grant (v1.1 P0-4).
+/// Sample a fresh trigger ratio `r ∈ [0.20, 0.30]` for v1.0 (`0x01`).
 pub fn sample_trigger_ratio() -> f64 {
     rand::thread_rng().gen_range(0.20..=0.30)
+}
+
+/// Sample a fresh trigger ratio appropriate for `max_credit` (v1.2 16 MiB uses `[0.10, 0.16]`, P1 #9).
+pub fn sample_trigger_ratio_for_max(max_credit: u32) -> f64 {
+    if max_credit > MAX_STREAM_CREDIT {
+        rand::thread_rng().gen_range(0.10..=0.16)
+    } else {
+        sample_trigger_ratio()
+    }
 }
 
 /// High-watermark transition reported by process-level memory sampler (P0-2, P1-14).
@@ -173,7 +198,52 @@ impl GlobalCreditBudget {
     /// Returns `(delta, effective_window)`. When `delta > 0`, `delta` has ALREADY been added to
     /// `total_granted_unconsumed`; caller MUST call `sub_granted(delta)` if committing fails.
     pub fn try_reserve_grant(&self, live_ceiling: u32) -> (u32, u32) {
-        let delta_normal = MAX_STREAM_CREDIT.saturating_sub(live_ceiling);
+        self.try_reserve_grant_for_target(live_ceiling, MAX_STREAM_CREDIT, MAX_STREAM_CREDIT)
+    }
+
+    /// Atomically reserve initial stream credit `reserve_bytes` ONLY IF
+    /// `memory_current + ΣG + check_bytes <= enter_bytes` (C5 atomic `ΣG + INIT_STREAM_CREDIT` admission).
+    pub fn try_reserve_initial_credit(&self, check_bytes: u32, reserve_bytes: u32) -> bool {
+        let mut cur = self.total_granted_unconsumed.load(Ordering::Acquire);
+        loop {
+            let mem_cur = self.memory_current.load(Ordering::Acquire);
+            let enter = self.enter_bytes.load(Ordering::Acquire);
+            if mem_cur
+                .saturating_add(cur)
+                .saturating_add(check_bytes as u64)
+                > enter
+            {
+                return false;
+            }
+            if reserve_bytes == 0 {
+                return true;
+            }
+            let next = cur.saturating_add(reserve_bytes as u64);
+            match self.total_granted_unconsumed.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Demand-driven atomic budget reservation (v1.2 R-1 & P1 #9):
+    /// - Normal path: tries `desired_target.clamp(INIT_STREAM_CREDIT, max_credit)` if under `enter_bytes`
+    ///   and not in high-watermark.
+    /// - Fallback path: returns consumed credit up to `INIT_STREAM_CREDIT` so active streams NEVER deadlock
+    ///   even when `ΣG` is saturated, without blowing past `INIT_STREAM_CREDIT`.
+    pub fn try_reserve_grant_for_target(
+        &self,
+        live_ceiling: u32,
+        desired_target: u32,
+        max_credit: u32,
+    ) -> (u32, u32) {
+        let target = desired_target.clamp(INIT_STREAM_CREDIT, max_credit);
+        let delta_normal = target.saturating_sub(live_ceiling);
         let delta_fallback = INIT_STREAM_CREDIT.saturating_sub(live_ceiling);
 
         let mut cur = self.total_granted_unconsumed.load(Ordering::Acquire);
@@ -183,12 +253,13 @@ impl GlobalCreditBudget {
             let enter = self.enter_bytes.load(Ordering::Acquire);
 
             let (delta, eff_win) = if !high_wm
+                && delta_normal > 0
                 && mem_cur
                     .saturating_add(cur)
                     .saturating_add(delta_normal as u64)
                     < enter
             {
-                (delta_normal, MAX_STREAM_CREDIT)
+                (delta_normal, target)
             } else {
                 (delta_fallback, INIT_STREAM_CREDIT)
             };
@@ -237,37 +308,52 @@ pub struct RecvCreditLedger {
     pub cumulative_reported: u64,
     /// Monotonic cumulative total granted (`G + P + C + cumulative_reported == cumulative_granted`).
     pub cumulative_granted: u64,
-    /// Effective live window ceiling for this stream (`262_144` or `4_194_304`).
+    /// Maximum permitted live window ceiling for this stream (`4 MiB` v1.0, `16 MiB` v1.2).
+    pub max_credit: u32,
+    /// Effective live window ceiling for this stream (`262_144` ..= `max_credit`).
     pub effective_window: u32,
-    /// Per-grant randomized trigger ratio `r ∈ [0.35, 0.65]` re-sampled after every grant (P2-2).
+    /// Per-grant randomized trigger ratio re-sampled after every grant.
     pub trigger_ratio: f64,
-    /// Whether the first-round expansion (`256 KiB -> 4 MiB`) has been attempted.
+    /// Whether the first-round expansion has been attempted.
     pub first_grant_done: bool,
     /// Stream creation timestamp.
     pub opened_at: Instant,
     /// Last time a `STREAM_CREDIT` grant was issued (or `None` before first grant).
     pub last_grant_at: Option<Instant>,
+    /// R-1 fix: exponential backoff retry deadline when `try_reserve_grant` returns `delta == 0`.
+    pub next_retry_at: Option<Instant>,
+    /// Current retry backoff duration in ms (`100 -> 200 -> 400 -> 800 -> 1000`).
+    pub retry_backoff_ms: u64,
 }
 
 impl RecvCreditLedger {
-    /// Create a new ledger initialized with `InitStreamCredit = 262,144 B`.
+    /// Create a new ledger initialized with `InitStreamCredit = 262,144 B` and v1.0 `4 MiB` max.
     pub fn new(now: Instant) -> Self {
+        Self::new_with_max(now, MAX_STREAM_CREDIT)
+    }
+
+    /// Create a new ledger with an explicit version-specific `max_credit` (`4 MiB` v1.0 / `16 MiB` v1.2).
+    pub fn new_with_max(now: Instant, max_credit: u32) -> Self {
+        let max_c = max_credit.max(INIT_STREAM_CREDIT);
         Self {
             granted_unconsumed: INIT_STREAM_CREDIT,
             received_pending: 0,
             consumed_unreported: 0,
             cumulative_reported: 0,
             cumulative_granted: INIT_STREAM_CREDIT as u64,
+            max_credit: max_c,
             effective_window: INIT_STREAM_CREDIT,
-            trigger_ratio: sample_trigger_ratio(),
+            trigger_ratio: sample_trigger_ratio_for_max(max_c),
             first_grant_done: false,
             opened_at: now,
             last_grant_at: None,
+            next_retry_at: None,
+            retry_backoff_ms: 0,
         }
     }
 
     /// Verify conservation identity `G + P + C + cumulative_reported == cumulative_granted`
-    /// and `G + P <= MAX_STREAM_CREDIT`.
+    /// and `G + P <= max_credit`.
     #[inline]
     pub fn check_invariants(&self) {
         let sum = self.granted_unconsumed as u64
@@ -276,9 +362,10 @@ impl RecvCreditLedger {
             + self.cumulative_reported;
         debug_assert_eq!(sum, self.cumulative_granted, "credit conservation violated");
         debug_assert!(
-            self.live_ceiling() <= MAX_STREAM_CREDIT,
-            "live ceiling {} exceeded MAX_STREAM_CREDIT",
-            self.live_ceiling()
+            self.live_ceiling() <= self.max_credit,
+            "live ceiling {} exceeded max_credit {}",
+            self.live_ceiling(),
+            self.max_credit
         );
     }
 
@@ -333,7 +420,10 @@ impl RecvCreditLedger {
     /// - unconditional fallback: `consumed_unreported > 0 && (now - max(last_grant, stream_open)) >= 100ms`
     ///   (eliminates K-7 multi-stream credit stalls regardless of `granted_unconsumed` level).
     pub fn should_replenish(&self, now: Instant, trigger_ratio: f64) -> bool {
-        let r = trigger_ratio.clamp(0.15, 0.65);
+        if self.next_retry_at.is_some_and(|retry| now < retry) {
+            return false;
+        }
+        let r = trigger_ratio.clamp(0.10, 0.65);
         let current_live_ceiling = self.live_ceiling();
         let threshold = ((current_live_ceiling as f64) * r).floor() as u32;
         if self.consumed_unreported > 0 && self.consumed_unreported >= threshold {
@@ -344,15 +434,65 @@ impl RecvCreditLedger {
             && now.saturating_duration_since(anchor) >= CREDIT_FALLBACK_INTERVAL
     }
 
-    /// Event-driven next credit fallback deadline (v1.1 P1-3).
+    /// Event-driven next credit fallback deadline (v1.1 P1-3 + v1.2 R-1 backoff).
     /// Returns `None` when `consumed_unreported == 0` so idle carriers wake 0 times/sec!
+    /// Never stays in the past when `delta == 0` (honors exponential `next_retry_at`).
     #[inline]
     pub fn next_fallback_deadline(&self) -> Option<Instant> {
         if self.consumed_unreported == 0 {
             return None;
         }
         let anchor = self.last_grant_at.unwrap_or(self.opened_at).max(self.opened_at);
-        Some(anchor + CREDIT_FALLBACK_INTERVAL)
+        let base = anchor + CREDIT_FALLBACK_INTERVAL;
+        Some(match self.next_retry_at {
+            Some(retry) => base.max(retry),
+            None => base,
+        })
+    }
+
+    /// R-1 fix: Record that a due grant returned `delta == 0` (budget gate saturated),
+    /// advancing `next_retry_at` with exponential backoff `100 -> 200 -> 400 -> 800 -> 1000 ms`
+    /// so `sleep_until` NEVER spins on a stale past deadline!
+    pub fn record_grant_deferred(&mut self, now: Instant) {
+        let next_ms = if self.retry_backoff_ms == 0 {
+            100
+        } else {
+            (self.retry_backoff_ms.saturating_mul(2)).min(CREDIT_RETRY_MAX_BACKOFF_MS)
+        };
+        self.retry_backoff_ms = next_ms;
+        self.next_retry_at = Some(now + Duration::from_millis(next_ms));
+    }
+
+    /// Clear retry backoff when global budget frees up or high-watermark exits.
+    #[inline]
+    pub fn reset_retry_backoff(&mut self) {
+        self.next_retry_at = None;
+        self.retry_backoff_ms = 0;
+    }
+
+    /// Compute demand-driven target live ceiling (v1.2 R-1 & P1 #9):
+    /// - Initial grant with zero consumed bytes grows gently (`512 KiB`) so 10,000 idle/short streams
+    ///   do not immediately consume `10k * 4 MiB = 40 GiB` of `ΣG`.
+    /// - Active traffic ramps exponentially on demand: `live + max(2 * consumed, 256 KiB)` up to `max_credit`,
+    ///   reaching 16 MiB within a few RTTs for bulk downloads while keeping idle streams lean!
+    #[inline]
+    pub fn desired_target_window(&self, force_expand: bool) -> u32 {
+        let live = self.live_ceiling();
+        if self.consumed_unreported == 0 {
+            if force_expand {
+                (live.max(INIT_STREAM_CREDIT).saturating_add(INIT_STREAM_CREDIT)).min(self.max_credit)
+            } else {
+                live.max(INIT_STREAM_CREDIT).min(self.max_credit)
+            }
+        } else {
+            let growth = self
+                .consumed_unreported
+                .saturating_mul(2)
+                .max(INIT_STREAM_CREDIT);
+            live.saturating_add(growth)
+                .max(INIT_STREAM_CREDIT)
+                .min(self.max_credit)
+        }
     }
 
     /// Compute candidate `Delta` under the §5.4 universal atomic budget gate.
@@ -392,9 +532,11 @@ impl RecvCreditLedger {
         self.cumulative_reported += self.consumed_unreported as u64;
         self.consumed_unreported = 0;
         self.effective_window = effective_window;
-        self.trigger_ratio = sample_trigger_ratio(); // Re-sample r ∈ [0.35, 0.65] on every grant (P2-2)
+        self.trigger_ratio = sample_trigger_ratio_for_max(self.max_credit);
         self.first_grant_done = true;
         self.last_grant_at = Some(now);
+        self.next_retry_at = None;
+        self.retry_backoff_ms = 0;
         self.check_invariants();
     }
 }
@@ -404,6 +546,8 @@ impl RecvCreditLedger {
 pub struct SendCreditLedger {
     /// Remaining bytes we are permitted to send on this stream.
     pub send_credit: u32,
+    /// Maximum allowed send credit (`4 MiB` v1.0, `16 MiB` v1.2).
+    pub max_credit: u32,
 }
 
 impl Default for SendCreditLedger {
@@ -414,8 +558,13 @@ impl Default for SendCreditLedger {
 
 impl SendCreditLedger {
     pub fn new() -> Self {
+        Self::new_with_max(MAX_STREAM_CREDIT)
+    }
+
+    pub fn new_with_max(max_credit: u32) -> Self {
         Self {
             send_credit: INIT_STREAM_CREDIT,
+            max_credit: max_credit.max(INIT_STREAM_CREDIT),
         }
     }
 
@@ -430,13 +579,13 @@ impl SendCreditLedger {
     }
 
     /// Apply a received `STREAM_CREDIT(delta)` per §5.2 Step 4 & §5.4.
-    /// Rejects `delta == 0` or `send_credit + delta > MAX_STREAM_CREDIT` (strict `>`).
+    /// Rejects `delta == 0` or `send_credit + delta > max_credit` (strict `>`).
     pub fn on_credit_received(&mut self, delta: u32) -> Result<(), CreditError> {
         if delta == 0 {
             return Err(CreditError::ZeroDelta);
         }
         let next = self.send_credit as u64 + delta as u64;
-        if next > MAX_STREAM_CREDIT as u64 {
+        if next > self.max_credit as u64 {
             return Err(CreditError::SendCreditOverflow {
                 current: self.send_credit,
                 delta,

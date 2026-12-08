@@ -7,18 +7,29 @@
 use std::io;
 use std::pin::Pin;
 
-use btls::ssl::{SslConnector, SslMethod, SslVersion};
+use btls::ssl::{
+    CertificateCompressionAlgorithm, CertificateCompressor, SslConnector, SslMethod, SslVersion,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_btls::SslStream;
 
 use crate::EXPORTER_LABEL;
 use crate::tls_profile::{BoringTlsProfileSpec, ResolvedFingerprint};
 
-/// Build a BoringSSL `SslConnector` configured with Chrome or Safari ClientHello parameters:
-/// - TLS 1.3 minimum/maximum (`SslVersion::TLS1_3`)
-/// - ALPN strictly `["h2"]` (`\x02h2`)
+/// Advertises RFC 8879 Brotli certificate compression (extension 27) in Chrome ClientHello (DPI R4/R9).
+struct BrotliCertCompressor;
+
+impl CertificateCompressor for BrotliCertCompressor {
+    const ALGORITHM: CertificateCompressionAlgorithm = CertificateCompressionAlgorithm::BROTLI;
+    const CAN_COMPRESS: bool = false;
+    const CAN_DECOMPRESS: bool = true;
+}
+
+/// Build a BoringSSL `SslConnector` configured with Chrome or Safari ClientHello parameters (v1.2 P0 #7):
+/// - Advertises TLS 1.2 + TLS 1.3 in `supported_versions` (post-handshake strictly enforces TLS 1.3!)
+/// - Advertises ALPN `["h2", "http/1.1"]` (post-handshake strictly enforces `h2`!)
 /// - Browser GREASE, extension permutation, supported groups (incl. X25519MLKEM768 for Chrome),
-///   signature algorithms, and ECH GREASE / ALPS when supported.
+///   signature algorithms, and Brotli certificate compression extension.
 pub fn build_btls_connector(profile: ResolvedFingerprint) -> Result<SslConnector, io::Error> {
     let spec = BoringTlsProfileSpec::for_resolved(profile)
         .unwrap_or(BoringTlsProfileSpec::CHROME);
@@ -26,8 +37,9 @@ pub fn build_btls_connector(profile: ResolvedFingerprint) -> Result<SslConnector
     let mut builder = SslConnector::builder(SslMethod::tls_client())
         .map_err(|e| io::Error::other(format!("btls builder init failed: {e}")))?;
 
+    // Advertise TLS 1.2..=1.3 like real Chrome/Safari; connect_btls_and_export_binding rejects non-1.3!
     builder
-        .set_min_proto_version(Some(SslVersion::TLS1_3))
+        .set_min_proto_version(Some(SslVersion::TLS1_2))
         .map_err(|e| io::Error::other(format!("btls set_min_proto_version failed: {e}")))?;
     builder
         .set_max_proto_version(Some(SslVersion::TLS1_3))
@@ -41,29 +53,48 @@ pub fn build_btls_connector(profile: ResolvedFingerprint) -> Result<SslConnector
         .map_err(|e| io::Error::other(format!("btls set_cipher_list failed: {e}")))?;
     let _ = builder.set_curves_list(spec.curves_list);
     let _ = builder.set_sigalgs_list(spec.sigalgs_list);
+
+    // Advertise `h2, http/1.1` like real Chrome/Safari; post-handshake strictly requires `h2`!
     builder
-        .set_alpn_protos(b"\x02h2")
+        .set_alpn_protos(b"\x02h2\x08http/1.1")
         .map_err(|e| io::Error::other(format!("btls set_alpn_protos failed: {e}")))?;
+
+    if matches!(profile, ResolvedFingerprint::Chrome) {
+        let _ = builder.add_certificate_compression_algorithm(BrotliCertCompressor);
+    }
 
     Ok(builder.build())
 }
 
-/// Perform a BoringSSL TLS 1.3 handshake over `io`, verify ALPN == `h2`, and export the 32-byte
+/// Perform a BoringSSL TLS handshake over `io` with per-connection Chrome/Safari extensions
+/// (ALPS `h2`, ECH GREASE), verify negotiated TLS == 1.3 and ALPN == `h2`, and export the 32-byte
 /// RFC 8446 §7.5 `EXPORTER-KITE1-BIND` channel binding (context = `None`).
 pub async fn connect_btls_and_export_binding<S>(
     connector: &SslConnector,
+    profile: ResolvedFingerprint,
     server_name: &str,
     io: S,
 ) -> Result<(SslStream<S>, [u8; 32]), io::Error>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let spec = BoringTlsProfileSpec::for_resolved(profile)
+        .unwrap_or(BoringTlsProfileSpec::CHROME);
+
     let config = connector
         .configure()
         .map_err(|e| io::Error::other(format!("btls configure failed: {e}")))?;
-    let ssl = config
+    let mut ssl = config
         .into_ssl(server_name)
         .map_err(|e| io::Error::other(format!("btls into_ssl failed: {e}")))?;
+
+    if spec.enable_alps_h2 {
+        let _ = ssl.add_application_settings(b"h2");
+        ssl.set_alps_use_new_codepoint(true);
+    }
+    if spec.enable_ech_grease {
+        ssl.set_enable_ech_grease(true);
+    }
 
     let mut stream = SslStream::new(ssl, io)
         .map_err(|e| io::Error::other(format!("tokio-btls SslStream::new failed: {e}")))?;
@@ -72,6 +103,12 @@ where
         .await
         .map_err(|e| io::Error::other(format!("btls handshake failed: {e}")))?;
 
+    // Post-handshake strict verification: TLS 1.3 AND ALPN h2 ONLY!
+    if stream.ssl().version2() != Some(SslVersion::TLS1_3) {
+        return Err(io::Error::other(
+            "btls server negotiated non-TLS-1.3 protocol version; rejected",
+        ));
+    }
     if stream.ssl().selected_alpn_protocol() != Some(b"h2") {
         return Err(io::Error::other("btls server did not negotiate ALPN h2"));
     }
