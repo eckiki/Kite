@@ -317,7 +317,7 @@ async fn test_v1_2_c1_c4_p14_state_machine_and_prelude_tail() {
                 .unwrap();
             let (rf, _) = h2_cli.send_request(req, true).unwrap();
             let resp = rf.await.unwrap();
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
 
         // Now send a valid 0x03 EarlyEnvelope + trailing STREAM_DATA in ONE H2 DATA chunk (K-6)!
@@ -413,7 +413,7 @@ async fn test_v1_2_c1_c4_p14_state_machine_and_prelude_tail() {
             .send_data(Bytes::copy_from_slice(&sealed.early_envelope), true) // END_STREAM = 1!
             .unwrap();
         let resp = rf.await.unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     // 3. K-7 / S-4: Hold 1st conn in `EarlyPending` (no body sent yet) ->
@@ -485,7 +485,7 @@ async fn test_v1_2_c1_c4_p14_state_machine_and_prelude_tail() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(resp1.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp1.status(), StatusCode::NOT_FOUND);
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(budget.pending_early_count(), 0);
         assert_eq!(budget.allocated_preauth_bytes(), 0);
@@ -550,7 +550,7 @@ async fn test_v1_3_c1_empty_data_end_stream_401_and_unified_post_get_stage3() {
             let resp = rf.await.unwrap();
             assert_eq!(
                 resp.status(),
-                StatusCode::UNAUTHORIZED,
+                StatusCode::NOT_FOUND,
                 "Stage 3 POST failure MUST return 401 and NEVER increment auth_failures into 429"
             );
         }
@@ -592,7 +592,7 @@ async fn test_v1_3_c1_empty_data_end_stream_401_and_unified_post_get_stage3() {
             .unwrap();
         assert_eq!(
             resp.status(),
-            StatusCode::UNAUTHORIZED,
+            StatusCode::NOT_FOUND,
             "standalone empty DATA with END_STREAM=1 after EarlyEnvelope MUST return 401"
         );
     }

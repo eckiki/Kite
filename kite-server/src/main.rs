@@ -175,6 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     opts.profile_push_payload.store(Arc::new(profile_push));
     opts.kite_enabled = file_cfg.kite_enabled;
     opts.shaping_enabled = file_cfg.shaping_enabled;
+    opts.cover = file_cfg.to_cover_config()?;
     opts.connect_timeout = Duration::from_millis(file_cfg.connect_timeout_ms);
     opts.max_connections = file_cfg.max_connections.max(1);
     opts.preauth_budget.update_limits(

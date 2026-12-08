@@ -8,6 +8,7 @@ pub mod credit;
 pub mod crypto;
 pub mod frame;
 pub mod scheduler;
+pub mod shape_adv;
 pub mod ssrf;
 #[cfg(feature = "tls-btls")]
 pub mod tls_btls;
@@ -74,18 +75,76 @@ pub const H2_V1_2_INITIAL_STREAM_WINDOW: u32 = 16_777_216; // 16 MiB
 pub const H2_V1_2_INITIAL_CONN_WINDOW: u32 = 33_554_432; // 32 MiB
 pub const H2_MAX_FRAME_SIZE: u32 = 16_384;
 pub const H2_MAX_HEADER_LIST_SIZE: u32 = 8_192;
-pub const H2_MAX_CONCURRENT_STREAMS: u32 = 100;
+/// Aligned with nginx / Cloudflare default (`128`, Kite v1.4 D9 residual).
+pub const H2_MAX_CONCURRENT_STREAMS: u32 = 128;
 
 /// Exact State B H2 DATA payload size (16,375 + 9B H2 frame header = 16,384B).
 pub const STATE_B_H2_DATA_PAYLOAD: usize = 16_375;
 
-/// Fixed AuthToken dimensions (`P = 0`).
+/// Fixed AuthToken dimensions (`P = 0`) and v1.4 variable-length Cookie credential bounds (`U[123, 160]`).
 pub const RAW_TOKEN_LEN: usize = 92;
 pub const AUTH_TOKEN_B64_LEN: usize = 123;
+pub const AUTH_COOKIE_NAME: &str = "__k";
+pub const AUTH_COOKIE_MIN_LEN: usize = AUTH_TOKEN_B64_LEN;
+pub const AUTH_COOKIE_MAX_LEN: usize = 160;
 pub const SESSION_TOKEN_RAW_LEN: usize = 32;
 pub const SESSION_TOKEN_B64_LEN: usize = 43;
 pub const AUTH_RESPONSE_JSON_LEN: usize = 121;
 pub const TIMESTAMP_WINDOW_SECS: u64 = 120;
+
+/// Format a browser-like `Cookie` header carrying the 123-char `0x03` `AuthToken` inside `__k`
+/// padded with `U[0, 37]` random Base64URL suffix characters (total `__k` length `U[123, 160]`)
+/// alongside realistic decoy analytics cookies (Kite v1.4 D5).
+pub fn format_auth_cookie_header<R: rand::Rng + ?Sized>(token_123: &str, rng: &mut R) -> String {
+    const B64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let pad_len = rng.gen_range(0..=(AUTH_COOKIE_MAX_LEN - AUTH_COOKIE_MIN_LEN));
+    let mut k_val = String::with_capacity(token_123.len() + pad_len);
+    k_val.push_str(token_123);
+    for _ in 0..pad_len {
+        let idx = rng.gen_range(0..B64URL.len());
+        k_val.push(B64URL[idx] as char);
+    }
+    let ga_a: u32 = rng.gen_range(100_000_000..=999_999_999);
+    let ga_b: u32 = rng.gen_range(1_700_000_000..=1_799_999_999);
+    let gid_len = rng.gen_range(12..=20);
+    let mut gid = String::with_capacity(gid_len);
+    for _ in 0..gid_len {
+        let idx = rng.gen_range(0..B64URL.len());
+        gid.push(B64URL[idx] as char);
+    }
+    if rng.gen_bool(0.5) {
+        format!("_ga=GA1.1.{ga_a}.{ga_b}; {AUTH_COOKIE_NAME}={k_val}; _gid={gid}")
+    } else {
+        format!("_gid={gid}; _ga=GA1.1.{ga_a}.{ga_b}; {AUTH_COOKIE_NAME}={k_val}")
+    }
+}
+
+/// Extract the 123-char `AuthToken` prefix from a `Cookie` header carrying `__k=<123..=160 B64URL>`.
+/// Tolerates arbitrary cookie order and surrounding cookies; returns `None` if `__k` is missing,
+/// out of `[123, 160]`, or contains any non-Base64URL character (Stage 3 pre-check, non-counting).
+pub fn extract_auth_cookie_token(cookie_header: &str) -> Option<&str> {
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        let Some((name, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if name.trim() != AUTH_COOKIE_NAME {
+            continue;
+        }
+        let val = val.trim();
+        if !(AUTH_COOKIE_MIN_LEN..=AUTH_COOKIE_MAX_LEN).contains(&val.len()) {
+            return None;
+        }
+        let all_b64url = val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !all_b64url {
+            return None;
+        }
+        return Some(&val[..AUTH_TOKEN_B64_LEN]);
+    }
+    None
+}
 
 /// High-watermark thresholds on cgroup `memory.current` (bytes).
 pub const HIGH_WATERMARK_ENTER_BYTES: u64 = 550 * 1024 * 1024;

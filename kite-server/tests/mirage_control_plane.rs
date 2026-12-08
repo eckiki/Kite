@@ -1233,8 +1233,8 @@ async fn test_p1_12_concurrent_put_secret_rotation_and_authed_revocation() {
     let post_resp = post_rf.await.unwrap();
     assert_eq!(
         post_resp.status(),
-        StatusCode::UNAUTHORIZED,
-        "P1-12: revoked AUTHED session MUST NOT enter CHANNEL_ACTIVE"
+        StatusCode::NOT_FOUND,
+        "P1-12: revoked AUTHED session MUST NOT enter CHANNEL_ACTIVE (returns uniform Cover 404)"
     );
 }
 

@@ -43,9 +43,12 @@ use crate::frame::{
     make_stream_fin_frame, make_stream_rst_frame,
 };
 use crate::scheduler::{PendingAdmissionQueue, ShapingState, TierManifest, TrafficScheduler};
+use crate::shape_adv::{
+    DEFAULT_CHANNEL_PATH_POOL, DEFAULT_NOISE_PATH_POOL, ShapeAdvConfig,
+};
 use crate::tls_profile::{
-    ClientFingerprint, H2_V1_3_MAX_SEND_BUFFER_SIZE, build_h2_client_builder_for_fingerprint,
-    build_h2_client_builder_v1_3,
+    ClientFingerprint, H2_V1_3_MAX_SEND_BUFFER_SIZE, ResolvedFingerprint,
+    build_h2_client_builder_for_fingerprint, build_h2_client_builder_v1_3,
 };
 use crate::udp::{
     UDP_STREAM_SEND_STALL_TIMEOUT, UdpBoundedQueue, UdpCodecError, UdpPacket, UdpRecordDecoder,
@@ -59,7 +62,7 @@ use crate::{
     H2_MAX_HEADER_LIST_SIZE, H2_V1_1_INITIAL_CONN_WINDOW, H2_V1_1_INITIAL_STREAM_WINDOW,
     H2_V1_2_INITIAL_CONN_WINDOW, H2_V1_2_INITIAL_STREAM_WINDOW, PATH_SYNC_CHANNEL,
     PATH_SYNC_SESSION, PROTOCOL_VERSION, PROTOCOL_VERSION_V1_1, PROTOCOL_VERSION_V1_2,
-    STATE_B_H2_DATA_PAYLOAD,
+    STATE_B_H2_DATA_PAYLOAD, format_auth_cookie_header,
 };
 
 /// Default timeout awaiting `200 + ETag` response on v1.2 `0x03` 3-RTT carrier connect (§5.4).
@@ -131,12 +134,62 @@ pub fn build_client_tls_config(root_certs: RootCertStore) -> Result<Arc<ClientCo
     Ok(Arc::new(cfg))
 }
 
-/// Explicitly build Kite/Group-A `rustls::ServerConfig` with a single static cert/key:
-/// - Explicit `ring` CryptoProvider (P1-3)
-/// - TLS 1.3 ONLY (P1-2)
-/// - ALPN strictly `["h2"]` (P1-4; rejects `http/1.1` and `acme-tls/1`)
+/// Build explicit `ring` `CryptoProvider` with TLS 1.3 + safe AEAD ECDHE TLS 1.2 suites (Kite v1.4 D6).
+///
+/// NOTE: TLS 1.2 is enabled on the server ONLY to serve the Cover site to active probes;
+/// `kite-server` enforces a hard security boundary rejecting Kite authentication on any
+/// connection that did not negotiate BOTH `TLSv1_3` AND `ALPN == h2`!
+fn build_dual_stack_ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::ring::cipher_suite;
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = vec![
+        cipher_suite::TLS13_AES_128_GCM_SHA256,
+        cipher_suite::TLS13_AES_256_GCM_SHA384,
+        cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    ];
+    Arc::new(provider)
+}
+
+/// Explicitly build Kite v1.4 dual-stack `rustls::ServerConfig` with a single static cert/key:
+/// - Explicit `ring` CryptoProvider with TLS 1.3 + safe AEAD ECDHE TLS 1.2 suites (D6)
+/// - ALPN `["h2", "http/1.1"]` (rejects `acme-tls/1`; `http/1.1` & `TLS 1.2` strictly route to Cover!)
 /// - `max_early_data_size = 0` (§4.1)
 pub fn build_server_tls_config(
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<ServerConfig>, rustls::Error> {
+    let provider = build_dual_stack_ring_provider();
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)?;
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.max_early_data_size = 0;
+    Ok(Arc::new(cfg))
+}
+
+/// Explicitly build Kite v1.4 dual-stack `rustls::ServerConfig` with a hot-reloadable DNS-01 `ResolvesServerCert` (P1-4, D6).
+pub fn build_server_tls_config_with_resolver(
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+) -> Result<Arc<ServerConfig>, rustls::Error> {
+    let provider = build_dual_stack_ring_provider();
+    let mut cfg = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    cfg.max_early_data_size = 0;
+    Ok(Arc::new(cfg))
+}
+
+/// Strict TLS 1.3-only `ServerConfig` helper retained for callers/tests opting out of TLS 1.2 Cover.
+pub fn build_server_tls_config_tls13_only(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<ServerConfig>, rustls::Error> {
@@ -145,20 +198,6 @@ pub fn build_server_tls_config(
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
-    cfg.alpn_protocols = vec![b"h2".to_vec()];
-    cfg.max_early_data_size = 0;
-    Ok(Arc::new(cfg))
-}
-
-/// Explicitly build Kite `rustls::ServerConfig` with a hot-reloadable DNS-01 `ResolvesServerCert` (P1-4).
-pub fn build_server_tls_config_with_resolver(
-    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
-) -> Result<Arc<ServerConfig>, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut cfg = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver);
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     cfg.max_early_data_size = 0;
     Ok(Arc::new(cfg))
@@ -1173,13 +1212,216 @@ pub struct KiteClientConfig {
     pub profile_ctx: Option<ProfileVerifyContext>,
 }
 
+/// How `0x03` clients present their encrypted `AuthToken` on the HTTP/2 POST channel request (Kite v1.4 D5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialCarrier {
+    /// v1.4 default: carries the 123-char `AuthToken` inside variable-length `Cookie: ...; __k=<123..160>`
+    /// with NO `Authorization: Bearer` header (eliminates fixed-123 Bearer regex fingerprints).
+    Cookie,
+    /// Legacy fallback for talking to un-upgraded v1.2/v1.3 servers (`Authorization: Bearer <123>`).
+    Authorization,
+}
+
+/// Chrome 131 User-Agent string aligned with `BoringTlsProfileSpec::CHROME` (`tls_profile.rs`).
+pub const UA_CHROME_131: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Safari 18 User-Agent string aligned with `BoringTlsProfileSpec::SAFARI` (`tls_profile.rs`).
+pub const UA_SAFARI_18: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15";
+
+/// Attach fingerprint-consistent browser headers (14–15 headers for Chrome 131, consistent Safari 18
+/// headers without Chrome-only `sec-ch-ua*` for Safari) to a `0x03` channel POST request (D3).
+pub fn apply_browser_post_headers(
+    mut builder: http::request::Builder,
+    resolved_fp: ResolvedFingerprint,
+    authority: &str,
+) -> http::request::Builder {
+    let origin = format!("https://{authority}");
+    let referer = format!("https://{authority}/");
+    match resolved_fp {
+        ResolvedFingerprint::Safari => {
+            builder = builder
+                .header("accept", "*/*")
+                .header("accept-encoding", "gzip, deflate, br")
+                .header("accept-language", "en-US,en;q=0.9")
+                .header("cache-control", "no-cache")
+                .header("content-type", "application/json")
+                .header("origin", origin)
+                .header("pragma", "no-cache")
+                .header("referer", referer)
+                .header("sec-fetch-dest", "empty")
+                .header("sec-fetch-mode", "cors")
+                .header("sec-fetch-site", "same-origin")
+                .header("user-agent", UA_SAFARI_18);
+        }
+        ResolvedFingerprint::Chrome | ResolvedFingerprint::Rustls => {
+            builder = builder
+                .header("accept", "*/*")
+                .header("accept-encoding", "gzip, deflate, br, zstd")
+                .header("accept-language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .header("cache-control", "no-cache")
+                .header("content-type", "application/json")
+                .header("origin", origin)
+                .header("pragma", "no-cache")
+                .header("priority", "u=1, i")
+                .header("referer", referer)
+                .header("sec-ch-ua", r#""Chromium";v="131", "Not_A Brand";v="24""#)
+                .header("sec-ch-ua-mobile", "?0")
+                .header("sec-ch-ua-platform", r#""Windows""#)
+                .header("sec-fetch-dest", "empty")
+                .header("sec-fetch-mode", "cors")
+                .header("sec-fetch-site", "same-origin")
+                .header("user-agent", UA_CHROME_131);
+        }
+    }
+    builder
+}
+
+/// Build a realistic browser Cover noise `GET` request matching the resource suffix (`.js`, `.css`,
+/// `.ico`, `.webmanifest`, etc.) with >= 12 fingerprint-consistent headers (Kite v1.4 D10).
+pub fn build_noise_get_request(
+    resolved_fp: ResolvedFingerprint,
+    authority: &str,
+    path: &str,
+) -> Result<Request<()>, http::Error> {
+    let uri: Uri = format!("https://{authority}{path}").parse()?;
+    let (accept, dest, mode, priority) = if path.ends_with(".js") {
+        ("*/*", "script", "no-cors", "u=1")
+    } else if path.ends_with(".css") {
+        ("text/css,*/*;q=0.1", "style", "no-cors", "u=0")
+    } else if path.ends_with(".ico") || path.ends_with(".png") || path.ends_with(".webp") {
+        (
+            "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+            "image",
+            "no-cors",
+            "u=2, i",
+        )
+    } else if path.ends_with(".webmanifest") {
+        ("*/*", "manifest", "cors", "u=2")
+    } else {
+        ("*/*", "empty", "cors", "u=1, i")
+    };
+    let referer = format!("https://{authority}/");
+    let mut builder = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header("accept", accept)
+        .header("accept-language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .header("cache-control", "no-cache")
+        .header("pragma", "no-cache")
+        .header("referer", referer)
+        .header("sec-fetch-dest", dest)
+        .header("sec-fetch-mode", mode)
+        .header("sec-fetch-site", "same-origin");
+
+    builder = match resolved_fp {
+        ResolvedFingerprint::Safari => builder
+            .header("accept-encoding", "gzip, deflate, br")
+            .header("user-agent", UA_SAFARI_18),
+        ResolvedFingerprint::Chrome | ResolvedFingerprint::Rustls => builder
+            .header("accept-encoding", "gzip, deflate, br, zstd")
+            .header("priority", priority)
+            .header("sec-ch-ua", r#""Chromium";v="131", "Not_A Brand";v="24""#)
+            .header("sec-ch-ua-mobile", "?0")
+            .header("sec-ch-ua-platform", r#""Windows""#)
+            .header("user-agent", UA_CHROME_131),
+    };
+    builder.body(())
+}
+
+/// Per-carrier HTTP/2 Cover noise-stream controller (Kite v1.4 D10):
+/// every `sample_noise_stream_interval` (`[8, 20]`) real opened streams, issues one concurrent
+/// `GET` Cover request on the same H2 connection and cleanly drains its entire body so
+/// `h2` NEVER emits `RST_STREAM(CANCEL)`.
+struct NoiseStreamController {
+    h2_client: h2::client::SendRequest<Bytes>,
+    authority: String,
+    resolved_fp: ResolvedFingerprint,
+    paths: Vec<String>,
+    shape_adv: ShapeAdvConfig,
+    state: Mutex<(usize, usize)>, // (streams_since_noise, next_threshold)
+}
+
+impl NoiseStreamController {
+    fn new(
+        h2_client: h2::client::SendRequest<Bytes>,
+        authority: String,
+        resolved_fp: ResolvedFingerprint,
+        paths: Vec<String>,
+        shape_adv: ShapeAdvConfig,
+    ) -> Self {
+        let mut rng = rand::thread_rng();
+        let next = shape_adv.sample_noise_stream_interval(&mut rng);
+        Self {
+            h2_client,
+            authority,
+            resolved_fp,
+            paths,
+            shape_adv,
+            state: Mutex::new((0, next)),
+        }
+    }
+
+    fn on_stream_opened(&self) {
+        if self.paths.is_empty() {
+            return;
+        }
+        let should_fire = {
+            let mut g = self.state.lock().unwrap();
+            g.0 += 1;
+            if g.0 >= g.1 {
+                g.0 = 0;
+                let mut rng = rand::thread_rng();
+                g.1 = self.shape_adv.sample_noise_stream_interval(&mut rng);
+                true
+            } else {
+                false
+            }
+        };
+        if !should_fire {
+            return;
+        }
+        let path = {
+            let mut rng = rand::thread_rng();
+            self.paths[rng.gen_range(0..self.paths.len())].clone()
+        };
+        let Ok(req) = build_noise_get_request(self.resolved_fp, &self.authority, &path) else {
+            return;
+        };
+        let cli = self.h2_client.clone();
+        tokio::spawn(async move {
+            // Poll SendRequest readiness before sending so concurrent stream slots never error!
+            let Ok(mut ready_cli) = cli.ready().await else {
+                return;
+            };
+            let Ok((resp_fut, _send)) = ready_cli.send_request(req, true) else {
+                return;
+            };
+            if let Ok(resp) = resp_fut.await {
+                let mut body = resp.into_body();
+                // Drain entire body with release_capacity so h2 NEVER sends RST_STREAM(CANCEL)!
+                while let Some(chunk) = body.data().await {
+                    match chunk {
+                        Ok(buf) => {
+                            let n = buf.len();
+                            if n > 0 {
+                                let _ = body.flow_control().release_capacity(n);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+    }
+}
+
 /// Optional connection protocol & handshake controls (preserves v1.0 `KiteClientConfig` compatibility).
 #[derive(Clone)]
 pub struct KiteConnectOptions {
-    /// Wire protocol version (`0x01` v1.0 legacy pure-TCP, `0x03` v1.2/v1.3 default 3-RTT TCP+UDP).
+    /// Wire protocol version (`0x01` v1.0 legacy pure-TCP, `0x03` v1.2/v1.3/v1.4 default 3-RTT TCP+UDP).
     pub protocol_version: u8,
-    /// When `true` and `protocol_version == 0x03`, use true 3-RTT `POST /v1/sync/channel`
-    /// with `EarlyEnvelope` and `ETag` `server_mac_v3` verification.
+    /// When `true` and `protocol_version == 0x03`, use true 3-RTT `POST` with `EarlyEnvelope`
+    /// and `ETag` `server_mac_v3` verification.
     pub one_step_auth: bool,
     /// Client TLS & HTTP/2 fingerprint profile (`Rustls`, `Auto`, `Chrome`, `Safari`).
     pub fingerprint: ClientFingerprint,
@@ -1189,6 +1431,18 @@ pub struct KiteConnectOptions {
     pub extra_root_certs_der: Vec<Vec<u8>>,
     /// Optional dynamic TCP_NOTSENT_LOWAT controller attached to the underlying TCP socket (v1.3 #7/#10).
     pub lowat_ctrl: CarrierLowatControl,
+    /// Credential carrier for `0x03` POST (`Cookie` default in v1.4, `Authorization` legacy fallback; D5).
+    pub credential_carrier: CredentialCarrier,
+    /// Dynamic channel path pool for `0x03` POST (empty -> `DEFAULT_CHANNEL_PATH_POOL`; D4).
+    pub channel_paths: Vec<String>,
+    /// Cover noise GET path pool on the same H2 connection (empty -> `DEFAULT_NOISE_PATH_POOL`; D10).
+    pub noise_paths: Vec<String>,
+    /// Enable concurrent H2 Cover noise GET streams every `[8, 20]` real streams (D10).
+    pub noise_streams_enabled: bool,
+    /// Kite v1.4 continuous shaping & timing parameters (`rev 3`).
+    pub shape_adv: ShapeAdvConfig,
+    /// Enable randomized connection lifetime `CARRIER_DRAIN` (`LogNormal(480s, 0.6)`, max `2700s`).
+    pub conn_lifetime_enabled: bool,
 }
 
 impl Default for KiteConnectOptions {
@@ -1200,11 +1454,17 @@ impl Default for KiteConnectOptions {
             on_profile_applied: None,
             extra_root_certs_der: Vec::new(),
             lowat_ctrl: CarrierLowatControl::default(),
+            credential_carrier: CredentialCarrier::Authorization,
+            channel_paths: Vec::new(),
+            noise_paths: Vec::new(),
+            noise_streams_enabled: false,
+            shape_adv: ShapeAdvConfig::default(),
+            conn_lifetime_enabled: false,
         }
     }
 }
 
-/// Single-owner first-frame intent carried inside a Kite v1.2/v1.3 (`Version = 0x03`) 3-RTT `EarlyEnvelope` (§5.1, C2).
+/// Single-owner first-frame intent carried inside a Kite v1.2/v1.3/v1.4 (`Version = 0x03`) 3-RTT `EarlyEnvelope` (§5.1, C2).
 #[derive(Debug, Clone)]
 pub struct FirstFrameIntent {
     pub addr: TargetAddr,
@@ -1214,9 +1474,10 @@ pub struct FirstFrameIntent {
 }
 
 impl KiteConnectOptions {
-    /// Kite v1.2/v1.3 (`Version = 0x03`) with true 3-RTT EarlyEnvelope `POST /v1/sync/channel`,
-    /// native UDP, 16 MiB credit ceiling, and browser TLS/H2 fingerprint alignment.
-    pub fn v1_2() -> Self {
+    /// Kite v1.4 (`Version = 0x03`) with true 3-RTT EarlyEnvelope `POST`, browser headers,
+    /// variable-length `__k` Cookie credential, dynamic paths, H2 noise streams, native UDP,
+    /// 16 MiB credit ceiling, and browser TLS/H2 fingerprint alignment.
+    pub fn v1_4() -> Self {
         Self {
             protocol_version: PROTOCOL_VERSION_V1_2,
             one_step_auth: true,
@@ -1224,12 +1485,23 @@ impl KiteConnectOptions {
             on_profile_applied: None,
             extra_root_certs_der: Vec::new(),
             lowat_ctrl: CarrierLowatControl::default(),
+            credential_carrier: CredentialCarrier::Cookie,
+            channel_paths: Vec::new(),
+            noise_paths: Vec::new(),
+            noise_streams_enabled: true,
+            shape_adv: ShapeAdvConfig::default(),
+            conn_lifetime_enabled: true,
         }
     }
 
-    /// Alias transitioning v1.1 callers to Kite v1.2/v1.3 (`Version = 0x03`, per D4).
+    /// Kite v1.2/v1.3/v1.4 (`Version = 0x03`) default 3-RTT options.
+    pub fn v1_2() -> Self {
+        Self::v1_4()
+    }
+
+    /// Alias transitioning v1.1 callers to Kite v1.4 (`Version = 0x03`, per D4).
     pub fn v1_1() -> Self {
-        Self::v1_2()
+        Self::v1_4()
     }
 
     pub fn with_fingerprint(mut self, fingerprint: ClientFingerprint) -> Self {
@@ -1249,6 +1521,36 @@ impl KiteConnectOptions {
 
     pub fn with_lowat_ctrl(mut self, lowat_ctrl: CarrierLowatControl) -> Self {
         self.lowat_ctrl = lowat_ctrl;
+        self
+    }
+
+    pub fn with_credential_carrier(mut self, carrier: CredentialCarrier) -> Self {
+        self.credential_carrier = carrier;
+        self
+    }
+
+    pub fn with_channel_paths(mut self, paths: Vec<String>) -> Self {
+        self.channel_paths = paths;
+        self
+    }
+
+    pub fn with_noise_paths(mut self, paths: Vec<String>) -> Self {
+        self.noise_paths = paths;
+        self
+    }
+
+    pub fn with_noise_streams_enabled(mut self, enabled: bool) -> Self {
+        self.noise_streams_enabled = enabled;
+        self
+    }
+
+    pub fn with_shape_adv(mut self, shape_adv: ShapeAdvConfig) -> Self {
+        self.shape_adv = shape_adv;
+        self
+    }
+
+    pub fn with_conn_lifetime_enabled(mut self, enabled: bool) -> Self {
+        self.conn_lifetime_enabled = enabled;
         self
     }
 }
@@ -1653,13 +1955,14 @@ impl SharedCarrierState {
     }
 }
 
-/// Client-side handle to an established physical Kite v1.0 carrier (one TLS 1.3 + H2 connection).
+/// Client-side handle to an established physical Kite carrier (one TLS 1.3 + H2 connection).
 #[derive(Clone)]
 pub struct KiteClientCarrier {
     cmd_tx: mpsc::UnboundedSender<WriterCmd>,
     writer_notify: Arc<Notify>,
     shared: Arc<Mutex<SharedCarrierState>>,
     _h2_client: Arc<h2::client::SendRequest<Bytes>>,
+    noise_ctrl: Option<Arc<NoiseStreamController>>,
 }
 
 impl KiteClientCarrier {
@@ -1904,6 +2207,17 @@ impl KiteClientCarrier {
             .unwrap_or_default()
             .as_secs() as u32;
 
+        // Pick dynamic channel path from pool (Kite v1.4 D4); path_raw is bound directly into AAD!
+        let channel_path: String = if !opts.channel_paths.is_empty() {
+            let idx = rand::thread_rng().gen_range(0..opts.channel_paths.len());
+            opts.channel_paths[idx].clone()
+        } else if opts.credential_carrier == CredentialCarrier::Cookie {
+            let idx = rand::thread_rng().gen_range(0..DEFAULT_CHANNEL_PATH_POOL.len());
+            DEFAULT_CHANNEL_PATH_POOL[idx].to_string()
+        } else {
+            PATH_SYNC_CHANNEL.to_string()
+        };
+
         // One-shot seal (D3): fresh ek_priv + nonce_auth inside, K_early zeroized immediately.
         let sealed = seal_early_once(
             cfg.key_epoch,
@@ -1912,7 +2226,7 @@ impl KiteClientCarrier {
             &cfg.user_secret,
             now_unix,
             &authority_norm,
-            PATH_SYNC_CHANNEL,
+            &channel_path,
             &tls_binding,
             &early_pt,
         )?;
@@ -1921,19 +2235,31 @@ impl KiteClientCarrier {
             *b = 0;
         }
 
-        let post_auth = format!("Bearer {}", sealed.auth_token_123);
-        let uri_channel: Uri = format!("https://{}{}", cfg.authority, PATH_SYNC_CHANNEL)
+        let uri_channel: Uri = format!("https://{}{}", cfg.authority, channel_path)
             .parse()
             .map_err(http::Error::from)?;
-        let req_post = Request::builder()
-            .method(Method::POST)
-            .uri(uri_channel)
-            .header(
-                "authorization",
-                HeaderValue::from_str(&post_auth).map_err(http::Error::from)?,
-            )
-            .header("content-type", "application/octet-stream")
-            .body(())?;
+        let resolved_fp = opts.fingerprint.resolve();
+        let mut req_builder = Request::builder().method(Method::POST).uri(uri_channel);
+        req_builder = apply_browser_post_headers(req_builder, resolved_fp, &cfg.authority);
+        req_builder = match opts.credential_carrier {
+            CredentialCarrier::Cookie => {
+                // v1.4 D5: carry AuthToken ONLY in variable-length `__k` Cookie (NO Authorization header!).
+                let mut rng = rand::thread_rng();
+                let cookie_val = format_auth_cookie_header(&sealed.auth_token_123, &mut rng);
+                req_builder.header(
+                    "cookie",
+                    HeaderValue::from_str(&cookie_val).map_err(http::Error::from)?,
+                )
+            }
+            CredentialCarrier::Authorization => {
+                let post_auth = format!("Bearer {}", sealed.auth_token_123);
+                req_builder.header(
+                    "authorization",
+                    HeaderValue::from_str(&post_auth).map_err(http::Error::from)?,
+                )
+            }
+        };
+        let req_post = req_builder.body(())?;
 
         let (chan_resp_fut, mut send_stream) = h2_client.send_request(req_post, false)?;
 
@@ -2088,6 +2414,27 @@ impl KiteClientCarrier {
             drop(win_expand_tx);
         }
 
+        // Build optional H2 Cover noise-stream controller (Kite v1.4 D10)
+        let noise_ctrl = if opts.noise_streams_enabled {
+            let paths = if !opts.noise_paths.is_empty() {
+                opts.noise_paths.clone()
+            } else {
+                DEFAULT_NOISE_PATH_POOL
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            };
+            Some(Arc::new(NoiseStreamController::new(
+                h2_client.clone(),
+                cfg.authority.clone(),
+                resolved_fp,
+                paths,
+                opts.shape_adv.clone(),
+            )))
+        } else {
+            None
+        };
+
         // Verified! Spawn carrier and pre-register stream 1 if an early STREAM_OPEN was sent (§5.2 #6).
         let (carrier, early_stream) = Self::from_h2_channel_streams_v3(
             h2_client,
@@ -2104,6 +2451,9 @@ impl KiteClientCarrier {
             early_meta,
             opts.lowat_ctrl,
             Some(io_wake),
+            opts.shape_adv,
+            opts.conn_lifetime_enabled,
+            noise_ctrl,
         );
         Ok((carrier, early_stream))
     }
@@ -2293,7 +2643,7 @@ impl KiteClientCarrier {
         Ok(carrier)
     }
 
-    /// Construct a Kite v1.2/v1.3 (`Version = 0x03`) client carrier, optionally pre-registering stream 1
+    /// Construct a Kite v1.2/v1.3/v1.4 (`Version = 0x03`) client carrier, optionally pre-registering stream 1
     /// that was already transmitted inside `EarlyEnvelope` (§5.2 #6).
     #[allow(clippy::too_many_arguments)]
     fn from_h2_channel_streams_v3(
@@ -2311,6 +2661,9 @@ impl KiteClientCarrier {
         early_stream_meta: Option<(StreamKind, usize)>,
         lowat_ctrl: CarrierLowatControl,
         io_wake: Option<IoWakeHandle>,
+        shape_adv: ShapeAdvConfig,
+        conn_lifetime_enabled: bool,
+        noise_ctrl: Option<Arc<NoiseStreamController>>,
     ) -> (Self, Option<KiteStream>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let writer_notify = Arc::new(Notify::new());
@@ -2423,6 +2776,8 @@ impl KiteClientCarrier {
                 EndpointRole::Client,
                 rng,
                 io_wake,
+                shape_adv,
+                conn_lifetime_enabled,
             )
             .await;
         });
@@ -2433,6 +2788,7 @@ impl KiteClientCarrier {
                 writer_notify,
                 shared,
                 _h2_client: Arc::new(h2_client),
+                noise_ctrl,
             },
             early_stream,
         )
@@ -2577,6 +2933,8 @@ impl KiteClientCarrier {
                 EndpointRole::Client,
                 rng,
                 None,
+                ShapeAdvConfig::default(),
+                false,
             )
             .await;
         });
@@ -2586,6 +2944,7 @@ impl KiteClientCarrier {
             writer_notify,
             shared,
             _h2_client: Arc::new(h2_client),
+            noise_ctrl: None,
         }
     }
 
@@ -2764,6 +3123,9 @@ impl KiteClientCarrier {
             .map_err(|_| TransportError::CarrierClosed)?;
         self.writer_notify.notify_one();
         let (stream_id, event_rx, send_buf) = rx.await.map_err(|_| TransportError::CarrierClosed)??;
+        if let Some(ref noise) = self.noise_ctrl {
+            noise.on_stream_opened();
+        }
         Ok(KiteStream::new(
             stream_id,
             self.cmd_tx.clone(),
@@ -3051,6 +3413,8 @@ impl KiteServerCarrier {
                 EndpointRole::Server,
                 rng,
                 io_wake,
+                ShapeAdvConfig::default(),
+                false,
             )
             .await;
         });
@@ -4021,10 +4385,19 @@ async fn run_carrier_writer(
     role: EndpointRole,
     mut rng: StdRng,
     io_wake: Option<IoWakeHandle>,
+    shape_adv: ShapeAdvConfig,
+    conn_lifetime_enabled: bool,
 ) {
     let mut scheduler = TrafficScheduler::new(manifest.clone(), shaping_enabled);
     let mut pending_opens: PendingAdmissionQueue<PendingOpenEntry> =
         PendingAdmissionQueue::new(&manifest);
+    let use_continuous_v1_4 = manifest.tier_id >= 3;
+    let mut conn_lifetime_deadline: Option<Instant> = if conn_lifetime_enabled && role == EndpointRole::Client {
+        let secs = shape_adv.sample_conn_lifetime_secs(&mut rng);
+        Some(Instant::now() + Duration::from_secs(secs))
+    } else {
+        None
+    };
 
     let mut control_queue: VecDeque<QueuedControlFrame> = VecDeque::new();
     // P1-3: Control frames (e.g. rapid local RST) whose stream's OPEN is still queued in `data_queue`.
@@ -4259,10 +4632,19 @@ async fn run_carrier_writer(
                                     now,
                                 );
                             }
-                            // P1-g / F4: Emit first RTCD slot pacing business bytes strictly <= slot.bytes
-                            let slot = match role {
-                                EndpointRole::Client => manifest.sample_uplink_slot(&mut rng),
-                                EndpointRole::Server => manifest.sample_downlink_slot(&mut rng),
+                            // P1-g / F4 / v1.4 D2: On tier >= 3 sample interactive State A slot bytes & dt_ms
+                            // continuously from `ShapeAdvConfig` (eliminates discrete fixed-dt spikes!).
+                            let (slot_bytes, slot_dt_ms) = if use_continuous_v1_4 {
+                                (
+                                    shape_adv.interactive_frame_len(&mut rng),
+                                    shape_adv.sample_state_a_dt_ms(&mut rng),
+                                )
+                            } else {
+                                let slot = match role {
+                                    EndpointRole::Client => manifest.sample_uplink_slot(&mut rng),
+                                    EndpointRole::Server => manifest.sample_downlink_slot(&mut rng),
+                                };
+                                (slot.bytes, slot.dt_ms)
                             };
                             let slot_frames = pack_state_a_slot(
                                 &shared,
@@ -4274,13 +4656,13 @@ async fn run_carrier_writer(
                                 &mut state_a_emit_queue,
                                 &mut progress,
                                 &mut rr_cursor,
-                                slot.bytes,
+                                slot_bytes,
                                 high_wm,
                                 now,
                             );
                             state_a_emit_queue.extend(slot_frames);
                             if !high_wm {
-                                rt.next_slot_at = now + Duration::from_millis(slot.dt_ms);
+                                rt.next_slot_at = now + Duration::from_millis(slot_dt_ms);
                             } else {
                                 rt.remaining_tail_slots = 0;
                             }
@@ -4290,9 +4672,17 @@ async fn run_carrier_writer(
                             && now < rtcd_deadline
                         {
                             rt.remaining_tail_slots -= 1;
-                            let slot = match role {
-                                EndpointRole::Client => manifest.sample_uplink_slot(&mut rng),
-                                EndpointRole::Server => manifest.sample_downlink_slot(&mut rng),
+                            let (slot_bytes, tail_dt) = if use_continuous_v1_4 {
+                                (
+                                    shape_adv.interactive_frame_len(&mut rng),
+                                    Duration::from_millis(shape_adv.sample_state_a_dt_ms(&mut rng)),
+                                )
+                            } else {
+                                let slot = match role {
+                                    EndpointRole::Client => manifest.sample_uplink_slot(&mut rng),
+                                    EndpointRole::Server => manifest.sample_downlink_slot(&mut rng),
+                                };
+                                (slot.bytes, rt.tail_dt)
                             };
                             let slot_frames = pack_state_a_slot(
                                 &shared,
@@ -4304,12 +4694,12 @@ async fn run_carrier_writer(
                                 &mut state_a_emit_queue,
                                 &mut progress,
                                 &mut rr_cursor,
-                                slot.bytes,
+                                slot_bytes,
                                 high_wm,
                                 now,
                             );
                             state_a_emit_queue.extend(slot_frames);
-                            rt.next_slot_at = now + rt.tail_dt;
+                            rt.next_slot_at = now + tail_dt;
                         }
 
                         let rtcd_done = rt.batch_admitted && rt.remaining_tail_slots == 0;
@@ -4386,6 +4776,31 @@ async fn run_carrier_writer(
                             tail_dt: Duration::from_millis(tail.dt_ms),
                         });
                     }
+                }
+            }
+        }
+
+        // 4b. Kite v1.4 L2 connection lifetime cap: gracefully emit CARRIER_DRAIN(15_000) on expiry
+        if let Some(life_dl) = conn_lifetime_deadline {
+            if now >= life_dl {
+                conn_lifetime_deadline = None;
+                let should_drain = {
+                    let mut st = shared.lock().unwrap();
+                    if st.validator.drain_deadline.is_none() {
+                        st.validator.apply_drain(15_000, now);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_drain {
+                    if control_queue.is_empty() {
+                        progress.anchor_control_queued(now);
+                    }
+                    control_queue.push_back(QueuedControlFrame {
+                        stream_id: 0,
+                        frame: make_carrier_drain_frame(15_000),
+                    });
                 }
             }
         }
@@ -4736,7 +5151,82 @@ async fn run_carrier_writer(
                     });
                 } else {
                     state_b_flush_deadline = None;
-                    if send_stream.capacity() >= STATE_B_H2_DATA_PAYLOAD {
+                    let is_v1_4_tail = use_continuous_v1_4 && data_queue_bytes < STATE_B_H2_DATA_PAYLOAD;
+                    if is_v1_4_tail {
+                        // Kite v1.4 §3: State B tail adds ONLY U[0, tail_pad_max] (<= 255 B), NEVER inflating a small tail to 16,375 B!
+                        let target_len = if high_wm {
+                            data_queue_bytes.min(STATE_B_H2_DATA_PAYLOAD)
+                        } else {
+                            shape_adv.tail_frame_len(&mut rng, data_queue_bytes)
+                        };
+                        let avail = send_stream.capacity();
+                        if avail >= target_len && avail > 0 {
+                            let budget = target_len.min(STATE_B_H2_DATA_PAYLOAD);
+                            let mut batch: Vec<RawFrame> = Vec::new();
+                            let mut meta: Vec<(FrameType, u32, usize)> = Vec::new();
+                            let mut total_len = 0usize;
+                            while let Some(front) = data_queue.front() {
+                                let flen = front.encoded_len();
+                                if !batch.is_empty() && total_len + flen > budget {
+                                    break;
+                                }
+                                let frame = data_queue.pop_front().unwrap();
+                                data_queue_bytes = data_queue_bytes.saturating_sub(flen);
+                                let data_len = if frame.frame_type == FrameType::StreamData {
+                                    frame.payload.len()
+                                } else {
+                                    0
+                                };
+                                meta.push((frame.frame_type, frame.stream_id, data_len));
+                                total_len += flen;
+                                batch.push(frame);
+                                if total_len >= budget {
+                                    break;
+                                }
+                            }
+                            if !high_wm && total_len < budget {
+                                let pad = (budget - total_len).min(shape_adv.tail_pad_max);
+                                if let Some(last) = batch.last_mut() {
+                                    if pad > 0 && last.pad_len == 0 && (last.flags & FLAG_EXT_PAD) == 0 {
+                                        last.pad_len = pad as u16;
+                                        total_len += pad;
+                                    }
+                                }
+                            }
+                            encode_buf.clear();
+                            encode_buf.reserve(total_len);
+                            let mut encode_ok = true;
+                            for frame in &batch {
+                                if frame.encode(&mut encode_buf).is_err() {
+                                    encode_ok = false;
+                                    break;
+                                }
+                            }
+                            if !encode_ok {
+                                shared.lock().unwrap().close_all_streams();
+                                return;
+                            }
+                            let piece = encode_buf.split().freeze();
+                            if send_stream.send_data(piece, false).is_err() {
+                                shared.lock().unwrap().close_all_streams();
+                                return;
+                            }
+                            has_sent_any_frame = true;
+                            reserved_target = 0;
+                            on_frames_emitted(
+                                &meta,
+                                &shared,
+                                &mut queued_open_sids,
+                                &mut deferred_after_open,
+                                &mut control_queue,
+                                &mut progress,
+                                Instant::now(),
+                            );
+                            continue;
+                        } else {
+                            want_capacity = Some(target_len.max(1).min(STATE_B_H2_DATA_PAYLOAD));
+                        }
+                    } else if send_stream.capacity() >= STATE_B_H2_DATA_PAYLOAD {
                         match pack_state_b_chunk_with_lens(&mut data_queue, high_wm) {
                             Ok(Some((chunk_16375, meta))) => {
                                 data_queue_bytes = data_queue.iter().map(|f| f.encoded_len()).sum();
@@ -4972,6 +5462,9 @@ async fn run_carrier_writer(
             if !drain_expired_handled {
                 consider(dl);
             }
+        }
+        if let Some(dl) = conn_lifetime_deadline {
+            consider(dl);
         }
         match scheduler.state {
             ShapingState::StateA {

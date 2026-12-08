@@ -50,12 +50,14 @@ use kite_core::{
     H2_V1_2_INITIAL_CONN_WINDOW, H2_V1_2_INITIAL_STREAM_WINDOW, PATH_SYNC_CHANNEL,
     PATH_SYNC_SESSION, PREAUTH_BUDGET_BYTES_DEFAULT, PREAUTH_BUDGET_BYTES_HARD_MAX,
     PREAUTH_MAX_CONNS_DEFAULT, PREAUTH_MAX_CONNS_HARD_MAX, PROTOCOL_VERSION_V1_2, RAW_TOKEN_LEN,
-    SESSION_TOKEN_B64_LEN,
+    SESSION_TOKEN_B64_LEN, extract_auth_cookie_token,
 };
 
 use crate::config::CredentialStore;
 use crate::cover::{
-    bad_request_response, handle_cover_request, log_http_request, too_many_requests_response,
+    CoverConfig, apply_cover_baseline_headers, bad_request_response,
+    handle_cover_request_with_config, log_http_request, serve_http1_cover_connection,
+    too_many_requests_response,
 };
 use crate::ratelimit::{AntiDosLimiter, MAX_CONN_AUTH_FAILURES};
 use crate::stats::{ConnectionGuard, CountingTcpStream, StatsAndRegistry};
@@ -308,8 +310,10 @@ pub struct KiteServerOptions {
     pub limiter: AntiDosLimiter,
     /// v1.0 (`0x01`) shaping manifest (frozen `baseline_v1()`).
     pub manifest: TierManifest,
-    /// v1.2 (`0x03`) low-overhead shaping manifest (`v1_2_low_overhead()`, `tier_id: 2`, P0 #5).
+    /// v1.4 (`0x03`) continuous traffic-shaping manifest (`v1_4_continuous()`, `tier_id: 3`, D2).
     pub manifest_v1_2: TierManifest,
+    /// Same-process Cover backend configuration (BuiltinHtml / StaticDir / ReverseProxy; v1.4 D7).
+    pub cover: CoverConfig,
     /// `false` = `T7-OFF` (disable Kite auth/channel middleware; all requests go to Cover).
     pub kite_enabled: bool,
     /// `false` = `Ablation-OFF` (auth enabled, traffic shaping disabled).
@@ -343,7 +347,8 @@ impl KiteServerOptions {
             udp_limits: UdpNodeLimits::default_production(),
             limiter: AntiDosLimiter::default_production(),
             manifest: TierManifest::baseline_v1(),
-            manifest_v1_2: TierManifest::v1_2_low_overhead(),
+            manifest_v1_2: TierManifest::v1_4_continuous(),
+            cover: CoverConfig::default(),
             kite_enabled: true,
             shaping_enabled: true,
             connect_timeout: Duration::from_millis(kite_core::DEFAULT_CONNECT_TIMEOUT_MS),
@@ -512,9 +517,33 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
                         lowat_ctrl.close();
                         return;
                     };
-                    // Explicitly verify negotiated ALPN is strictly `h2` (v1.1 TLS alignment)
-                    if tls_stream.get_ref().1.alpn_protocol() != Some(b"h2") {
-                        tracing::debug!(peer = %peer_addr, "non-h2 ALPN rejected before H2 handshake");
+                    // Kite v1.4 D6 Hard Security Redline:
+                    // ONLY `TLSv1_3` + `ALPN == h2` may export the TLS 1.3 Exporter binding and
+                    // enter Kite authentication. `TLS 1.2 + h2` and ALL `http/1.1` / no-ALPN
+                    // connections route strictly to Cover (0 KEM, 0 Exporter, 0 Kite upgrade)!
+                    let negotiated_alpn = tls_stream.get_ref().1.alpn_protocol().map(|p| p.to_vec());
+                    let negotiated_ver = tls_stream.get_ref().1.protocol_version();
+                    let is_tls13_h2 = negotiated_ver == Some(rustls::ProtocolVersion::TLSv1_3)
+                        && negotiated_alpn.as_deref() == Some(b"h2");
+                    if !is_tls13_h2 {
+                        if negotiated_alpn.as_deref() == Some(b"h2") {
+                            serve_h2_cover_only(
+                                tls_stream,
+                                peer_addr,
+                                opts.cover.clone(),
+                                opts.h2_handshake_timeout,
+                                opts.h2_idle_timeout,
+                            )
+                            .await;
+                        } else {
+                            serve_http1_cover_connection(
+                                tls_stream,
+                                opts.cover.clone(),
+                                opts.h2_handshake_timeout,
+                            )
+                            .await;
+                        }
+                        drop(preauth_slot);
                         lowat_ctrl.close();
                         return;
                     }
@@ -550,6 +579,68 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
             }
         });
     }
+}
+
+/// Cover-only HTTP/2 driver for downgraded `TLS 1.2 + h2` connections (Kite v1.4 D6 redline).
+/// NEVER exports TLS Exporter, NEVER runs Kite authentication, NEVER expands H2 windows.
+async fn serve_h2_cover_only<IO>(
+    io: IO,
+    peer_addr: SocketAddr,
+    cover_cfg: CoverConfig,
+    handshake_timeout: Duration,
+    idle_timeout: Duration,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut h2_conn = match timeout(
+        handshake_timeout,
+        build_h2_server_builder_preauth().handshake(io),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        _ => return,
+    };
+
+    loop {
+        match timeout(idle_timeout, h2_conn.accept()).await {
+            Ok(Some(Ok((req, respond)))) => {
+                let method = req.method().clone();
+                let path_raw = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| req.uri().path().to_string());
+                let headers = req.headers().clone();
+                let cfg = cover_cfg.clone();
+                tokio::spawn(async move {
+                    let (r, b) =
+                        handle_cover_request_with_config(&cfg, &method, &path_raw, &headers).await;
+                    send_simple_response(respond, r, b);
+                });
+            }
+            _ => break,
+        }
+    }
+    tracing::debug!(peer = %peer_addr, "closed TLS 1.2 + h2 cover-only connection");
+}
+
+/// Extract the `0x03` / `0x01` POST credential with v1.4 dual-compatibility:
+/// 1. Prefer `Cookie: ...; __k=<123..=160 B64URL>` (across all HTTP/2 `cookie` header fields; D5).
+/// 2. Fall back to legacy `Authorization: Bearer <token>` for rolling upgrade compatibility.
+fn extract_presented_post_credential(headers: &HeaderMap) -> Option<String> {
+    for val in headers.get_all("cookie") {
+        if let Ok(s) = val.to_str() {
+            if let Some(tok_123) = extract_auth_cookie_token(s) {
+                return Some(tok_123.to_string());
+            }
+        }
+    }
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|s| s.to_string())
 }
 
 /// Coding Note #2 + K4 + P1-8 + P1-10:
@@ -882,7 +973,7 @@ async fn handle_http_request(
             .and_then(|s| s.strip_prefix("Bearer "));
 
         let Some(tok) = token_123 else {
-            let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+            let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
             send_simple_response(respond, r, b);
             return;
         };
@@ -894,8 +985,8 @@ async fn handle_http_request(
             None
         };
         let Some(raw_92) = decoded_raw else {
-            // Failed Stage 3 -> Cover 401 unmodified, does NOT consume Stage 4 KEM quota!
-            let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+            // Failed Stage 3 -> Cover unmodified, does NOT consume Stage 4 KEM quota!
+            let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
             send_simple_response(respond, r, b);
             return;
         };
@@ -914,7 +1005,7 @@ async fn handle_http_request(
             let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                 too_many_requests_response(&method, &path_raw, &headers)
             } else {
-                handle_cover_request(&method, &path_raw, &headers)
+                handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
             };
             send_simple_response(respond, r, b);
             return;
@@ -944,7 +1035,7 @@ async fn handle_http_request(
                 let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                     too_many_requests_response(&method, &path_raw, &headers)
                 } else {
-                    handle_cover_request(&method, &path_raw, &headers)
+                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                 };
                 send_simple_response(respond, r, b);
                 return;
@@ -955,7 +1046,7 @@ async fn handle_http_request(
             let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                 too_many_requests_response(&method, &path_raw, &headers)
             } else {
-                handle_cover_request(&method, &path_raw, &headers)
+                handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
             };
             send_simple_response(respond, r, b);
             return;
@@ -973,14 +1064,14 @@ async fn handle_http_request(
         let body_json = match encode_auth_response_json(session_token.as_str(), &mac_b64) {
             Ok(s) => s,
             Err(_) => {
-                let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
                 send_simple_response(respond, r, b);
                 return;
             }
         };
 
         // Transition connection-private state: UNAUTH -> AUTHED (only if still UNAUTH)
-        {
+        let transition_err: Option<bool> = {
             let mut ctx = conn_ctx.lock().unwrap();
             match ctx.state {
                 ConnAuthState::Unauth => {
@@ -991,19 +1082,25 @@ async fn handle_http_request(
                         secret_hash,
                         session_token,
                     };
+                    None
                 }
                 _ => {
-                    let (r, b) = if ctx.auth_failures >= MAX_CONN_AUTH_FAILURES {
-                        too_many_requests_response(&method, &path_raw, &headers)
-                    } else {
+                    let over = ctx.auth_failures >= MAX_CONN_AUTH_FAILURES;
+                    if !over {
                         ctx.auth_failures = ctx.auth_failures.saturating_add(1);
-                        handle_cover_request(&method, &path_raw, &headers)
-                    };
-                    drop(ctx);
-                    send_simple_response(respond, r, b);
-                    return;
+                    }
+                    Some(over)
                 }
             }
+        };
+        if let Some(over) = transition_err {
+            let (r, b) = if over {
+                too_many_requests_response(&method, &path_raw, &headers)
+            } else {
+                handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
+            };
+            send_simple_response(respond, r, b);
+            return;
         }
 
         let resp = Response::builder()
@@ -1017,15 +1114,26 @@ async fn handle_http_request(
         return;
     }
 
-    // Route 2: POST /v1/sync/channel
-    // - 123-char AuthToken -> Kite v1.2 (0x03) true 3-RTT EarlyEnvelope (C1/C4/C5/D4)
-    // - 43-char SessionToken -> Kite v1.0 (0x01) 2-step flow (frozen)
-    // - Unreleased 0x02 single-step branch deleted per D4!
-    if method == Method::POST && path_raw == PATH_SYNC_CHANNEL {
-        let presented = headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "));
+    // Route 2: POST (ANY path for 0x03 credential-based upgrade per v1.4 D4/D5;
+    // legacy `/v1/sync/channel` also retains 43-char 0x01 SessionToken 2-step compatibility!)
+    // - 123-char AuthToken (via Cookie `__k=<123..160>` OR legacy `Authorization: Bearer <123>`)
+    //   -> Kite v1.4 (`0x03`) true 3-RTT EarlyEnvelope with `path_raw` bound into AAD (C1/C4/C5/D4)
+    // - 43-char SessionToken on `/v1/sync/channel` -> Kite v1.0 (`0x01`) 2-step flow (frozen)
+    // - Any other POST (missing or non-credential) -> falls through cleanly to Cover!
+    let presented_post = if method == Method::POST {
+        extract_presented_post_credential(&headers)
+    } else {
+        None
+    };
+    let is_v3_post_candidate =
+        presented_post.as_deref().is_some_and(|t| t.len() == AUTH_TOKEN_B64_LEN);
+    let is_v1_post_candidate = path_raw == PATH_SYNC_CHANNEL
+        && presented_post
+            .as_deref()
+            .is_some_and(|t| t.len() == SESSION_TOKEN_B64_LEN);
+
+    if method == Method::POST && (is_v3_post_candidate || is_v1_post_candidate) {
+        let presented = presented_post.as_deref();
 
         let (
             authed_version,
@@ -1042,14 +1150,14 @@ async fn handle_http_request(
                 .ok()
                 .filter(|v| v.len() == RAW_TOKEN_LEN);
             let Some(raw_92) = decoded_raw else {
-                let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
                 send_simple_response(respond, r, b);
                 return;
             };
 
             // Stage 4: heavy-crypto resource gate (identical on T7-OFF and Kite-ON)
             let Some(kem_permit) = opts.limiter.try_acquire_kem(peer_addr.ip()) else {
-                tracing::warn!(peer = %peer_addr, "KEM rate-limit triggered on 3-RTT /v1/sync/channel");
+                tracing::warn!(peer = %peer_addr, "KEM rate-limit triggered on 3-RTT POST");
                 let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
                 send_simple_response(respond, r, b);
                 return;
@@ -1067,7 +1175,7 @@ async fn handle_http_request(
                 let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                     too_many_requests_response(&method, &path_raw, &headers)
                 } else {
-                    handle_cover_request(&method, &path_raw, &headers)
+                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                 };
                 send_simple_response(respond, r, b);
                 return;
@@ -1078,7 +1186,7 @@ async fn handle_http_request(
                 .unwrap_or_default()
                 .as_secs();
             let creds = opts.credentials.load();
-            // D4: open_auth_header_v3 accepts ONLY Version == 0x03 (0x01/0x02/other -> UnsupportedVersion, NEVER reads body!)
+            // D4: open_auth_header_v3 accepts ONLY Version == 0x03 and binds the exact `path_raw` in AAD!
             let opened = match open_auth_header_v3(
                 tok,
                 &authority_norm,
@@ -1094,7 +1202,7 @@ async fn handle_http_request(
                     let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                         too_many_requests_response(&method, &path_raw, &headers)
                     } else {
-                        handle_cover_request(&method, &path_raw, &headers)
+                        handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                     };
                     send_simple_response(respond, r, b);
                     return;
@@ -1106,7 +1214,7 @@ async fn handle_http_request(
                 let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                     too_many_requests_response(&method, &path_raw, &headers)
                 } else {
-                    handle_cover_request(&method, &path_raw, &headers)
+                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                 };
                 send_simple_response(respond, r, b);
                 return;
@@ -1128,34 +1236,38 @@ async fn handle_http_request(
             };
 
             // C1 (§4.2): Atomically claim `Unauth -> EarlyPending(owner_id)` BEFORE reading body.
-            let owner_id = {
+            let claim_res: Result<u64, bool> = {
                 let mut ctx = conn_ctx.lock().unwrap();
                 match ctx.state {
                     ConnAuthState::Unauth => {
                         let oid = ctx.next_owner_id;
                         ctx.next_owner_id = ctx.next_owner_id.saturating_add(1);
                         ctx.state = ConnAuthState::EarlyPending { owner_id: oid };
-                        Some(oid)
+                        Ok(oid)
                     }
                     _ => {
                         let over = ctx.auth_failures >= MAX_CONN_AUTH_FAILURES;
                         if !over {
                             ctx.auth_failures = ctx.auth_failures.saturating_add(1);
                         }
-                        drop(ctx);
-                        drop(budget_ticket);
-                        drop(kem_permit);
-                        let (r, b) = if over {
-                            too_many_requests_response(&method, &path_raw, &headers)
-                        } else {
-                            handle_cover_request(&method, &path_raw, &headers)
-                        };
-                        send_simple_response(respond, r, b);
-                        return;
+                        Err(over)
                     }
                 }
-            }
-            .unwrap();
+            };
+            let owner_id = match claim_res {
+                Ok(oid) => oid,
+                Err(over) => {
+                    drop(budget_ticket);
+                    drop(kem_permit);
+                    let (r, b) = if over {
+                        too_many_requests_response(&method, &path_raw, &headers)
+                    } else {
+                        handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
+                    };
+                    send_simple_response(respond, r, b);
+                    return;
+                }
+            };
 
             // Attach RAII EarlyPendingGuard (transitions EarlyPending(owner) -> Closed & releases budget on ANY early return!)
             let mut early_guard = EarlyPendingGuard {
@@ -1194,7 +1306,7 @@ async fn handle_http_request(
                                 let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                                     too_many_requests_response(&method, &path_raw, &headers)
                                 } else {
-                                    handle_cover_request(&method, &path_raw, &headers)
+                                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                                 };
                                 send_simple_response(respond, r, b);
                                 return;
@@ -1208,11 +1320,11 @@ async fn handle_http_request(
                         }
                     }
                     Ok(Some(Err(_))) | Ok(None) | Err(_) => {
-                        // Premature EOF, RST, H2 error, or absolute timeout -> Closed, count failure, Cover 401
+                        // Premature EOF, RST, H2 error, or absolute timeout -> Closed, count failure, Cover
                         let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                             too_many_requests_response(&method, &path_raw, &headers)
                         } else {
-                            handle_cover_request(&method, &path_raw, &headers)
+                            handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                         };
                         send_simple_response(respond, r, b);
                         return;
@@ -1260,7 +1372,7 @@ async fn handle_http_request(
                 let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                     too_many_requests_response(&method, &path_raw, &headers)
                 } else {
-                    handle_cover_request(&method, &path_raw, &headers)
+                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                 };
                 send_simple_response(respond, r, b);
                 return;
@@ -1276,7 +1388,7 @@ async fn handle_http_request(
                     let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                         too_many_requests_response(&method, &path_raw, &headers)
                     } else {
-                        handle_cover_request(&method, &path_raw, &headers)
+                        handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                     };
                     send_simple_response(respond, r, b);
                     return;
@@ -1289,7 +1401,7 @@ async fn handle_http_request(
                     let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                         too_many_requests_response(&method, &path_raw, &headers)
                     } else {
-                        handle_cover_request(&method, &path_raw, &headers)
+                        handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                     };
                     send_simple_response(respond, r, b);
                     return;
@@ -1305,7 +1417,7 @@ async fn handle_http_request(
                 &early_envelope,
             );
             let Ok(etag) = encode_one_step_etag(session_token.as_str(), &mac_b64) else {
-                let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
                 send_simple_response(respond, r, b);
                 return;
             };
@@ -1314,7 +1426,7 @@ async fn handle_http_request(
             drop(opened); // ZeroizeOnDrop scrubs EarlyKeys immediately!
 
             // Linearization Point (§4.1 #5, §4.2): under conn_ctx lock, verify owner_id AND live credentials + key_epoch!
-            {
+            let commit_err: Option<bool> = {
                 let live_creds = opts.credentials.load();
                 let cred_ok = live_creds.key_epochs.contains_key(&authed_epoch)
                     && live_creds
@@ -1329,17 +1441,21 @@ async fn handle_http_request(
                         ctx.auth_failures = ctx.auth_failures.saturating_add(1);
                     }
                     ctx.state = ConnAuthState::Closed;
-                    drop(ctx);
-                    let (r, b) = if over {
-                        too_many_requests_response(&method, &path_raw, &headers)
-                    } else {
-                        handle_cover_request(&method, &path_raw, &headers)
-                    };
-                    send_simple_response(respond, r, b);
-                    return;
+                    Some(over)
+                } else {
+                    ctx.state = ConnAuthState::ChannelActive;
+                    early_guard.commit();
+                    None
                 }
-                ctx.state = ConnAuthState::ChannelActive;
-                early_guard.commit();
+            };
+            if let Some(over) = commit_err {
+                let (r, b) = if over {
+                    too_many_requests_response(&method, &path_raw, &headers)
+                } else {
+                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
+                };
+                send_simple_response(respond, r, b);
+                return;
             }
             // Connection promoted to ChannelActive: release pre-auth connection slot (C4)
             if let Some(mut g) = preauth_conn_slot.lock().unwrap().take() {
@@ -1366,7 +1482,7 @@ async fn handle_http_request(
                     && decode_strict_b64url(tok).is_ok_and(|v| v.len() == 32)
             });
             let Some(tok) = valid_stage3_session_tok else {
-                let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
                 send_simple_response(respond, r, b);
                 return;
             };
@@ -1375,7 +1491,7 @@ async fn handle_http_request(
                 let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                     too_many_requests_response(&method, &path_raw, &headers)
                 } else {
-                    handle_cover_request(&method, &path_raw, &headers)
+                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                 };
                 send_simple_response(respond, r, b);
                 return;
@@ -1416,7 +1532,7 @@ async fn handle_http_request(
                 let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                     too_many_requests_response(&method, &path_raw, &headers)
                 } else {
-                    handle_cover_request(&method, &path_raw, &headers)
+                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
                 };
                 send_simple_response(respond, r, b);
                 return;
@@ -1436,11 +1552,22 @@ async fn handle_http_request(
             )
         };
 
-        // §3.4 / §4.2: Send 200 OK (+ ETag for 0x03). If 200 write fails -> Closed, do NOT start carrier or count failure!
-        let mut resp_builder = Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/octet-stream")
-            .header("cache-control", "no-store");
+        // §3.4 / §4.2 / v1.4 §5.2: Send 200 OK (+ ETag for 0x03). The response body IS the Kite
+        // binary tunnel stream (NEVER inject Cover HTML into 0x03 200 OK body!).
+        let mut resp_builder = apply_cover_baseline_headers(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    "content-type",
+                    if authed_version == PROTOCOL_VERSION_V1_2 {
+                        "application/json"
+                    } else {
+                        "application/octet-stream"
+                    },
+                )
+                .header("cache-control", "no-store"),
+            &opts.cover,
+        );
         if let Some(etag) = one_step_etag {
             resp_builder = resp_builder.header("etag", etag);
         }
@@ -1572,7 +1699,7 @@ async fn handle_http_request(
     }
 
     // All other routes -> same-process Cover unmodified
-    let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+    let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
     send_simple_response(respond, r, b);
 }
 

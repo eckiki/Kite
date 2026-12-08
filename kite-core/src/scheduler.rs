@@ -33,9 +33,20 @@ pub const TIER_MANIFEST_V1_JCS: &str = r#"{"batch_coalesce_ms":20,"downlink_slot
 /// - Independent JCS hash so `PROFILE_PUSH` binds cleanly without colliding with `tier_id: 1`.
 pub const TIER_MANIFEST_V1_2_JCS: &str = r#"{"batch_coalesce_ms":2,"downlink_slots":[{"bytes":4096,"dt_ms":3,"w":2500},{"bytes":6144,"dt_ms":6,"w":3500},{"bytes":8192,"dt_ms":10,"w":2500},{"bytes":12288,"dt_ms":14,"w":1500}],"high_thresh_bytes":32768,"hysteresis_ms":80,"low_thresh_bytes":4096,"max_admission_wait_ms":1500,"max_batch_bytes":65568,"max_batch_streams":32,"max_pending_admission":64,"record_size_bytes":16384,"t_rtcd_max_ms":120,"t_slot_max_ms":20,"tail_dist":[{"cnt":0,"dt_ms":5,"w":7000},{"cnt":1,"dt_ms":8,"w":3000}],"tier_id":2,"uplink_slots":[{"bytes":4096,"dt_ms":2,"w":3000},{"bytes":6144,"dt_ms":4,"w":3500},{"bytes":8192,"dt_ms":6,"w":2500},{"bytes":12288,"dt_ms":8,"w":1000}]}"#;
 
+/// Frozen RFC 8785 JCS canonical `TierManifest v1.4` continuous-shaping profile (`tier_id: 3`).
+/// - Retains exact `16,375 B` State B bulk non-tail framing
+/// - Signals `run_carrier_writer` to sample interactive State A slots and tail padding continuously
+///   from `ShapeAdvConfig` instead of discrete table entries (eliminating D2 fixed-dt spikes).
+pub const TIER_MANIFEST_V1_4_JCS: &str = r#"{"batch_coalesce_ms":2,"downlink_slots":[{"bytes":4096,"dt_ms":3,"w":2500},{"bytes":6144,"dt_ms":6,"w":3500},{"bytes":8192,"dt_ms":10,"w":2500},{"bytes":12288,"dt_ms":14,"w":1500}],"high_thresh_bytes":32768,"hysteresis_ms":80,"low_thresh_bytes":4096,"max_admission_wait_ms":1500,"max_batch_bytes":65568,"max_batch_streams":32,"max_pending_admission":64,"record_size_bytes":16384,"shape_mode":"continuous_v1_4","t_rtcd_max_ms":120,"t_slot_max_ms":20,"tail_dist":[{"cnt":0,"dt_ms":5,"w":7000},{"cnt":1,"dt_ms":8,"w":3000}],"tier_id":3,"uplink_slots":[{"bytes":4096,"dt_ms":2,"w":3000},{"bytes":6144,"dt_ms":4,"w":3500},{"bytes":8192,"dt_ms":6,"w":2500},{"bytes":12288,"dt_ms":8,"w":1000}]}"#;
+
 /// Compute SHA-256 of the frozen v1.2 low-overhead `TIER_MANIFEST_V1_2_JCS`.
 pub fn v1_2_tier_manifest_hash() -> [u8; 32] {
     tier_manifest_hash(TIER_MANIFEST_V1_2_JCS)
+}
+
+/// Compute SHA-256 of the frozen v1.4 continuous-shaping `TIER_MANIFEST_V1_4_JCS`.
+pub fn v1_4_tier_manifest_hash() -> [u8; 32] {
+    tier_manifest_hash(TIER_MANIFEST_V1_4_JCS)
 }
 
 /// Exact sum of integer weights in every distribution table (`10000`).
@@ -171,6 +182,16 @@ impl TierManifest {
     /// Alias retained for callers transitioning from v1.1 -> v1.2 low-overhead shaping profile.
     pub fn v1_1_low_overhead() -> Self {
         Self::v1_2_low_overhead()
+    }
+
+    /// Kite v1.4 continuous-shaping profile (`tier_id: 3`, independent JCS hash):
+    /// - Preserves full `16,375 B` State B bulk non-tail framing
+    /// - Uses continuous `ShapeAdvConfig` distributions for State A interactive slots & tail padding (D2).
+    pub fn v1_4_continuous() -> Self {
+        let mut m = Self::v1_2_low_overhead();
+        m.tier_id = 3;
+        m.jcs_hash = v1_4_tier_manifest_hash();
+        m
     }
 
     /// Assert all three discrete integer weight tables sum to exactly `10,000`.

@@ -41,7 +41,8 @@ use kite_core::scheduler::TierManifest;
 use kite_core::transport::{
     CountingIo, KiteClientCarrier, KiteClientConfig, WriteProgressTracker, build_client_tls_config,
     build_h2_client_builder, build_h2_server_builder, build_server_tls_config,
-    export_tls_binding_client, export_tls_binding_server, send_h2_bytes, send_state_b_full_frame,
+    build_server_tls_config_tls13_only, export_tls_binding_client, export_tls_binding_server,
+    send_h2_bytes, send_state_b_full_frame,
 };
 use kite_core::{
     H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW, H2_MAX_CONCURRENT_STREAMS, H2_MAX_FRAME_SIZE,
@@ -862,8 +863,11 @@ async fn t1_5_four_network_level_tls_properties() {
     assert_eq!(c2, s2, "resumed handshake client/server Exporter must match");
     assert_ne!(c1, c2, "distinct connections MUST export distinct tls_binding");
 
-    // (3) Raw TLS 1.2-only ClientHello (no supported_versions TLS 1.3 ext) MUST be rejected by Kite server (P1-2)
+    // (3) Strict TLS 1.3-only config rejects TLS 1.2-only ClientHello (v1.4 dual-stack Cover
+    //     TLS 1.2 + downgrade auth rejection is verified in `v1_4_dpi_hardening_integration.rs`).
     {
+        let (cert13, key13, _) = generate_test_cert("sync.example.com");
+        let srv_tls13_only = build_server_tls_config_tls13_only(vec![cert13], key13).unwrap();
         // Minimal valid TLS 1.2 ClientHello (record 0x16 0x03 0x01, client_version 0x03 0x03, cipher 0xc02f)
         let tls12_client_hello: [u8; 52] = [
             0x16, 0x03, 0x01, 0x00, 0x2f, // TLS record header (47B handshake)
@@ -878,13 +882,13 @@ async fn t1_5_four_network_level_tls_properties() {
             0x00, 0x00, // extensions len = 0 (no TLS 1.3 supported_versions)
         ];
         let (mut c_io, s_io) = tokio::io::duplex(64 * 1024);
-        let acceptor = TlsAcceptor::from(Arc::clone(&srv_tls));
+        let acceptor = TlsAcceptor::from(srv_tls13_only);
         let srv_res = tokio::spawn(async move { acceptor.accept(s_io).await.is_err() });
         c_io.write_all(&tls12_client_hello).await.unwrap();
         c_io.flush().await.unwrap();
         let mut alert_buf = [0u8; 64];
         let _ = c_io.read(&mut alert_buf).await;
-        assert!(srv_res.await.unwrap(), "server MUST reject TLS 1.2 ClientHello");
+        assert!(srv_res.await.unwrap(), "TLS 1.3-only config MUST reject TLS 1.2 ClientHello");
     }
 
     // (4) Client with enable_early_data = true against Kite server (max_early_data_size = 0):
@@ -1109,7 +1113,7 @@ async fn t7_unauthenticated_equivalence_and_log_redaction() {
         }
     };
 
-    // Case 1: Missing Authorization on GET /v1/sync/session -> identical 401
+    // Case 1: Missing Authorization on GET /v1/sync/session -> identical Cover 404 (v1.4 D7)
     let r1_off = send_probe(
         addr_off,
         Request::builder()
@@ -1129,9 +1133,9 @@ async fn t7_unauthenticated_equivalence_and_log_redaction() {
     )
     .await;
     assert_eq!(r1_off, r1_on);
-    assert_eq!(r1_on.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(r1_on.0, StatusCode::NOT_FOUND);
 
-    // Case 2: Garbage Authorization on POST /v1/sync/channel -> identical 401
+    // Case 2: Garbage Authorization on POST /v1/sync/channel -> identical Cover 404 (v1.4 D7)
     let r2_off = send_probe(
         addr_off,
         Request::builder()
@@ -1153,7 +1157,7 @@ async fn t7_unauthenticated_equivalence_and_log_redaction() {
     )
     .await;
     assert_eq!(r2_off, r2_on);
-    assert_eq!(r2_on.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(r2_on.0, StatusCode::NOT_FOUND);
 
     // Case 3: Duplicate Authorization -> 400 Bad Request on BOTH sides
     let make_dup_auth = || {
@@ -1252,8 +1256,8 @@ async fn t7_unauthenticated_equivalence_and_log_redaction() {
     };
     let seq_off = probe_seq(addr_off, low_order_b64.clone()).await;
     let seq_on = probe_seq(addr_on, low_order_b64).await;
-    assert_eq!(seq_off, vec![401, 401, 401, 429, 429]);
-    assert_eq!(seq_on, vec![401, 401, 401, 429, 429]);
+    assert_eq!(seq_off, vec![404, 404, 404, 429, 429]);
+    assert_eq!(seq_on, vec![404, 404, 404, 429, 429]);
 
     // Case 6b (P1-e): Unknown KeyEpoch (0x99) 123-char Base64URL tokens execute matched
     // X25519+HKDF dummy work and return identical status sequences on T7-OFF and Kite-ON!
@@ -1268,12 +1272,12 @@ async fn t7_unauthenticated_equivalence_and_log_redaction() {
     assert_eq!(unk_epoch_b64.len(), 123);
     let unk_off = probe_seq(addr_off, unk_epoch_b64.clone()).await;
     let unk_on = probe_seq(addr_on, unk_epoch_b64).await;
-    assert_eq!(unk_off, vec![401, 401, 401, 429, 429]);
-    assert_eq!(unk_on, vec![401, 401, 401, 429, 429]);
+    assert_eq!(unk_off, vec![404, 404, 404, 429, 429]);
+    assert_eq!(unk_on, vec![404, 404, 404, 429, 429]);
 
     // Case 6c (F5): Known KeyEpoch (0x01) with valid non-low-order X25519 ek_pub + invalid ciphertext
     // MUST execute identical Step 1 KEM + 2x HKDF-Expand + ChaCha20-Poly1305 AEAD and return identical
-    // [401, 401, 401, 429, 429] on BOTH T7-OFF and Kite-ON!
+    // [404, 404, 404, 429, 429] on BOTH T7-OFF and Kite-ON!
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let mut known_ep_raw = [0x77u8; 92];
     known_ep_raw[0] = 0x01; // known server epoch
@@ -1286,8 +1290,8 @@ async fn t7_unauthenticated_equivalence_and_log_redaction() {
     assert_eq!(known_ep_b64.len(), 123);
     let known_off = probe_seq(addr_off, known_ep_b64.clone()).await;
     let known_on = probe_seq(addr_on, known_ep_b64).await;
-    assert_eq!(known_off, vec![401, 401, 401, 429, 429]);
-    assert_eq!(known_on, vec![401, 401, 401, 429, 429]);
+    assert_eq!(known_off, vec![404, 404, 404, 429, 429]);
+    assert_eq!(known_on, vec![404, 404, 404, 429, 429]);
 
     // Case 7: Unified logger redaction check (zero secret leakage)
     let mut hm = HeaderMap::new();

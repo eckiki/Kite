@@ -4,6 +4,7 @@ use std::net::Ipv6Addr;
 use std::path::PathBuf;
 
 use kite_core::tls_profile::ClientFingerprint;
+use kite_core::transport::CredentialCarrier;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
 
@@ -125,12 +126,16 @@ impl TryFrom<&OutboundKite> for Handler {
                     "kite invalid `client-fingerprint`: `{raw}` (expected auto, chrome, safari, or rustls)"
                 ))
             })?,
-            None => {
-                if udp {
-                    ClientFingerprint::Auto
-                } else {
-                    ClientFingerprint::Rustls
-                }
+            // v1.4: ALL clients use 0x03 and default to `Auto` (Chrome btls when compiled, else Rustls)
+            None => ClientFingerprint::Auto,
+        };
+        let credential_carrier = match s.credential_carrier.as_deref() {
+            None | Some("cookie") => CredentialCarrier::Cookie,
+            Some("authorization") | Some("bearer") => CredentialCarrier::Authorization,
+            Some(other) => {
+                return Err(crate::Error::InvalidConfig(format!(
+                    "kite invalid `credential-carrier`: `{other}` (expected cookie or authorization)"
+                )));
             }
         };
 
@@ -152,6 +157,11 @@ impl TryFrom<&OutboundKite> for Handler {
             udp,
             allow_udp_443,
             client_fingerprint,
+            credential_carrier,
+            channel_paths: s.channel_paths.clone().unwrap_or_default(),
+            noise_paths: s.noise_paths.clone().unwrap_or_default(),
+            noise_streams_enabled: s.noise_streams.unwrap_or(true),
+            conn_lifetime_enabled: s.conn_lifetime.unwrap_or(true),
             root_certs,
             profile_public_keys,
             profile_state_path: s.profile_state_path.as_ref().map(PathBuf::from),
@@ -187,6 +197,11 @@ mod tests {
             udp: None,
             allow_udp_443: None,
             client_fingerprint: None,
+            channel_paths: None,
+            noise_paths: None,
+            credential_carrier: None,
+            noise_streams: None,
+            conn_lifetime: None,
         }
     }
 

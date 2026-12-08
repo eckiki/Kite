@@ -1,4 +1,4 @@
-name: Kite v1.3 CI
+name: Kite v1.4 CI
 
 on:
   push:
@@ -26,13 +26,18 @@ jobs:
       - name: Verify production kite-core does NOT export test-only deterministic sealing (D3)
         run: cargo check -p kite-core --lib
 
-      - name: Run kite-core Appendix A / A-v1.2 KATs and v1.3 tests
+      - name: Run kite-core Appendix A / A-v1.2 KATs and v1.3/v1.4 DPI hardening tests
         run: cargo test -p kite-core --all-targets
 
-      - name: Run kite-server T1, T7, UDP, 3-RTT & v1.3 security/NAT integration tests
+      - name: Run kite-server T1, T7, UDP, 3-RTT, v1.3 security & v1.4 DPI hardening integration tests
         run: cargo test -p kite-server --all-targets
 
-      - name: Run clash-lib Kite v1.3 outbound unit tests (ring feature)
+      - name: Verify v1.4 DPI audit and active probe scripts
+        run: |
+          python3 -m py_compile tools/kite_dpi_audit.py
+          bash -n tools/kite_probe.sh
+
+      - name: Run clash-lib Kite v1.4 outbound unit tests (ring feature)
         run: cargo test -p clash-lib --lib --no-default-features --features zero_copy,ring kite
 
       - name: Verify BoringSSL (tls-btls) Chrome JA4, Brotli & cross-stack Exporter KAT (v1.3 #3)

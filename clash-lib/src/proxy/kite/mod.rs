@@ -31,12 +31,12 @@ use futures::{Sink, Stream};
 use kite_core::crypto::normalize_authority;
 use kite_core::frame::{BASE_HEADER_LEN, TargetAddr, encode_stream_open_payload, validate_fqdn};
 use kite_core::scheduler::{
-    TierManifest, baseline_tier_manifest_hash, v1_2_tier_manifest_hash,
+    TierManifest, baseline_tier_manifest_hash, v1_2_tier_manifest_hash, v1_4_tier_manifest_hash,
 };
 use kite_core::tls_profile::ClientFingerprint;
 use kite_core::transport::{
-    FirstFrameIntent, KiteClientCarrier, KiteClientConfig, KiteConnectOptions, KiteStream,
-    KiteUdpStream, ProfileAppliedCallback, StreamSlotReservation, TransportError,
+    CredentialCarrier, FirstFrameIntent, KiteClientCarrier, KiteClientConfig, KiteConnectOptions,
+    KiteStream, KiteUdpStream, ProfileAppliedCallback, StreamSlotReservation, TransportError,
     build_client_tls_config,
 };
 use kite_core::udp::{
@@ -454,6 +454,16 @@ pub struct HandlerOptions {
     pub allow_udp_443: bool,
     /// Client TLS & HTTP/2 fingerprint profile (`Auto`/`Chrome`/`Safari`/`Rustls`).
     pub client_fingerprint: ClientFingerprint,
+    /// Credential carrier (`Cookie` v1.4 default or `Authorization` legacy fallback; D5).
+    pub credential_carrier: CredentialCarrier,
+    /// Dynamic channel path pool (empty -> built-in pool; D4).
+    pub channel_paths: Vec<String>,
+    /// Cover noise GET path pool (empty -> built-in pool; D10).
+    pub noise_paths: Vec<String>,
+    /// Enable concurrent H2 Cover noise GET streams (D10).
+    pub noise_streams_enabled: bool,
+    /// Enable randomized carrier connection lifetime `CARRIER_DRAIN` (v1.4 L2).
+    pub conn_lifetime_enabled: bool,
     pub root_certs: RootCertStore,
     /// Optional Pure Ed25519 `(primary, backup)` public keys for `PROFILE_PUSH` (`0x9`).
     pub profile_public_keys: Option<([u8; 32], Option<[u8; 32]>)>,
@@ -1180,6 +1190,11 @@ struct LazyDialContext {
     user_secret: ZeroizedSecret32,
     shaping_enabled: bool,
     client_fingerprint: ClientFingerprint,
+    credential_carrier: CredentialCarrier,
+    channel_paths: Vec<String>,
+    noise_paths: Vec<String>,
+    noise_streams_enabled: bool,
+    conn_lifetime_enabled: bool,
     tls_config: Arc<rustls::ClientConfig>,
     profile_ctx: Option<ProfileVerifyContext>,
     profile_cb: Option<ProfileAppliedCallback>,
@@ -1229,6 +1244,11 @@ impl LazyDialContext {
             let user_secret = self.user_secret.clone();
             let shaping_enabled = self.shaping_enabled;
             let client_fingerprint = self.client_fingerprint;
+            let credential_carrier = self.credential_carrier;
+            let channel_paths = self.channel_paths.clone();
+            let noise_paths = self.noise_paths.clone();
+            let noise_streams_enabled = self.noise_streams_enabled;
+            let conn_lifetime_enabled = self.conn_lifetime_enabled;
             let tls_config = Arc::clone(&self.tls_config);
             let profile_ctx = self.profile_ctx.clone();
             let profile_cb = self.profile_cb.clone();
@@ -1247,7 +1267,12 @@ impl LazyDialContext {
                     one_step_auth: true,
                     fingerprint: client_fingerprint,
                     on_profile_applied: profile_cb,
-                    ..KiteConnectOptions::v1_2()
+                    credential_carrier,
+                    channel_paths,
+                    noise_paths,
+                    noise_streams_enabled,
+                    conn_lifetime_enabled,
+                    ..KiteConnectOptions::v1_4()
                 };
                 KiteClientCarrier::connect_over_stream_v3_with_intent(
                     raw_tcp,
@@ -1260,7 +1285,7 @@ impl LazyDialContext {
                         user_id,
                         user_secret: user_secret.0,
                         tls_config,
-                        manifest: TierManifest::v1_2_low_overhead(),
+                        manifest: TierManifest::v1_4_continuous(),
                         shaping_enabled,
                         profile_ctx,
                     },
@@ -1887,6 +1912,7 @@ impl Handler {
         let mut known_tiers = HashMap::new();
         known_tiers.insert(1u16, baseline_tier_manifest_hash());
         known_tiers.insert(2u16, v1_2_tier_manifest_hash());
+        known_tiers.insert(3u16, v1_4_tier_manifest_hash());
 
         let persisted_ver = self.persisted_profile_ver.load(Ordering::Acquire);
         let ctx = ProfileVerifyContext {
@@ -2036,6 +2062,11 @@ impl Handler {
             user_secret: self.opts.user_secret.clone(),
             shaping_enabled: self.opts.shaping_enabled,
             client_fingerprint: self.opts.client_fingerprint,
+            credential_carrier: self.opts.credential_carrier,
+            channel_paths: self.opts.channel_paths.clone(),
+            noise_paths: self.opts.noise_paths.clone(),
+            noise_streams_enabled: self.opts.noise_streams_enabled,
+            conn_lifetime_enabled: self.opts.conn_lifetime_enabled,
             tls_config: Arc::clone(&self.tls_config),
             profile_ctx,
             profile_cb,
@@ -2072,7 +2103,7 @@ impl Handler {
         let (profile_ctx, profile_cb) = self.build_profile_verify_context();
         let proto_ver = self.protocol_version();
         let manifest = if proto_ver == PROTOCOL_VERSION_V1_2 {
-            TierManifest::v1_2_low_overhead()
+            TierManifest::v1_4_continuous()
         } else {
             TierManifest::baseline_v1()
         };
@@ -2081,7 +2112,12 @@ impl Handler {
             one_step_auth: proto_ver == PROTOCOL_VERSION_V1_2,
             fingerprint: self.opts.client_fingerprint,
             on_profile_applied: profile_cb,
-            ..KiteConnectOptions::v1_2()
+            credential_carrier: self.opts.credential_carrier,
+            channel_paths: self.opts.channel_paths.clone(),
+            noise_paths: self.opts.noise_paths.clone(),
+            noise_streams_enabled: self.opts.noise_streams_enabled,
+            conn_lifetime_enabled: self.opts.conn_lifetime_enabled,
+            ..KiteConnectOptions::v1_4()
         };
         let cfg = KiteClientConfig {
             server_addr: format!("{}:{}", self.opts.server, self.opts.port),
@@ -2610,6 +2646,11 @@ mod tests {
             udp: false,
             allow_udp_443: false,
             client_fingerprint: ClientFingerprint::Rustls,
+            credential_carrier: CredentialCarrier::Cookie,
+            channel_paths: Vec::new(),
+            noise_paths: Vec::new(),
+            noise_streams_enabled: true,
+            conn_lifetime_enabled: true,
             root_certs: RootCertStore::empty(),
             profile_public_keys: Some((primary, Some(backup))),
             profile_state_path: Some(state_file.clone()),
@@ -2997,6 +3038,11 @@ mod tests {
             udp: false,
             allow_udp_443: false,
             client_fingerprint: ClientFingerprint::Rustls,
+            credential_carrier: CredentialCarrier::Cookie,
+            channel_paths: Vec::new(),
+            noise_paths: Vec::new(),
+            noise_streams_enabled: true,
+            conn_lifetime_enabled: true,
             root_certs: RootCertStore::empty(),
             profile_public_keys: None,
             profile_state_path: None,
@@ -3022,6 +3068,11 @@ mod tests {
             udp: true,
             allow_udp_443: false,
             client_fingerprint: ClientFingerprint::Auto,
+            credential_carrier: CredentialCarrier::Cookie,
+            channel_paths: Vec::new(),
+            noise_paths: Vec::new(),
+            noise_streams_enabled: true,
+            conn_lifetime_enabled: true,
             root_certs: RootCertStore::empty(),
             profile_public_keys: None,
             profile_state_path: None,

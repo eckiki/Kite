@@ -403,6 +403,16 @@ pub struct OutboundKite {
     pub allow_udp_443: Option<bool>,
     /// Client TLS/H2 fingerprint profile (`"auto"`, `"chrome"`, `"safari"`, `"rustls"`).
     pub client_fingerprint: Option<String>,
+    /// Optional dynamic `0x03` channel POST path pool (v1.4 D4; defaults to built-in realistic pool).
+    pub channel_paths: Option<Vec<String>>,
+    /// Optional H2 Cover noise GET path pool (v1.4 D10; defaults to built-in realistic pool).
+    pub noise_paths: Option<Vec<String>>,
+    /// Credential carrier: `"cookie"` (v1.4 default, `__k` cookie) or `"authorization"` (legacy fallback).
+    pub credential_carrier: Option<String>,
+    /// Enable concurrent H2 Cover noise GET streams every 8–20 real streams (default `true`, v1.4 D10).
+    pub noise_streams: Option<bool>,
+    /// Enable randomized carrier connection lifetime `CARRIER_DRAIN` (default `true`, v1.4 L2).
+    pub conn_lifetime: Option<bool>,
 }
 
 impl std::fmt::Debug for OutboundKite {
@@ -421,6 +431,11 @@ impl std::fmt::Debug for OutboundKite {
             .field("udp", &self.udp)
             .field("allow_udp_443", &self.allow_udp_443)
             .field("client_fingerprint", &self.client_fingerprint)
+            .field("channel_paths", &self.channel_paths)
+            .field("noise_paths", &self.noise_paths)
+            .field("credential_carrier", &self.credential_carrier)
+            .field("noise_streams", &self.noise_streams)
+            .field("conn_lifetime", &self.conn_lifetime)
             .finish()
     }
 }

@@ -15,6 +15,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
+use crate::cover::{CoverConfig, CoverMode};
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerFileConfig {
@@ -88,6 +90,24 @@ pub struct ServerFileConfig {
     /// Kite v1.2 (`0x03`) max concurrent pre-auth connections (default 4,096, hard max 16,384; C4).
     #[serde(default = "default_preauth_max_conns")]
     pub preauth_max_conns: usize,
+    /// Cover backend mode: `"builtin_html"` (default), `"static_dir"`, or `"reverse_proxy"` (v1.4 D7).
+    #[serde(default)]
+    pub cover_mode: Option<String>,
+    /// Local directory path when `cover_mode = "static_dir"`.
+    #[serde(default)]
+    pub cover_static_dir: Option<PathBuf>,
+    /// Local HTTP upstream address when `cover_mode = "reverse_proxy"`, e.g. `"http://127.0.0.1:8080"`.
+    #[serde(default)]
+    pub cover_upstream: Option<String>,
+    /// Optional `Server` response header matching actual deployment backend (never blind-spoofed).
+    #[serde(default)]
+    pub cover_server_header: Option<String>,
+    /// Optional `Alt-Svc` response header matching actual deployment backend.
+    #[serde(default)]
+    pub cover_alt_svc: Option<String>,
+    /// Emit `Strict-Transport-Security` header on HTTPS Cover responses (default `true`).
+    #[serde(default = "default_true")]
+    pub cover_hsts: bool,
     /// Optional pre-signed 76-byte `PROFILE_PUSH` payload pushed after carrier setup (K9).
     /// `kite-server` NEVER holds an Ed25519 signing key.
     #[serde(default)]
@@ -138,7 +158,41 @@ impl ServerFileConfig {
         if self.udp_user_max_bps == 0 || self.udp_global_max_bps == 0 {
             return Err("udp_*_max_bps must be > 0".into());
         }
+        let _ = self.to_cover_config()?;
         Ok(())
+    }
+
+    /// Resolve Kite v1.4 Cover service configuration (D7).
+    pub fn to_cover_config(&self) -> Result<CoverConfig, String> {
+        let mode = match self.cover_mode.as_deref().unwrap_or("builtin_html") {
+            "builtin_html" | "builtin" => CoverMode::BuiltinHtml,
+            "static_dir" | "static" => {
+                let dir = self
+                    .cover_static_dir
+                    .clone()
+                    .ok_or_else(|| "cover_mode=static_dir requires cover_static_dir".to_string())?;
+                CoverMode::StaticDir(dir)
+            }
+            "reverse_proxy" | "proxy" => {
+                let up = self
+                    .cover_upstream
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "cover_mode=reverse_proxy requires cover_upstream".to_string())?;
+                CoverMode::ReverseProxy(up)
+            }
+            other => {
+                return Err(format!(
+                    "unsupported cover_mode `{other}` (expected builtin_html, static_dir, or reverse_proxy)"
+                ));
+            }
+        };
+        Ok(CoverConfig {
+            mode,
+            server_header: self.cover_server_header.clone(),
+            alt_svc: self.cover_alt_svc.clone(),
+            hsts: self.cover_hsts,
+        })
     }
 }
 
@@ -164,6 +218,12 @@ pub struct StaticServerSettings {
     pub udp_global_max_pps: u64,
     pub udp_user_max_bps: u64,
     pub udp_global_max_bps: u64,
+    pub cover_mode: Option<String>,
+    pub cover_static_dir: Option<PathBuf>,
+    pub cover_upstream: Option<String>,
+    pub cover_server_header: Option<String>,
+    pub cover_alt_svc: Option<String>,
+    pub cover_hsts: bool,
 }
 
 impl StaticServerSettings {
@@ -187,6 +247,12 @@ impl StaticServerSettings {
             udp_global_max_pps: cfg.udp_global_max_pps,
             udp_user_max_bps: cfg.udp_user_max_bps,
             udp_global_max_bps: cfg.udp_global_max_bps,
+            cover_mode: cfg.cover_mode.clone(),
+            cover_static_dir: cfg.cover_static_dir.clone(),
+            cover_upstream: cfg.cover_upstream.clone(),
+            cover_server_header: cfg.cover_server_header.clone(),
+            cover_alt_svc: cfg.cover_alt_svc.clone(),
+            cover_hsts: cfg.cover_hsts,
         }
     }
 
@@ -210,6 +276,12 @@ impl StaticServerSettings {
             udp_global_max_pps: default_udp_global_max_pps(),
             udp_user_max_bps: default_udp_user_max_bps(),
             udp_global_max_bps: default_udp_global_max_bps(),
+            cover_mode: None,
+            cover_static_dir: None,
+            cover_upstream: None,
+            cover_server_header: None,
+            cover_alt_svc: None,
+            cover_hsts: true,
         }
     }
 }
