@@ -465,6 +465,8 @@ pub struct HandlerOptions {
     pub noise_streams_enabled: bool,
     /// Enable randomized carrier connection lifetime soft-retirement (v1.5 P1-1).
     pub conn_lifetime_enabled: bool,
+    /// Enable background prewarm replenishment on recently used nodes (V1.6 P1-4).
+    pub prewarm_enabled: bool,
     /// Advanced shaping parameters exposed from YAML config (v1.5 P1-5).
     pub shape_adv: ShapeAdvConfig,
     pub root_certs: RootCertStore,
@@ -1854,8 +1856,10 @@ pub struct Handler {
     /// v1.3 #12: Lazily starts K-4 background idle reaper inside any active Tokio runtime
     /// even when `Handler::new` was constructed on a synchronous config-loading thread!
     reaper_started: AtomicBool,
-    /// v1.5 P2-1: Lazily starts background prewarm loop maintaining 1 authenticated TCP carrier.
+    /// v1.5 P2-1 + V1.6 P1-4: Lazily starts background prewarm replenishment ONLY once this node is
+    /// actually used (never dials unused subscription nodes, uses clash RemoteConnector + TCP_NODELAY!).
     prewarm_started: AtomicBool,
+    last_used_at: Arc<Mutex<Option<Instant>>>,
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
 }
 
@@ -1895,22 +1899,33 @@ impl Handler {
             pool,
             reaper_started: AtomicBool::new(false),
             prewarm_started: AtomicBool::new(false),
+            last_used_at: Arc::new(Mutex::new(None)),
             connector: Default::default(),
         };
         handler.ensure_background_reaper();
-        handler.ensure_background_prewarm();
         Ok(handler)
     }
 
-    /// v1.5 P2-1: Proactively keep 1 authenticated direct TCP carrier resident in the pool right
-    /// after client startup (and replenish if soft-retired/closed), cutting first-request latency!
-    fn ensure_background_prewarm(&self) {
-        if self.prewarm_started.load(Ordering::Acquire)
-            || self.opts.common_opts.connector.is_some()
+    /// V1.6 P0-2 + P1-4: Replenish 1 warm authenticated TCP carrier in the background ONLY for
+    /// recently used nodes (within 15 min), dialing strictly through Clash's `RemoteConnector`
+    /// (preserving DNS, `iface`, `so_mark`, `TCP_NODELAY`, and zero TUN/fake-ip loopback!).
+    fn ensure_background_prewarm(
+        &self,
+        pool_key: Option<CarrierPoolKey>,
+        connector: Arc<dyn RemoteConnector>,
+        resolver: ThreadSafeDNSResolver,
+        iface: Option<crate::app::net::OutboundInterface>,
+        so_mark: Option<crate::app::net::SocketMark>,
+    ) {
+        if !self.opts.prewarm_enabled
+            || self.prewarm_started.load(Ordering::Acquire)
             || self.opts.root_certs.is_empty()
         {
             return;
         }
+        let Some(key) = pool_key else {
+            return;
+        };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -1922,6 +1937,7 @@ impl Handler {
             return;
         }
         let weak_pool = Arc::downgrade(&self.pool);
+        let last_used_at = Arc::clone(&self.last_used_at);
         let server = self.opts.server.clone();
         let port = self.opts.port;
         let sni = self.opts.sni.clone();
@@ -1940,30 +1956,37 @@ impl Handler {
         let shape_adv = self.opts.shape_adv.clone();
         let tls_config = Arc::clone(&self.tls_config);
         let (profile_ctx, profile_cb) = self.build_profile_verify_context();
-        let direct_key = CarrierPoolKey {
-            connector_chain: vec!["direct".to_string()],
-            iface: None,
-            so_mark: None,
-            protocol_version: PROTOCOL_VERSION_V1_2,
-            is_udp_carrier: false,
-        };
+        const PREWARM_ACTIVE_WINDOW: Duration = Duration::from_secs(900);
 
         handle.spawn(async move {
-            let mut first = true;
             loop {
-                if !first {
-                    tokio::time::sleep(Duration::from_secs(15)).await;
-                }
-                first = false;
+                tokio::time::sleep(Duration::from_secs(15)).await;
                 let Some(pool) = weak_pool.upgrade() else {
                     break;
                 };
-                if pool.live_carrier_count(&direct_key) > 0 || pool.check_node_backoff().is_err() {
+                let recently_used = last_used_at
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|t| t.elapsed() < PREWARM_ACTIVE_WINDOW);
+                if !recently_used
+                    || pool.live_carrier_count(&key) > 0
+                    || pool.check_node_backoff().is_err()
+                {
                     continue;
                 }
                 let chaff_len = pool.sample_prewarm_chaff_len();
                 let addr_str = format!("{server}:{port}");
-                let tcp_res = timeout(CARRIER_CONNECT_TIMEOUT, tokio::net::TcpStream::connect(&addr_str)).await;
+                let tcp_res = timeout(
+                    CARRIER_CONNECT_TIMEOUT,
+                    connector.connect_stream(
+                        resolver.clone(),
+                        server.as_str(),
+                        port,
+                        iface.as_ref(),
+                        so_mark,
+                    ),
+                )
+                .await;
                 let Ok(Ok(raw_tcp)) = tcp_res else {
                     pool.record_dial_failure();
                     continue;
@@ -2008,7 +2031,7 @@ impl Handler {
                 match dial_res {
                     Ok(Ok((carrier, _))) => {
                         pool.record_dial_success();
-                        pool.install(direct_key.clone(), carrier);
+                        pool.install(key.clone(), carrier);
                         debug!(server = %server, port, "kite: background prewarm carrier ready");
                     }
                     _ => {
@@ -2406,9 +2429,9 @@ impl OutboundHandler for Handler {
             .unwrap_or_else(|| GLOBAL_DIRECT_CONNECTOR.clone());
         drop(dialer);
 
-        // v1.3 #12 + v1.5 P2-1: Ensure background K-4 reaper & prewarm loop run inside Tokio runtime
+        // v1.3 #12 + V1.6 P1-4: Track active node usage & arm background prewarm using Clash's real connector
+        *self.last_used_at.lock().unwrap() = Some(Instant::now());
         self.ensure_background_reaper();
-        self.ensure_background_prewarm();
 
         // C2 + D2 (v1.3): ALL clients use `Version = 0x03`. When a warm pooled carrier exists,
         // open directly (1 RTT); otherwise return `LazyKiteStream` for true 3-RTT cold start!
@@ -2418,6 +2441,13 @@ impl OutboundHandler for Handler {
             conn_arc.as_ref(),
             PROTOCOL_VERSION_V1_2,
             false,
+        );
+        self.ensure_background_prewarm(
+            pool_key.clone(),
+            Arc::clone(&conn_arc),
+            resolver.clone(),
+            sess.iface.clone(),
+            sess.so_mark,
         );
         if let Some(ref key) = pool_key {
             if let Some((entry, reservation)) = self
@@ -2576,8 +2606,10 @@ impl OutboundHandler for Handler {
         }
 
         let proto_ver = self.protocol_version();
+        // V1.6 P1-2: Segregate UDP carriers into dedicated `is_udp_carrier = true` bucket so
+        // proxy-chain TCP streams NEVER inherit an unshaped UDP carrier!
         let kite_udp = if let Some(pool_key) =
-            CarrierPoolKey::from_session(sess, connector, proto_ver)
+            CarrierPoolKey::from_session_for_traffic(sess, connector, proto_ver, true)
         {
             let (entry, reservation) = self
                 .acquire_udp_carrier_slot(&pool_key, sess, resolver.clone(), connector)
@@ -2814,6 +2846,7 @@ mod tests {
             noise_paths: Vec::new(),
             noise_streams_enabled: true,
             conn_lifetime_enabled: true,
+            prewarm_enabled: true,
             shape_adv: ShapeAdvConfig::default(),
             root_certs: RootCertStore::empty(),
             profile_public_keys: Some((primary, Some(backup))),
@@ -3207,6 +3240,7 @@ mod tests {
             noise_paths: Vec::new(),
             noise_streams_enabled: true,
             conn_lifetime_enabled: true,
+            prewarm_enabled: true,
             shape_adv: ShapeAdvConfig::default(),
             root_certs: RootCertStore::empty(),
             profile_public_keys: None,
@@ -3238,6 +3272,7 @@ mod tests {
             noise_paths: Vec::new(),
             noise_streams_enabled: true,
             conn_lifetime_enabled: true,
+            prewarm_enabled: true,
             shape_adv: ShapeAdvConfig::default(),
             root_certs: RootCertStore::empty(),
             profile_public_keys: None,

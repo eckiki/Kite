@@ -11,7 +11,7 @@
 //!   3. Fallback to `target = 262_144` if budget gate fails or high-watermark is active.
 //!   4. Emit `STREAM_CREDIT` only if `delta > 0`.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,13 @@ pub enum WatermarkTransition {
 /// - `ΣG` (`total_granted_unconsumed`) reflects node-wide granted bytes, matching process-level `memory.current`.
 /// - Hot paths NEVER block on synchronous sysfs reads; a single background sampler updates `memory_current`
 ///   and `high_watermark`.
+/// Default global outbound send-buffer memory budget across all streams on a node (V1.6 P1-7: 64 MiB).
+pub const DEFAULT_GLOBAL_OUTBOUND_BUF_BUDGET: usize = 64 * 1024 * 1024;
+/// Maximum configurable global outbound send-buffer budget (128 MiB).
+pub const MAX_GLOBAL_OUTBOUND_BUF_BUDGET: usize = 128 * 1024 * 1024;
+/// Minimum dynamic per-stream send buffer floor under global outbound pressure (64 KiB).
+pub const MIN_DYNAMIC_STREAM_SEND_BUF: usize = 64 * 1024;
+
 #[derive(Debug)]
 pub struct GlobalCreditBudget {
     total_granted_unconsumed: AtomicU64,
@@ -82,6 +89,10 @@ pub struct GlobalCreditBudget {
     high_watermark: AtomicBool,
     enter_bytes: AtomicU64,
     exit_bytes: AtomicU64,
+    /// Node-wide total bytes currently queued in `StreamSendBuffer`s (V1.6 P1-7).
+    outbound_buffered_bytes: AtomicUsize,
+    /// Node-wide soft ceiling for outbound send buffers (default 64 MiB, max 128 MiB).
+    outbound_budget_bytes: AtomicUsize,
 }
 
 impl Default for GlobalCreditBudget {
@@ -92,6 +103,8 @@ impl Default for GlobalCreditBudget {
             high_watermark: AtomicBool::new(false),
             enter_bytes: AtomicU64::new(HIGH_WATERMARK_ENTER_BYTES),
             exit_bytes: AtomicU64::new(HIGH_WATERMARK_EXIT_BYTES),
+            outbound_buffered_bytes: AtomicUsize::new(0),
+            outbound_budget_bytes: AtomicUsize::new(DEFAULT_GLOBAL_OUTBOUND_BUF_BUDGET),
         }
     }
 }
@@ -111,7 +124,84 @@ impl GlobalCreditBudget {
             high_watermark: AtomicBool::new(false),
             enter_bytes: AtomicU64::new(enter),
             exit_bytes: AtomicU64::new(exit),
+            outbound_buffered_bytes: AtomicUsize::new(0),
+            outbound_budget_bytes: AtomicUsize::new(DEFAULT_GLOBAL_OUTBOUND_BUF_BUDGET),
         })
+    }
+
+    #[inline]
+    pub fn set_outbound_budget_bytes(&self, bytes: usize) {
+        let clamped = bytes.clamp(1024 * 1024, MAX_GLOBAL_OUTBOUND_BUF_BUDGET);
+        self.outbound_budget_bytes.store(clamped, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn outbound_buffered(&self) -> usize {
+        self.outbound_buffered_bytes.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn add_outbound_buffered(&self, n: usize) {
+        if n > 0 {
+            self.outbound_buffered_bytes.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn sub_outbound_buffered(&self, n: usize) {
+        if n > 0 {
+            let mut cur = self.outbound_buffered_bytes.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(n);
+                match self.outbound_buffered_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+
+    /// Dynamically cap per-stream outbound `StreamSendBuffer` under the global outbound budget (V1.6 P1-7):
+    /// - Under `high_watermark`: strictly capped at `high_wm_cap` (128 KiB).
+    /// - Under `< 50%` global outbound usage: full `max_cap` (2 MiB) for peak single/8-stream BDP.
+    /// - At `>= 50%` global outbound usage: scales smoothly down to `remaining / 4` (floor `64 KiB`,
+    ///   and `0` once the global outbound budget is 100% exhausted) so slow readers never blow 1C1G RSS!
+    #[inline]
+    pub fn effective_stream_send_buf_cap(&self, max_cap: usize, high_wm_cap: usize) -> usize {
+        if self.is_high_watermark() {
+            return high_wm_cap;
+        }
+        let budget = self.outbound_budget_bytes.load(Ordering::Relaxed);
+        let used = self.outbound_buffered_bytes.load(Ordering::Relaxed);
+        if used >= budget {
+            return 0;
+        }
+        let rem = budget - used;
+        if used < budget / 2 {
+            max_cap.min(rem)
+        } else {
+            (rem / 4).clamp(MIN_DYNAMIC_STREAM_SEND_BUF.min(rem), max_cap)
+        }
+    }
+
+    /// True when the global credit budget has ample headroom (`< 50%` of `enter_bytes` and not in HW),
+    /// allowing `0x03` streams to start at `4 MiB` on `STREAM_OPEN` for 0-ramp BDP saturation (V1.6).
+    #[inline]
+    pub fn has_fast_init_headroom(&self) -> bool {
+        if self.is_high_watermark() {
+            return false;
+        }
+        let enter = self.enter_bytes.load(Ordering::Relaxed);
+        let used = self
+            .memory_current
+            .load(Ordering::Relaxed)
+            .saturating_add(self.total_granted_unconsumed.load(Ordering::Relaxed));
+        used < enter / 2
     }
 
     #[inline]
@@ -470,20 +560,40 @@ impl RecvCreditLedger {
         self.retry_backoff_ms = 0;
     }
 
-    /// Compute demand-driven target live ceiling (v1.2 R-1 + v1.3 #1 fast BDP ramp):
-    /// - Initial grant with zero consumed bytes stays lean (`512 KiB`) so 10,000 idle/short streams
-    ///   never exhaust `ΣG`.
-    /// - Active bulk traffic jumps immediately (`>= 2 MiB`, doubling up to `max_credit = 16 MiB` within
-    ///   2–3 RTTs) so single-stream downloads saturate high-BDP links (>= 75 MB/s).
+    /// Compute demand-driven target live ceiling (v1.2 R-1 + V1.6 fast 1-RTT BDP ramp):
+    /// - Initial grant with zero consumed bytes stays lean (`512 KiB`) under pressure or high concurrency,
+    ///   or starts at `4 MiB` on `0x03` when `fast_init_4m` is true (plenty of `ΣG` headroom + low stream count).
+    /// - Active bulk traffic (`consumed_unreported > 0`) jumps aggressively (`>= 8 MiB` / `4x` on `0x03`,
+    ///   reaching full `16 MiB` within 1 RTT instead of crawling 4 RTTs!).
     #[inline]
     pub fn desired_target_window(&self, force_expand: bool) -> u32 {
+        self.desired_target_window_with_headroom(force_expand, false)
+    }
+
+    #[inline]
+    pub fn desired_target_window_with_headroom(
+        &self,
+        force_expand: bool,
+        fast_init_4m: bool,
+    ) -> u32 {
         let live = self.live_ceiling();
         if self.consumed_unreported == 0 {
             if force_expand {
-                (live.max(INIT_STREAM_CREDIT).saturating_add(INIT_STREAM_CREDIT)).min(self.max_credit)
+                if fast_init_4m && self.max_credit > MAX_STREAM_CREDIT {
+                    (4 * 1024 * 1024u32).max(live).min(self.max_credit)
+                } else {
+                    (live.max(INIT_STREAM_CREDIT).saturating_add(INIT_STREAM_CREDIT))
+                        .min(self.max_credit)
+                }
             } else {
                 live.max(INIT_STREAM_CREDIT).min(self.max_credit)
             }
+        } else if self.max_credit > MAX_STREAM_CREDIT {
+            let ramp = live
+                .saturating_mul(4)
+                .max(live.saturating_add(self.consumed_unreported.saturating_mul(8)))
+                .max(8 * 1024 * 1024);
+            ramp.max(INIT_STREAM_CREDIT).min(self.max_credit)
         } else {
             let ramp = live
                 .saturating_mul(2)

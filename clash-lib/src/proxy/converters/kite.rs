@@ -139,6 +139,11 @@ impl TryFrom<&OutboundKite> for Handler {
             }
         };
 
+        let shape_adv = s.shape.clone().unwrap_or_default();
+        shape_adv
+            .validate()
+            .map_err(|e| crate::Error::InvalidConfig(format!("kite invalid `shape`: {e}")))?;
+
         Handler::new(HandlerOptions {
             name: s.common_opts.name.clone(),
             common_opts: HandlerCommonOptions {
@@ -162,7 +167,8 @@ impl TryFrom<&OutboundKite> for Handler {
             noise_paths: s.noise_paths.clone().unwrap_or_default(),
             noise_streams_enabled: s.noise_streams.unwrap_or(true),
             conn_lifetime_enabled: s.conn_lifetime.unwrap_or(true),
-            shape_adv: s.shape.clone().unwrap_or_default(),
+            prewarm_enabled: s.prewarm.unwrap_or(true),
+            shape_adv,
             root_certs,
             profile_public_keys,
             profile_state_path: s.profile_state_path.as_ref().map(PathBuf::from),
@@ -203,6 +209,7 @@ mod tests {
             credential_carrier: None,
             noise_streams: None,
             conn_lifetime: None,
+            prewarm: None,
             shape: None,
         }
     }

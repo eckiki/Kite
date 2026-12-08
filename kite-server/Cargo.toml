@@ -13,7 +13,7 @@ h2 = { package = "http2", version = "0.5.20" }
 hex = "0.4"
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
+hyper = { version = "1", features = ["client", "http1", "server"] }
 kite-core = { path = "../kite-core" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

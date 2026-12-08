@@ -126,6 +126,8 @@ pub struct ServerFileConfig {
     /// Server static X25519 private keys keyed by `KeyEpoch` (hex 64 chars = 32 bytes).
     pub key_epochs: Vec<KeyEpochConfig>,
     /// Authorized users (`user_id` hex 16 chars = 8 bytes, `secret` hex 64 chars = 32 bytes).
+    /// Defaults to empty list for clean empty-user node sync (V1.6 P2).
+    #[serde(default)]
     pub users: Vec<UserConfig>,
 }
 
@@ -177,6 +179,7 @@ impl ServerFileConfig {
         if self.udp_user_max_bps == 0 || self.udp_global_max_bps == 0 {
             return Err("udp_*_max_bps must be > 0".into());
         }
+        self.shape.validate()?;
         let _ = self.to_cover_config()?;
         Ok(())
     }
@@ -559,6 +562,27 @@ impl CredentialStore {
                     revoked.insert(old_u.name.clone());
                 }
                 Some(_) => {}
+            }
+        }
+        revoked
+    }
+
+    /// True if node-wide `udp_enabled` transitioned from `true -> false` (V1.6 P2).
+    #[inline]
+    pub fn node_udp_revoked(&self, next: &CredentialStore) -> bool {
+        self.node_udp_enabled && !next.node_udp_enabled
+    }
+
+    /// Return user names whose per-user `udp_enabled` transitioned from `true -> false` (V1.6 P2).
+    pub fn udp_revoked_user_names(&self, next: &CredentialStore) -> HashSet<String> {
+        let mut revoked = HashSet::new();
+        for (uid, old_u) in &self.users {
+            if old_u.udp_enabled {
+                if let Some(new_u) = next.users.get(uid) {
+                    if !new_u.udp_enabled {
+                        revoked.insert(old_u.name.clone());
+                    }
+                }
             }
         }
         revoked

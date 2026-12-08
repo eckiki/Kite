@@ -82,8 +82,25 @@ fn parse_cli_args() -> Result<CliArgs, String> {
     })
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // V1.6 P1-8: Use single-threaded Tokio runtime on 1-vCPU (1C1G) nodes to eliminate cross-thread
+    // scheduler/work-stealing overhead, while scaling automatically to multi-thread on >= 2 vCPUs!
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let rt = if cpus <= 1 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+    };
+    rt.block_on(async_main(cpus))
+}
+
+async fn async_main(cpus: usize) -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -176,7 +193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     opts.kite_enabled = file_cfg.kite_enabled;
     opts.shaping_enabled = file_cfg.shaping_enabled;
     opts.cover = file_cfg.to_cover_config()?;
-    opts.shape_adv = file_cfg.shape.clone();
+    opts.shape_adv.store(Arc::new(file_cfg.shape.clone()));
     opts.connect_timeout = Duration::from_millis(file_cfg.connect_timeout_ms);
     opts.max_connections = file_cfg.max_connections.max(1);
     opts.preauth_budget.update_limits(
@@ -241,6 +258,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cert_resolver: Some(Arc::clone(&resolver)),
             stats: Arc::clone(&opts.stats),
             preauth_budget: Some(Arc::clone(&opts.preauth_budget)),
+            shape_adv: Some(Arc::clone(&opts.shape_adv)),
         };
         tracing::info!(controller = %ctrl_local, "kite-server loopback controller listening");
         tokio::spawn(async move {
@@ -272,7 +290,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shaping_enabled = opts.shaping_enabled,
         high_wm_enter_mb = opts.global_budget.enter_threshold_bytes() / (1024 * 1024),
         high_wm_exit_mb = opts.global_budget.exit_threshold_bytes() / (1024 * 1024),
-        "kite-server v1.5 listening (TLS 1.3+1.2 ring, ALPN h2+http/1.1, wire versions 0x01 & 0x03)"
+        runtime_mode = if cpus <= 1 { "current_thread" } else { "multi_thread" },
+        "kite-server v1.6 listening (TLS 1.3+1.2 ring, ALPN h2+http/1.1, wire versions 0x01 & 0x03)"
     );
     run_server(listener, opts).await?;
     Ok(())

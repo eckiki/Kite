@@ -182,6 +182,23 @@ pub enum FrameError {
     NonZeroEarlyChaffPayload,
 }
 
+/// Stamp a standard unpadded 12-byte `STREAM_DATA` base header (`flags = 0`, `pad_len = 0`)
+/// directly in-place into `dst_12[0..12]` for zero-copy pre-framed outbound buffers (V1.6 P1-8).
+#[inline]
+pub fn stamp_stream_data_header(
+    dst_12: &mut [u8],
+    stream_id: u32,
+    stream_seq: u32,
+    payload_len: u16,
+) {
+    debug_assert!(dst_12.len() >= BASE_HEADER_LEN);
+    dst_12[0] = (FrameType::StreamData as u8) << 4;
+    dst_12[1] = 0;
+    dst_12[2..4].copy_from_slice(&payload_len.to_be_bytes());
+    dst_12[4..8].copy_from_slice(&stream_id.to_be_bytes());
+    dst_12[8..12].copy_from_slice(&stream_seq.to_be_bytes());
+}
+
 impl RawFrame {
     pub fn opt_len(frame_type: FrameType, flags: u8) -> usize {
         let ext = if frame_type == FrameType::Extended { 1 } else { 0 };

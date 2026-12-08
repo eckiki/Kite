@@ -12,18 +12,120 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Body, Frame};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use hyper::body::{Body, Frame, Incoming};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
-use crate::server::PreAuthBudget;
+/// Independent resource budget strictly for Cover `reverse_proxy` forwarding (V1.6 P0-3).
+/// Completely isolated from `PreAuthBudget` so slow Cover readers can NEVER starve 0x03 auth slots!
+#[derive(Debug)]
+pub struct CoverProxyBudget {
+    max_concurrent: AtomicUsize,
+    max_bytes: AtomicUsize,
+    active_requests: AtomicUsize,
+    allocated_bytes: AtomicUsize,
+}
+
+pub const DEFAULT_COVER_PROXY_MAX_CONCURRENT: usize = 256;
+pub const DEFAULT_COVER_PROXY_MAX_BYTES: usize = 32 * 1024 * 1024;
+const COVER_PROXY_RESERVE_BYTES: usize = 64 * 1024;
+const COVER_PROXY_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const COVER_PROXY_TOTAL_DEADLINE: Duration = Duration::from_secs(60);
+
+impl Default for CoverProxyBudget {
+    fn default() -> Self {
+        Self {
+            max_concurrent: AtomicUsize::new(DEFAULT_COVER_PROXY_MAX_CONCURRENT),
+            max_bytes: AtomicUsize::new(DEFAULT_COVER_PROXY_MAX_BYTES),
+            active_requests: AtomicUsize::new(0),
+            allocated_bytes: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl CoverProxyBudget {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn with_limits(max_concurrent: usize, max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_concurrent: AtomicUsize::new(max_concurrent.max(1)),
+            max_bytes: AtomicUsize::new(max_bytes.max(COVER_PROXY_RESERVE_BYTES)),
+            active_requests: AtomicUsize::new(0),
+            allocated_bytes: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.active_requests.load(Ordering::Acquire)
+    }
+
+    pub fn try_acquire(self: &Arc<Self>, reserve_bytes: usize) -> Option<CoverProxyTicket> {
+        let mut cur = self.active_requests.load(Ordering::Acquire);
+        loop {
+            let cap = self.max_concurrent.load(Ordering::Acquire);
+            if cur >= cap {
+                return None;
+            }
+            match self.active_requests.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        let mut cur_b = self.allocated_bytes.load(Ordering::Acquire);
+        loop {
+            let cap_b = self.max_bytes.load(Ordering::Acquire);
+            if cur_b.saturating_add(reserve_bytes) > cap_b {
+                self.active_requests.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+            match self.allocated_bytes.compare_exchange_weak(
+                cur_b,
+                cur_b + reserve_bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(CoverProxyTicket {
+                        budget: Arc::clone(self),
+                        reserved_bytes: reserve_bytes,
+                    });
+                }
+                Err(actual) => cur_b = actual,
+            }
+        }
+    }
+}
+
+pub struct CoverProxyTicket {
+    budget: Arc<CoverProxyBudget>,
+    reserved_bytes: usize,
+}
+
+impl Drop for CoverProxyTicket {
+    fn drop(&mut self) {
+        self.budget
+            .allocated_bytes
+            .fetch_sub(self.reserved_bytes, Ordering::AcqRel);
+        self.budget
+            .active_requests
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Cover backend serving mode (Kite v1.4 D7).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,12 +540,14 @@ impl<T: AsyncWrite + Unpin> hyper::rt::Write for TokioIo<T> {
     }
 }
 
-/// Zero-copy streaming `http_body::Body` adapter wrapping `h2::RecvStream` for `reverse_proxy` Cover (v1.5 P1-2).
-struct H2RecvBody {
+/// Zero-copy streaming `http_body::Body` adapter wrapping an optional already-read `prefix`
+/// plus `h2::RecvStream` for `reverse_proxy` Cover (v1.5 P1-2 + V1.6 P1-6 anti-oracle).
+struct PrefixedH2RecvBody {
+    prefix: Option<Bytes>,
     recv: h2::RecvStream,
 }
 
-impl Body for H2RecvBody {
+impl Body for PrefixedH2RecvBody {
     type Data = Bytes;
     type Error = io::Error;
 
@@ -451,6 +555,11 @@ impl Body for H2RecvBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(pref) = self.prefix.take() {
+            if !pref.is_empty() {
+                return Poll::Ready(Some(Ok(Frame::data(pref))));
+            }
+        }
         match self.recv.poll_data(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(chunk))) => {
@@ -466,24 +575,37 @@ impl Body for H2RecvBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.recv.is_end_stream()
+        self.prefix.as_ref().is_none_or(|b| b.is_empty()) && self.recv.is_end_stream()
     }
 }
 
-/// Write a `Bytes` chunk to an `h2::SendStream` respecting H2 flow control (zero unbounded buffering).
-async fn write_h2_chunk(send: &mut h2::SendStream<Bytes>, mut data: Bytes) -> Result<(), h2::Error> {
+/// Write a `Bytes` chunk to an `h2::SendStream` respecting H2 flow control AND bounded deadlines
+/// (V1.6 P0-3: slow H2 reader can never pin a reverse-proxy slot indefinitely!).
+async fn write_h2_chunk(
+    send: &mut h2::SendStream<Bytes>,
+    mut data: Bytes,
+    total_deadline: tokio::time::Instant,
+) -> Result<(), ()> {
     while !data.is_empty() {
         let want = data.len().min(16_384);
         send.reserve_capacity(want);
-        let cap = std::future::poll_fn(|cx| send.poll_capacity(cx)).await;
+        let step_deadline = (tokio::time::Instant::now() + COVER_PROXY_IO_TIMEOUT).min(total_deadline);
+        let cap = match timeout_at(step_deadline, std::future::poll_fn(|cx| send.poll_capacity(cx))).await {
+            Ok(c) => c,
+            Err(_) => {
+                send.send_reset(h2::Reason::CANCEL);
+                return Err(());
+            }
+        };
         match cap {
             Some(Ok(n)) if n > 0 => {
                 let piece = data.split_to(n.min(data.len()));
-                send.send_data(piece, false)?;
+                if send.send_data(piece, false).is_err() {
+                    return Err(());
+                }
             }
             Some(Ok(_)) => continue,
-            Some(Err(e)) => return Err(e),
-            None => return Err(h2::Error::from(h2::Reason::CANCEL)),
+            Some(Err(_)) | None => return Err(()),
         }
     }
     Ok(())
@@ -546,15 +668,15 @@ fn build_cover_h2_response_head(
     builder.body(()).ok()
 }
 
-/// Streaming bidirectional `hyper` HTTP/1.1 reverse-proxy forwarder for H2 Cover requests (v1.5 P1-2):
-/// - Streams BOTH request body (`h2::RecvStream`) AND response body (`hyper::body::Incoming`) chunk-by-chunk
-///   with zero 2 MiB full-body buffering.
-/// - Accounted under `PreAuthBudget` (64 KiB streaming reservation); returns `429` if saturated.
+/// Streaming bidirectional `hyper` HTTP/1.1 reverse-proxy forwarder for H2 Cover requests (V1.6 P0-3/P1-6):
+/// - Streams BOTH request body (optional `prefix` + `h2::RecvStream`) AND response body chunk-by-chunk.
+/// - Accounted under independent `CoverProxyBudget` (NEVER starves 0x03 `PreAuthBudget` slots!).
+/// - Enforces per-chunk H2 write timeout + 60s total deadline and resets stream on upstream timeout/error!
 pub async fn serve_h2_cover_response(
     req: Request<h2::RecvStream>,
-    mut respond: h2::server::SendResponse<Bytes>,
+    respond: h2::server::SendResponse<Bytes>,
     cfg: &CoverConfig,
-    preauth_budget: &Arc<PreAuthBudget>,
+    cover_budget: &Arc<CoverProxyBudget>,
 ) {
     let method = req.method().clone();
     let path_raw = req
@@ -564,14 +686,41 @@ pub async fn serve_h2_cover_response(
         .unwrap_or_else(|| req.uri().path().to_string());
     let authority_host = req.uri().authority().map(|a| a.as_str().to_string());
     let headers = req.headers().clone();
+    serve_h2_cover_response_with_prefix(
+        method,
+        path_raw,
+        authority_host,
+        headers,
+        Bytes::new(),
+        req.into_body(),
+        respond,
+        cfg,
+        cover_budget,
+    )
+    .await;
+}
 
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_h2_cover_response_with_prefix(
+    method: Method,
+    path_raw: String,
+    authority_host: Option<String>,
+    headers: HeaderMap,
+    prefix: Bytes,
+    recv_stream: h2::RecvStream,
+    mut respond: h2::server::SendResponse<Bytes>,
+    cfg: &CoverConfig,
+    cover_budget: &Arc<CoverProxyBudget>,
+) {
     if let CoverMode::ReverseProxy(ref upstream) = cfg.mode {
-        const REVERSE_PROXY_RESERVE_BYTES: usize = 64 * 1024;
-        let Some(_budget_ticket) = preauth_budget.try_acquire_early_pending(REVERSE_PROXY_RESERVE_BYTES) else {
+        let Some(_budget_ticket) = cover_budget.try_acquire(COVER_PROXY_RESERVE_BYTES) else {
             let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
             send_h2_simple(respond, r, b);
             return;
         };
+
+        let total_deadline =
+            tokio::time::Instant::from_std(Instant::now() + COVER_PROXY_TOTAL_DEADLINE);
 
         let addr = upstream
             .strip_prefix("http://")
@@ -584,6 +733,7 @@ pub async fn serve_h2_cover_response(
             send_h2_simple(respond, r, b);
             return;
         };
+        let _ = tcp.set_nodelay(true);
 
         let hs_res = timeout(
             Duration::from_secs(3),
@@ -600,8 +750,9 @@ pub async fn serve_h2_cover_response(
             let _ = conn.await;
         });
 
-        let body = H2RecvBody {
-            recv: req.into_body(),
+        let body = PrefixedH2RecvBody {
+            prefix: if prefix.is_empty() { None } else { Some(prefix) },
+            recv: recv_stream,
         };
         let Some(up_req) = build_upstream_http1_request(
             upstream,
@@ -618,7 +769,8 @@ pub async fn serve_h2_cover_response(
             return;
         };
 
-        let resp_res = timeout(Duration::from_secs(10), sender.send_request(up_req)).await;
+        let head_deadline = (tokio::time::Instant::now() + COVER_PROXY_IO_TIMEOUT).min(total_deadline);
+        let resp_res = timeout_at(head_deadline, sender.send_request(up_req)).await;
         let Ok(Ok(up_resp)) = resp_res else {
             conn_task.abort();
             let (r, b) = handle_builtin_html(cfg, &method, &path_raw);
@@ -649,25 +801,36 @@ pub async fn serve_h2_cover_response(
         };
 
         let mut up_body = up_resp.into_body();
-        while let Ok(Some(frame_res)) = timeout(Duration::from_secs(10), up_body.frame()).await {
-            match frame_res {
-                Ok(frame) => {
+        loop {
+            let step_deadline =
+                (tokio::time::Instant::now() + COVER_PROXY_IO_TIMEOUT).min(total_deadline);
+            match timeout_at(step_deadline, up_body.frame()).await {
+                Ok(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data() {
-                        if !data.is_empty() && write_h2_chunk(&mut send_stream, data).await.is_err() {
+                        if !data.is_empty()
+                            && write_h2_chunk(&mut send_stream, data, total_deadline)
+                                .await
+                                .is_err()
+                        {
                             conn_task.abort();
                             return;
                         }
                     }
                 }
-                Err(_) => {
+                Ok(None) => {
+                    let _ = send_stream.send_data(Bytes::new(), true);
+                    conn_task.abort();
+                    return;
+                }
+                Ok(Some(Err(_))) | Err(_) => {
+                    // V1.6 P0-3: Upstream error or timeout MUST reset the H2 stream rather than
+                    // silently sending a clean END_STREAM truncation!
                     send_stream.send_reset(h2::Reason::INTERNAL_ERROR);
                     conn_task.abort();
                     return;
                 }
             }
         }
-        let _ = send_stream.send_data(Bytes::new(), true);
-        return;
     }
 
     let (r, b) = handle_cover_request_with_config(cfg, &method, &path_raw, &headers).await;
@@ -802,144 +965,169 @@ pub fn too_many_requests_response(
     res
 }
 
-/// Lightweight HTTP/1.1 Cover responder for ALPN `http/1.1` / TLS 1.2 probe connections (Kite v1.4 D6).
-///
-/// Hard security invariant: this handler NEVER accesses Kite credentials, NEVER performs KEM,
-/// and NEVER upgrades to a Kite channel.
+type CoverBoxBody = BoxBody<Bytes, io::Error>;
+
+fn full_box_body(bytes: Bytes) -> CoverBoxBody {
+    Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+/// Streaming `hyper::server::conn::http1` Cover responder for ALPN `http/1.1` / TLS 1.2 connections
+/// (Kite v1.4 D6 + V1.6 P1-5):
+/// - Supports arbitrary request bodies (> 64 KiB, `Transfer-Encoding: chunked`) via zero-buffering
+///   bidirectional `hyper` streaming under independent `CoverProxyBudget`!
+/// - Hard security invariant: NEVER accesses Kite credentials, NEVER performs KEM, NEVER upgrades!
 pub async fn serve_http1_cover_connection<IO>(
-    mut io: IO,
+    io: IO,
     cfg: CoverConfig,
+    cover_budget: Arc<CoverProxyBudget>,
     read_timeout: Duration,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    const MAX_H1_HEAD: usize = 16 * 1024;
-    let mut buf = BytesMut::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
+    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let cfg = cfg.clone();
+        let budget = Arc::clone(&cover_budget);
+        async move {
+            let method = req.method().clone();
+            let path_raw = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_string())
+                .unwrap_or_else(|| req.uri().path().to_string());
+            let authority_host = req.uri().authority().map(|a| a.as_str().to_string());
+            let headers = req.headers().clone();
 
-    loop {
-        buf.clear();
-        let hdr_end = loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break Some(pos);
-            }
-            if buf.len() >= MAX_H1_HEAD {
-                break None;
-            }
-            match timeout(read_timeout, io.read(&mut tmp)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
-                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
-            }
-        };
-        let Some(hdr_end) = hdr_end else {
-            let _ = io
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .await;
-            let _ = io.flush().await;
-            return;
-        };
-        let Ok(head_str) = std::str::from_utf8(&buf[..hdr_end]) else {
-            return;
-        };
-        let mut lines = head_str.split("\r\n");
-        let Some(req_line) = lines.next() else {
-            return;
-        };
-        let mut parts = req_line.split_whitespace();
-        let Some(m_str) = parts.next() else {
-            return;
-        };
-        let Some(path_str) = parts.next() else {
-            return;
-        };
-        let Ok(method) = Method::from_bytes(m_str.as_bytes()) else {
-            return;
-        };
-
-        let mut headers = HeaderMap::new();
-        let mut content_length: usize = 0;
-        for line in lines {
-            if let Some((k, v)) = line.split_once(':') {
-                let lower = k.trim().to_ascii_lowercase();
-                if lower == "content-length" {
-                    content_length = v.trim().parse::<usize>().unwrap_or(0);
-                }
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(lower.as_bytes()),
-                    HeaderValue::from_str(v.trim()),
-                ) {
-                    headers.append(hn, hv);
-                }
-            }
-        }
-
-        // Read bounded HTTP/1.1 request body (up to 64 KiB) when forwarding POST to ReverseProxy (v1.5 P1-2)
-        const MAX_H1_REQ_BODY: usize = 64 * 1024;
-        let mut req_body = BytesMut::new();
-        if content_length > 0 && content_length <= MAX_H1_REQ_BODY {
-            let already = &buf[hdr_end + 4..];
-            let take = already.len().min(content_length);
-            req_body.extend_from_slice(&already[..take]);
-            while req_body.len() < content_length {
-                let need = content_length - req_body.len();
-                let mut rbuf = [0u8; 4096];
-                let to_read = need.min(rbuf.len());
-                match timeout(read_timeout, io.read(&mut rbuf[..to_read])).await {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                    Ok(Ok(n)) => req_body.extend_from_slice(&rbuf[..n]),
-                }
-            }
-        }
-
-        let (resp, body) = match &cfg.mode {
-            CoverMode::ReverseProxy(upstream) => {
-                match handle_reverse_proxy_with_body(
-                    &cfg,
-                    upstream,
-                    &method,
-                    path_str,
-                    &headers,
-                    req_body.freeze(),
-                )
-                .await
-                {
-                    Some(r) => {
-                        log_http_request(&method, path_str, r.0.status(), &headers);
-                        r
+            if let CoverMode::ReverseProxy(ref upstream) = cfg.mode {
+                let Some(ticket) = budget.try_acquire(COVER_PROXY_RESERVE_BYTES) else {
+                    let (head, body) = too_many_requests_response(&method, &path_raw, &headers);
+                    let (parts, _) = head.into_parts();
+                    return Ok::<Response<CoverBoxBody>, io::Error>(Response::from_parts(
+                        parts,
+                        full_box_body(body),
+                    ));
+                };
+                let addr = upstream
+                    .strip_prefix("http://")
+                    .unwrap_or(upstream)
+                    .trim_end_matches('/');
+                if let Ok(Ok(tcp)) = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
+                    let _ = tcp.set_nodelay(true);
+                    if let Ok(Ok((mut sender, conn))) = timeout(
+                        Duration::from_secs(3),
+                        hyper::client::conn::http1::handshake(TokioIo(tcp)),
+                    )
+                    .await
+                    {
+                        let conn_task = tokio::spawn(async move {
+                            let _ = conn.await;
+                        });
+                        if let Some(up_req) = build_upstream_http1_request(
+                            upstream,
+                            &method,
+                            &path_raw,
+                            authority_host.as_deref(),
+                            &headers,
+                            req.into_body(),
+                        ) {
+                            if let Ok(Ok(up_resp)) =
+                                timeout(COVER_PROXY_IO_TIMEOUT, sender.send_request(up_req)).await
+                            {
+                                let up_status = up_resp.status();
+                                if let Some(head) =
+                                    build_cover_h2_response_head(&cfg, up_status, up_resp.headers())
+                                {
+                                    log_http_request(&method, &path_raw, up_status, &headers);
+                                    let (parts, _) = head.into_parts();
+                                    let body: CoverBoxBody = if method == Method::HEAD {
+                                        conn_task.abort();
+                                        drop(ticket);
+                                        full_box_body(Bytes::new())
+                                    } else {
+                                        struct GuardedIncoming {
+                                            inner: Incoming,
+                                            _ticket: CoverProxyTicket,
+                                            conn_task: tokio::task::JoinHandle<()>,
+                                        }
+                                        impl Body for GuardedIncoming {
+                                            type Data = Bytes;
+                                            type Error = io::Error;
+                                            fn poll_frame(
+                                                mut self: Pin<&mut Self>,
+                                                cx: &mut Context<'_>,
+                                            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>>
+                                            {
+                                                Pin::new(&mut self.inner)
+                                                    .poll_frame(cx)
+                                                    .map_err(io::Error::other)
+                                            }
+                                            fn is_end_stream(&self) -> bool {
+                                                self.inner.is_end_stream()
+                                            }
+                                        }
+                                        impl Drop for GuardedIncoming {
+                                            fn drop(&mut self) {
+                                                self.conn_task.abort();
+                                            }
+                                        }
+                                        GuardedIncoming {
+                                            inner: up_resp.into_body(),
+                                            _ticket: ticket,
+                                            conn_task,
+                                        }
+                                        .boxed()
+                                    };
+                                    return Ok(Response::from_parts(parts, body));
+                                }
+                            }
+                        }
+                        conn_task.abort();
                     }
-                    None => handle_cover_request_with_config(&cfg, &method, path_str, &headers).await,
                 }
+                drop(ticket);
+                let (head, body) = handle_builtin_html(&cfg, &method, &path_raw);
+                log_http_request(&method, &path_raw, head.status(), &headers);
+                let (parts, _) = head.into_parts();
+                return Ok(Response::from_parts(parts, full_box_body(body)));
             }
-            _ => handle_cover_request_with_config(&cfg, &method, path_str, &headers).await,
-        };
-        let status = resp.status();
-        let reason = status.canonical_reason().unwrap_or("OK");
-        let mut wire = format!(
-            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-            status.as_u16(),
-            reason,
-            body.len()
-        );
-        for (k, v) in resp.headers() {
-            if k.as_str().eq_ignore_ascii_case("content-length") {
-                continue;
-            }
-            if let Ok(vs) = v.to_str() {
-                wire.push_str(&format!("{}: {}\r\n", k.as_str(), vs));
-            }
-        }
-        wire.push_str("\r\n");
 
-        if io.write_all(wire.as_bytes()).await.is_err() {
-            return;
+            let (head, body) = handle_cover_request_with_config(&cfg, &method, &path_raw, &headers).await;
+            let (parts, _) = head.into_parts();
+            Ok(Response::from_parts(parts, full_box_body(body)))
         }
-        if !body.is_empty() && io.write_all(&body).await.is_err() {
-            return;
+    });
+
+    #[derive(Clone, Default)]
+    struct TokioTimer;
+    struct TokioSleep(Pin<Box<tokio::time::Sleep>>);
+    impl std::future::Future for TokioSleep {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            self.0.as_mut().poll(cx)
         }
-        let _ = io.flush().await;
-        // Send TLS close_notify cleanly before closing so curl/rustls never see UnexpectedEof
-        let _ = io.shutdown().await;
-        // Single clean response per H1 probe connection keeps pre-auth slots bounded
-        return;
+    }
+    impl hyper::rt::Sleep for TokioSleep {}
+    impl hyper::rt::Timer for TokioTimer {
+        fn sleep(&self, duration: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
+            Box::pin(TokioSleep(Box::pin(tokio::time::sleep(duration))))
+        }
+        fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
+            Box::pin(TokioSleep(Box::pin(tokio::time::sleep_until(
+                tokio::time::Instant::from_std(deadline),
+            ))))
+        }
+    }
+
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .keep_alive(false)
+        .timer(TokioTimer)
+        .header_read_timeout(read_timeout);
+    let mut conn = builder.serve_connection(TokioIo(io), svc);
+    if let Ok(Ok(())) = timeout(COVER_PROXY_TOTAL_DEADLINE, &mut conn).await {
+        let mut raw_io = conn.into_parts().io.0;
+        let _ = raw_io.flush().await;
+        let _ = raw_io.shutdown().await;
     }
 }

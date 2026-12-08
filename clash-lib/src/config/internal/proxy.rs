@@ -413,6 +413,8 @@ pub struct OutboundKite {
     pub noise_streams: Option<bool>,
     /// Enable randomized carrier connection lifetime soft-retirement (default `true`, v1.5 P1-1).
     pub conn_lifetime: Option<bool>,
+    /// Enable background prewarm replenishment on recently used nodes (default `true`, V1.6 P1-4).
+    pub prewarm: Option<bool>,
     /// Optional advanced shaping parameters (`ShapeAdvConfig`, v1.5 P1-5).
     pub shape: Option<kite_core::shape_adv::ShapeAdvConfig>,
 }
@@ -438,6 +440,7 @@ impl std::fmt::Debug for OutboundKite {
             .field("credential_carrier", &self.credential_carrier)
             .field("noise_streams", &self.noise_streams)
             .field("conn_lifetime", &self.conn_lifetime)
+            .field("prewarm", &self.prewarm)
             .field("shape", &self.shape)
             .finish()
     }

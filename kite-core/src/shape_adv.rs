@@ -169,6 +169,96 @@ fn sample_truncated_lognormal_f64<R: Rng + ?Sized>(
 }
 
 impl ShapeAdvConfig {
+    /// Validate all fields against NaN/Inf, inverted bounds, and protocol wire limits (V1.6 P2).
+    pub fn validate(&self) -> Result<(), String> {
+        let check_finite = |name: &str, v: f64| -> Result<(), String> {
+            if !v.is_finite() {
+                return Err(format!("shape.{name} must be finite, got {v}"));
+            }
+            Ok(())
+        };
+        if self.bulk_full_len < 128 || self.bulk_full_len > STATE_B_H2_DATA_PAYLOAD {
+            return Err(format!(
+                "shape.bulk_full_len {} out of range 128..={STATE_B_H2_DATA_PAYLOAD}",
+                self.bulk_full_len
+            ));
+        }
+        if self.tail_pad_max > 255 {
+            return Err(format!(
+                "shape.tail_pad_max {} exceeds max 255",
+                self.tail_pad_max
+            ));
+        }
+        check_finite("interactive_len_mu", self.interactive_len_mu)?;
+        check_finite("interactive_len_sigma", self.interactive_len_sigma)?;
+        if self.interactive_len_sigma < 0.0 || self.interactive_len_sigma > 5.0 {
+            return Err("shape.interactive_len_sigma out of range 0.0..=5.0".into());
+        }
+        if self.interactive_len_lo == 0
+            || self.interactive_len_lo > self.interactive_len_hi
+            || self.interactive_len_hi > STATE_B_H2_DATA_PAYLOAD
+        {
+            return Err(format!(
+                "shape.interactive_len bounds [{}..={}] invalid (max {STATE_B_H2_DATA_PAYLOAD})",
+                self.interactive_len_lo, self.interactive_len_hi
+            ));
+        }
+        check_finite("state_a_dt_mu_ms", self.state_a_dt_mu_ms)?;
+        check_finite("state_a_dt_sigma", self.state_a_dt_sigma)?;
+        if self.state_a_dt_sigma < 0.0 || self.state_a_dt_sigma > 5.0 {
+            return Err("shape.state_a_dt_sigma out of range 0.0..=5.0".into());
+        }
+        if self.state_a_dt_lo_ms == 0
+            || self.state_a_dt_lo_ms > self.state_a_dt_hi_ms
+            || self.state_a_dt_hi_ms > 1_000
+        {
+            return Err("shape.state_a_dt bounds invalid (1..=1000 ms)".into());
+        }
+        check_finite("idle_gap_mu", self.idle_gap_mu)?;
+        check_finite("idle_gap_sigma", self.idle_gap_sigma)?;
+        if self.idle_gap_sigma < 0.0 || self.idle_gap_sigma > 5.0 {
+            return Err("shape.idle_gap_sigma out of range 0.0..=5.0".into());
+        }
+        if self.idle_gap_lo_ms == 0 || self.idle_gap_lo_ms > self.idle_gap_hi_ms {
+            return Err("shape.idle_gap bounds invalid".into());
+        }
+        check_finite("idle_gap_jump_prob", self.idle_gap_jump_prob)?;
+        if !(0.0..=1.0).contains(&self.idle_gap_jump_prob) {
+            return Err("shape.idle_gap_jump_prob must be in [0.0, 1.0]".into());
+        }
+        if self.idle_gap_jump_ms[0] == 0 || self.idle_gap_jump_ms[0] > self.idle_gap_jump_ms[1] {
+            return Err("shape.idle_gap_jump_ms bounds invalid".into());
+        }
+        if self.idle_backoff_max_ms == 0 || self.idle_backoff_max_ms > 300_000 {
+            return Err("shape.idle_backoff_max_ms out of range 1..=300000".into());
+        }
+        check_finite("jitter_delay_frac_max", self.jitter_delay_frac_max)?;
+        if !(0.0..=0.5).contains(&self.jitter_delay_frac_max) {
+            return Err("shape.jitter_delay_frac_max must be in [0.0, 0.5]".into());
+        }
+        check_finite("cbr_walk_sigma", self.cbr_walk_sigma)?;
+        if !(0.0..=2.0).contains(&self.cbr_walk_sigma) {
+            return Err("shape.cbr_walk_sigma must be in [0.0, 2.0]".into());
+        }
+        check_finite("conn_life_mu_s", self.conn_life_mu_s)?;
+        check_finite("conn_life_sigma", self.conn_life_sigma)?;
+        if self.conn_life_sigma < 0.0 || self.conn_life_sigma > 5.0 {
+            return Err("shape.conn_life_sigma out of range 0.0..=5.0".into());
+        }
+        if self.conn_life_lo_s == 0
+            || self.conn_life_lo_s > self.conn_life_max_s
+            || self.conn_life_max_s > 86_400
+        {
+            return Err("shape.conn_life bounds invalid (1..=86400 s)".into());
+        }
+        if self.noise_stream_every[0] == 0
+            || self.noise_stream_every[0] > self.noise_stream_every[1]
+        {
+            return Err("shape.noise_stream_every bounds invalid".into());
+        }
+        Ok(())
+    }
+
     /// State B bulk frame target length:
     /// - Non-tail frames are ALWAYS exact `bulk_full_len` (`16,375 B`) for full HTTPS parity & peak throughput.
     /// - Tail frames add ONLY `U[0, tail_pad_max]` capped by `bulk_full_len`.

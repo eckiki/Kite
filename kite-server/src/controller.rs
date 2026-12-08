@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use kite_core::frame::PROFILE_PUSH_PAYLOAD_LEN;
+use kite_core::shape_adv::ShapeAdvConfig;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -66,6 +67,8 @@ pub struct ControllerState {
     pub stats: Arc<StatsAndRegistry>,
     /// Optional live `PreAuthBudget` updated on hot reload for new connections (C4 / §4.4).
     pub preauth_budget: Option<Arc<PreAuthBudget>>,
+    /// Optional live `ShapeAdvConfig` updated on hot reload for new carriers (V1.6 P2).
+    pub shape_adv: Option<Arc<ArcSwap<ShapeAdvConfig>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -431,9 +434,11 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
     let old_creds = state.credentials.load();
     // P1-12: Kick BOTH deleted users AND users whose secret/name changed!
     let revoked_users = old_creds.revoked_user_names(&new_creds);
+    let node_udp_revoked = old_creds.node_udp_revoked(&new_creds);
+    let udp_revoked_users = old_creds.udp_revoked_user_names(&new_creds);
     let user_count = new_creds.users.len();
 
-    // Atomically commit new credentials, profile_push, and hot-reloadable pre-auth budget limits (§4.4, v1.5 P2-3)
+    // Atomically commit new credentials, profile_push, shape config, and hot-reloadable pre-auth budget limits
     if let Some(budget) = &state.preauth_budget {
         budget.update_limits(
             new_cfg.early_read_timeout_ms,
@@ -442,6 +447,9 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
             new_cfg.preauth_max_conns,
         )?;
         budget.set_max_conns_per_ip(new_cfg.preauth_max_conns_per_ip)?;
+    }
+    if let Some(shape_swap) = &state.shape_adv {
+        shape_swap.store(Arc::new(new_cfg.shape.clone()));
     }
     state.credentials.store(Arc::new(new_creds));
     state.profile_push_payload.store(Arc::new(new_profile));
@@ -455,10 +463,20 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
     for revoked in &revoked_users {
         kicked += state.stats.kick_user(revoked);
     }
+    // V1.6 P2: Immediately terminate active UDP streams when node or user UDP permission is revoked!
+    let mut udp_reset = 0usize;
+    if node_udp_revoked {
+        udp_reset += state.stats.reset_all_udp();
+    } else {
+        for uname in &udp_revoked_users {
+            udp_reset += state.stats.reset_udp_for_user(uname);
+        }
+    }
 
     tracing::info!(
         users = user_count,
         kicked_carriers = kicked,
+        udp_streams_reset = udp_reset,
         "reloaded kite-server configuration"
     );
     Ok(())

@@ -40,7 +40,7 @@ use crate::frame::{
     FLAG_EXT_PAD, FLAG_UDP, FrameError, FrameType, MAX_TOTAL_FRAME_LEN, PROFILE_PUSH_PAYLOAD_LEN,
     RawFrame, StreamOpenPayload, TargetAddr, encode_stream_open_payload, make_carrier_drain_frame,
     make_chaff_frame, make_profile_push_frame, make_stream_credit_frame, make_stream_data_frame,
-    make_stream_fin_frame, make_stream_rst_frame,
+    make_stream_fin_frame, make_stream_rst_frame, stamp_stream_data_header,
 };
 use crate::scheduler::{PendingAdmissionQueue, ShapingState, TierManifest, TrafficScheduler};
 use crate::shape_adv::{
@@ -78,9 +78,10 @@ pub const MAX_STREAM_SEND_BUF_HIGH_WM: usize = 128 * 1024;
 pub const MAX_CARRIER_DATA_QUEUE_BYTES: usize = 64 * STATE_B_H2_DATA_PAYLOAD; // 1,048,000 B
 pub const MAX_CARRIER_DATA_QUEUE_BYTES_HIGH_WM: usize = 8 * STATE_B_H2_DATA_PAYLOAD;
 
-/// Pre-auth server H2 initial stream receive window (v1.5 P0-1 Plan A: 6 MiB common server/browser value;
-/// connection receive window stays capped at 64 KiB until authenticated so pre-auth memory is unchanged!).
-pub const H2_PREAUTH_INITIAL_STREAM_WINDOW: u32 = 6_291_456; // 6 MiB
+/// Pre-auth server H2 initial stream receive window (V1.6 P1-1: full 16 MiB stream window at byte 0;
+/// connection receive window stays strictly capped at 64 KiB until authenticated so pre-auth memory
+/// ceiling is 100% unchanged while authenticated uploads hit 16 MiB with 0 SETTINGS ACK delay!).
+pub const H2_PREAUTH_INITIAL_STREAM_WINDOW: u32 = H2_V1_2_INITIAL_STREAM_WINDOW; // 16 MiB
 
 /// Atomic wire-level framing telemetry counters exposed via `kite-server` `/stats` (v1.5 P1-5).
 #[derive(Debug, Default)]
@@ -123,6 +124,19 @@ impl CarrierWireCounters {
         }
         if chaff > 0 {
             self.chaff_bytes.fetch_add(chaff, Ordering::Relaxed);
+        }
+        self.frame_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_single_data_frame(&self, payload_len: usize, pad_len: usize) {
+        if payload_len > 0 {
+            self.payload_bytes
+                .fetch_add(payload_len as u64, Ordering::Relaxed);
+        }
+        if pad_len > 0 {
+            self.padding_bytes
+                .fetch_add(pad_len as u64, Ordering::Relaxed);
         }
         self.frame_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -434,6 +448,195 @@ impl PrefaceCoalesceHandle {
     }
 }
 
+/// Handle releasing post-handshake H2 control coalescing in [`CountingIo`] (V1.6 P1-9:
+/// coalesces `SETTINGS ACK (9B) + WINDOW_UPDATE (13B) + SETTINGS (15B) + padded Kite frame`
+/// into ONE randomized TLS record, eliminating fixed 26 B / 45 B post-Finished records!).
+pub struct PostAuthCoalesceHandle {
+    armed: Arc<AtomicBool>,
+    early_wire_bytes: Arc<AtomicU64>,
+}
+
+impl PostAuthCoalesceHandle {
+    /// Register the H2 wire byte length (`9 + early_envelope.len()`) of an async `EarlyEnvelope`
+    /// so `CountingIo` engages Phase-2 coalescing immediately AFTER `EarlyEnvelope` is flushed.
+    pub fn expect_early_bytes(&self, bytes: u64) {
+        self.early_wire_bytes.store(bytes, Ordering::Release);
+    }
+
+    pub fn release(&self) {
+        self.armed.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for PostAuthCoalesceHandle {
+    fn drop(&mut self) {
+        self.armed.store(false, Ordering::Release);
+    }
+}
+
+/// Ciphertext batching `AsyncRead + AsyncWrite` wrapper placed underneath `TlsStream` (V1.6 P1-8).
+///
+/// - Starts disabled (`pass-through`) during TLS handshake so neither `tokio-rustls` nor
+///   `tokio-btls` ever depends on handshake-time BIO flushing.
+/// - Once `CiphertextBatchEnableHandle::enable()` is called post-handshake, coalesces consecutive
+///   16 KiB TLS ciphertext records up to 128 KiB (~8 records) before invoking a single kernel TCP
+///   `write()` syscall, cutting syscalls/GB by up to 8x while `poll_flush()` flushes immediately
+///   with 0 ms latency!
+#[derive(Clone)]
+pub struct CiphertextBatchEnableHandle {
+    enabled: Arc<AtomicBool>,
+}
+
+impl CiphertextBatchEnableHandle {
+    pub fn enable(&self) {
+        self.enabled.store(true, Ordering::Release);
+    }
+}
+
+const CIPHERTEXT_BATCH_CAP: usize = 131_072; // 128 KiB (~8 full 16,406 B TLS records)
+
+pub struct CiphertextBatchWriter<T> {
+    inner: T,
+    buf: Vec<u8>,
+    pos: usize,
+    enabled: Arc<AtomicBool>,
+}
+
+impl<T> CiphertextBatchWriter<T> {
+    pub fn new(inner: T) -> (Self, CiphertextBatchEnableHandle) {
+        let enabled = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                inner,
+                buf: Vec::new(),
+                pos: 0,
+                enabled: Arc::clone(&enabled),
+            },
+            CiphertextBatchEnableHandle { enabled },
+        )
+    }
+
+    pub fn get_ref(&self) -> &T {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+
+    fn poll_flush_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        T: AsyncWrite + Unpin,
+    {
+        while self.pos < self.buf.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.buf[self.pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "ciphertext batch writer write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.pos += n;
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            }
+        }
+        self.buf.clear();
+        self.pos = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for CiphertextBatchWriter<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for CiphertextBatchWriter<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        if !this.enabled.load(Ordering::Acquire) {
+            if this.pos < this.buf.len() {
+                match this.poll_flush_buf(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(())) => {}
+                }
+            }
+            return Pin::new(&mut this.inner).poll_write(cx, data);
+        }
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if this.buf.capacity() < CIPHERTEXT_BATCH_CAP {
+            this.buf.reserve(CIPHERTEXT_BATCH_CAP - this.buf.len());
+        }
+        let buffered = this.buf.len() - this.pos;
+        // If empty and incoming write already reaches batch size, write directly with 0 copy!
+        if buffered == 0 && data.len() >= CIPHERTEXT_BATCH_CAP {
+            return Pin::new(&mut this.inner).poll_write(cx, data);
+        }
+        // Flush existing buffer if appending `data` would exceed capacity
+        if buffered > 0 && buffered + data.len() > CIPHERTEXT_BATCH_CAP {
+            match this.poll_flush_buf(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        if data.len() >= CIPHERTEXT_BATCH_CAP {
+            return Pin::new(&mut this.inner).poll_write(cx, data);
+        }
+        if this.pos > 0 && this.pos == this.buf.len() {
+            this.buf.clear();
+            this.pos = 0;
+        }
+        this.buf.extend_from_slice(data);
+        // Once we hit >= 64 KiB (~4 full TLS records), proactively push a non-blocking write!
+        if this.buf.len() - this.pos >= 65_536 {
+            if let Poll::Ready(Err(e)) = this.poll_flush_buf(cx) {
+                return Poll::Ready(Err(e));
+            }
+        }
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if this.pos < this.buf.len() {
+            match this.poll_flush_buf(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if this.pos < this.buf.len() {
+            match this.poll_flush_buf(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
 /// Zero-overhead event-driven wakeup handle wired from [`CountingIo`] to the carrier writer
 /// so State B partial-capacity waits wake immediately on TLS write/read progress (v1.3 #8).
 #[derive(Clone, Default)]
@@ -483,9 +686,23 @@ impl IoWakeHandle {
 pub struct CountingIo<T> {
     inner: T,
     written_bytes: Arc<AtomicU64>,
+    /// V1.6 P1-9: When `true` (`new_with_coalesce` / `new_with_coalesce_v3`), small writes (< 16 KiB)
+    /// coalesce into `coalesce_buf` and flush as ONE TLS record on `poll_flush()` or at 16 KiB,
+    /// eliminating split Phase-1 records and standalone 26 B / 45 B H2 control TLS records.
+    coalesce_records: bool,
     coalesce_armed: Option<Arc<AtomicBool>>,
     coalesce_buf: BytesMut,
     coalesce_done: bool,
+    /// V1.6 P1-9: Becomes `true` only after Phase-1 (`PRI + SETTINGS + WU + HEADERS + DATA(EarlyEnvelope)`)
+    /// has been completely flushed to `inner` via `poll_flush`, preventing Phase-2 coalescing from
+    /// ever swallowing `EarlyEnvelope` on the second `poll_write`/`poll_write_vectored` call!
+    phase1_flushed: bool,
+    early_wire_bytes: Option<Arc<AtomicU64>>,
+    phase1_target_written: Option<u64>,
+    /// V1.6 P1-9: Phase-2 post-handshake coalescer combining `SETTINGS ACK (9B) + WINDOW_UPDATE (13B)
+    /// + SETTINGS (15B) + first padded Kite frame` into ONE randomized TLS record (kills 26 B / 45 B!).
+    post_auth_armed: Option<Arc<AtomicBool>>,
+    post_auth_done: bool,
     io_wake: Option<IoWakeHandle>,
     /// Reusable 16 KiB staging buffer for coalescing vectored writes when `inner.is_write_vectored() == false`
     /// (e.g. `tokio_btls::SslStream`), eliminating 273 + 16145 TLS splits and halving AEAD calls (v1.5 P0-2)!
@@ -499,9 +716,15 @@ impl<T> CountingIo<T> {
             Self {
                 inner,
                 written_bytes: Arc::clone(&counter),
+                coalesce_records: false,
                 coalesce_armed: None,
                 coalesce_buf: BytesMut::new(),
                 coalesce_done: true,
+                phase1_flushed: true,
+                early_wire_bytes: None,
+                phase1_target_written: None,
+                post_auth_armed: None,
+                post_auth_done: true,
                 io_wake: None,
                 vec_buf: Vec::with_capacity(16_384),
             },
@@ -520,14 +743,62 @@ impl<T> CountingIo<T> {
             Self {
                 inner,
                 written_bytes: Arc::clone(&counter),
+                coalesce_records: true,
                 coalesce_armed: Some(Arc::clone(&armed)),
                 coalesce_buf: BytesMut::with_capacity(2048),
                 coalesce_done: false,
+                phase1_flushed: true,
+                early_wire_bytes: None,
+                phase1_target_written: None,
+                post_auth_armed: None,
+                post_auth_done: true,
                 io_wake: Some(io_wake.clone()),
                 vec_buf: Vec::with_capacity(16_384),
             },
             counter,
             PrefaceCoalesceHandle { armed },
+            io_wake,
+        )
+    }
+
+    /// Create a `CountingIo` with 2-phase coalescing (Phase 1: startup preface + EarlyEnvelope;
+    /// Phase 2: post-auth `SETTINGS ACK` + `WINDOW_UPDATE` + `SETTINGS` + first padded Kite frame, V1.6 P1-9).
+    pub fn new_with_coalesce_v3(
+        inner: T,
+    ) -> (
+        Self,
+        Arc<AtomicU64>,
+        PrefaceCoalesceHandle,
+        PostAuthCoalesceHandle,
+        IoWakeHandle,
+    ) {
+        let counter = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicBool::new(true));
+        let post_armed = Arc::new(AtomicBool::new(true));
+        let early_wire_bytes = Arc::new(AtomicU64::new(0));
+        let io_wake = IoWakeHandle::new();
+        (
+            Self {
+                inner,
+                written_bytes: Arc::clone(&counter),
+                coalesce_records: true,
+                coalesce_armed: Some(Arc::clone(&armed)),
+                coalesce_buf: BytesMut::with_capacity(2048),
+                coalesce_done: false,
+                phase1_flushed: false,
+                early_wire_bytes: Some(Arc::clone(&early_wire_bytes)),
+                phase1_target_written: None,
+                post_auth_armed: Some(Arc::clone(&post_armed)),
+                post_auth_done: false,
+                io_wake: Some(io_wake.clone()),
+                vec_buf: Vec::with_capacity(16_384),
+            },
+            counter,
+            PrefaceCoalesceHandle { armed },
+            PostAuthCoalesceHandle {
+                armed: post_armed,
+                early_wire_bytes,
+            },
             io_wake,
         )
     }
@@ -540,15 +811,63 @@ impl<T> CountingIo<T> {
             Self {
                 inner,
                 written_bytes: Arc::clone(&counter),
+                coalesce_records: false,
                 coalesce_armed: None,
                 coalesce_buf: BytesMut::new(),
                 coalesce_done: true,
+                phase1_flushed: true,
+                early_wire_bytes: None,
+                phase1_target_written: None,
+                post_auth_armed: None,
+                post_auth_done: true,
                 io_wake: Some(io_wake.clone()),
                 vec_buf: Vec::with_capacity(16_384),
             },
             counter,
             io_wake,
         )
+    }
+
+    #[inline]
+    fn is_coalesce_held(&self) -> bool {
+        (!self.coalesce_done
+            && self
+                .coalesce_armed
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::Acquire)))
+            || (self.phase1_flushed
+                && !self.post_auth_done
+                && self
+                    .post_auth_armed
+                    .as_ref()
+                    .is_some_and(|a| a.load(Ordering::Acquire)))
+    }
+
+    fn poll_flush_coalesce_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
+    where
+        T: AsyncWrite + Unpin,
+    {
+        while !self.coalesce_buf.is_empty() {
+            let chunk_len = self.coalesce_buf.len().min(16_384);
+            match Pin::new(&mut self.inner).poll_write(cx, &self.coalesce_buf[..chunk_len]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "coalesced write zero",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    let _ = self.coalesce_buf.split_to(n);
+                    self.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    if let Some(ref w) = self.io_wake {
+                        w.maybe_wake();
+                    }
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 
     pub fn into_inner(self) -> T {
@@ -587,69 +906,44 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if !self.coalesce_done {
-            let armed = self
-                .coalesce_armed
-                .as_ref()
-                .is_some_and(|a| a.load(Ordering::Acquire));
-            if armed && self.coalesce_buf.len() + buf.len() <= 16_384 {
-                self.coalesce_buf.extend_from_slice(buf);
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if self.coalesce_records {
+            let this = self.as_mut().get_mut();
+            let held = this.is_coalesce_held();
+            if this.coalesce_buf.is_empty() && buf.len() >= 16_384 && !held {
+                let res = Pin::new(&mut this.inner).poll_write(cx, buf);
+                if let Poll::Ready(Ok(n)) = res {
+                    if n > 0 {
+                        this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        if let Some(ref w) = this.io_wake {
+                            w.maybe_wake();
+                        }
+                    }
+                }
+                return res;
+            }
+            if this.coalesce_buf.len() + buf.len() < 16_384
+                || (held && this.coalesce_buf.len() + buf.len() <= 16_384)
+            {
+                this.coalesce_buf.extend_from_slice(buf);
                 return Poll::Ready(Ok(buf.len()));
             }
-            if !self.coalesce_buf.is_empty() {
-                // Coalesce buffered preface with the incoming frame(s) into ONE TLS record!
-                if self.coalesce_buf.len() + buf.len() <= 16_384 {
-                    self.coalesce_buf.extend_from_slice(buf);
-                    let this = self.as_mut().get_mut();
-                    match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf) {
-                        Poll::Ready(Ok(0)) => {
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                "coalesced startup write zero",
-                            )));
-                        }
-                        Poll::Ready(Ok(n)) => {
-                            let _ = this.coalesce_buf.split_to(n);
-                            this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                            if let Some(ref w) = this.io_wake {
-                                w.maybe_wake();
-                            }
-                            if this.coalesce_buf.is_empty() {
-                                this.coalesce_done = true;
-                            }
-                            return Poll::Ready(Ok(buf.len()));
-                        }
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Pending => {
-                            // Roll back `buf` so caller can retry cleanly when socket becomes writable
-                            let orig = this.coalesce_buf.len() - buf.len();
-                            this.coalesce_buf.truncate(orig);
-                            return Poll::Pending;
-                        }
-                    }
-                } else {
-                    // Flush buffered preface prefix first
-                    let this = self.as_mut().get_mut();
-                    while !this.coalesce_buf.is_empty() {
-                        match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf) {
-                            Poll::Ready(Ok(0)) => {
-                                return Poll::Ready(Err(io::Error::new(
-                                    io::ErrorKind::WriteZero,
-                                    "coalesced startup flush zero",
-                                )));
-                            }
-                            Poll::Ready(Ok(n)) => {
-                                let _ = this.coalesce_buf.split_to(n);
-                                this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                            }
-                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                            Poll::Pending => return Poll::Pending,
-                        }
-                    }
-                    this.coalesce_done = true;
+            // Reach or exceed 16,384 B: top up to one full 16,384 B TLS record and flush!
+            let space = 16_384usize.saturating_sub(this.coalesce_buf.len());
+            if space > 0 {
+                let take = buf.len().min(space);
+                this.coalesce_buf.extend_from_slice(&buf[..take]);
+                if !held {
+                    let _ = this.poll_flush_coalesce_buf(cx);
                 }
-            } else {
-                self.coalesce_done = true;
+                return Poll::Ready(Ok(take));
+            }
+            match this.poll_flush_coalesce_buf(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
             }
         }
 
@@ -666,37 +960,75 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.coalesce_done {
-            let armed = self
+        let this = self.as_mut().get_mut();
+        if !this.coalesce_done {
+            let armed = this
                 .coalesce_armed
                 .as_ref()
                 .is_some_and(|a| a.load(Ordering::Acquire));
             if armed {
-                return Poll::Ready(Ok(()));
+                return Pin::new(&mut this.inner).poll_flush(cx);
             }
-            let this = self.as_mut().get_mut();
-            while !this.coalesce_buf.is_empty() {
-                match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf) {
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "coalesced startup flush zero",
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        let _ = this.coalesce_buf.split_to(n);
-                        this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        if let Some(ref w) = this.io_wake {
-                            w.maybe_wake();
-                        }
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
+            match this.poll_flush_coalesce_buf(cx) {
+                Poll::Ready(Ok(())) => {
+                    this.coalesce_done = true;
+                    let extra = this
+                        .early_wire_bytes
+                        .as_ref()
+                        .map(|a| a.load(Ordering::Acquire))
+                        .unwrap_or(0);
+                    this.phase1_target_written = Some(
+                        this.written_bytes
+                            .load(Ordering::Relaxed)
+                            .saturating_add(extra),
+                    );
+                }
+                other => return other,
+            }
+        }
+        if this.coalesce_done && !this.phase1_flushed {
+            if !this.coalesce_buf.is_empty() {
+                match this.poll_flush_coalesce_buf(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    other => return other,
                 }
             }
-            this.coalesce_done = true;
+            match Pin::new(&mut this.inner).poll_flush(cx) {
+                Poll::Ready(Ok(())) => {
+                    if this.written_bytes.load(Ordering::Relaxed)
+                        >= this.phase1_target_written.unwrap_or(0)
+                    {
+                        this.phase1_flushed = true;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                other => return other,
+            }
         }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        if this.phase1_flushed && !this.post_auth_done {
+            let armed = this
+                .post_auth_armed
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::Acquire));
+            if armed {
+                // Flush anything already committed to `inner` (e.g. Phase-1 EarlyEnvelope sitting
+                // in CiphertextBatchWriter) while keeping Phase-2 `coalesce_buf` held in CountingIo!
+                return Pin::new(&mut this.inner).poll_flush(cx);
+            }
+            match this.poll_flush_coalesce_buf(cx) {
+                Poll::Ready(Ok(())) => {
+                    this.post_auth_done = true;
+                }
+                other => return other,
+            }
+        }
+        if this.coalesce_records && !this.coalesce_buf.is_empty() {
+            match this.poll_flush_coalesce_buf(cx) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -714,66 +1046,47 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        if !self.coalesce_done {
+        if self.coalesce_records {
             let total_in: usize = bufs.iter().map(|b| b.len()).sum();
-            let armed = self
-                .coalesce_armed
-                .as_ref()
-                .is_some_and(|a| a.load(Ordering::Acquire));
-            if armed && self.coalesce_buf.len() + total_in <= 16_384 {
-                for b in bufs {
-                    self.coalesce_buf.extend_from_slice(b);
-                }
-                return Poll::Ready(Ok(total_in));
+            if total_in == 0 {
+                return Poll::Ready(Ok(0));
             }
             let this = self.as_mut().get_mut();
-            if !this.coalesce_buf.is_empty() && this.coalesce_buf.len() + total_in <= 16_384 {
-                let orig = this.coalesce_buf.len();
+            let held = this.is_coalesce_held();
+            if this.coalesce_buf.len() + total_in < 16_384
+                || (held && this.coalesce_buf.len() + total_in <= 16_384)
+            {
                 for b in bufs {
                     this.coalesce_buf.extend_from_slice(b);
                 }
-                match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf) {
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "coalesced vectored write zero",
-                        )));
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        let _ = this.coalesce_buf.split_to(n);
-                        this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        if let Some(ref w) = this.io_wake {
-                            w.maybe_wake();
-                        }
-                        if this.coalesce_buf.is_empty() {
-                            this.coalesce_done = true;
-                        }
-                        return Poll::Ready(Ok(total_in));
-                    }
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => {
-                        this.coalesce_buf.truncate(orig);
-                        return Poll::Pending;
-                    }
-                }
+                return Poll::Ready(Ok(total_in));
             }
-            while !this.coalesce_buf.is_empty() {
-                match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf) {
-                    Poll::Ready(Ok(0)) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "coalesced vectored flush zero",
-                        )));
+            if !this.coalesce_buf.is_empty() {
+                let space = 16_384usize.saturating_sub(this.coalesce_buf.len());
+                if space > 0 {
+                    let mut copied = 0usize;
+                    for b in bufs {
+                        if b.is_empty() {
+                            continue;
+                        }
+                        let take = b.len().min(space - copied);
+                        this.coalesce_buf.extend_from_slice(&b[..take]);
+                        copied += take;
+                        if copied >= space {
+                            break;
+                        }
                     }
-                    Poll::Ready(Ok(n)) => {
-                        let _ = this.coalesce_buf.split_to(n);
-                        this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    if !held {
+                        let _ = this.poll_flush_coalesce_buf(cx);
                     }
+                    return Poll::Ready(Ok(copied));
+                }
+                match this.poll_flush_coalesce_buf(cx) {
+                    Poll::Ready(Ok(())) => {}
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Pending => return Poll::Pending,
                 }
             }
-            this.coalesce_done = true;
         }
 
         // v1.5 P0-2: When inner does NOT natively support vectored writes (e.g. `tokio_btls::SslStream`),
@@ -1057,10 +1370,72 @@ pub fn pack_state_b_chunk(
     }))
 }
 
-/// Pack queued non-control frames into an EXACT `16,375 B` State B H2 DATA payload using
-/// a reusable caller `encode_buf` & `meta_out` (zero-alloc fast path for exact 16,375 B bulk frames!).
-fn pack_state_b_chunk_into(
-    frames: &mut VecDeque<RawFrame>,
+/// Zero-copy outbound frame queue item (V1.6 P1-8):
+/// - `PreEncodedData` carries a pre-framed `STREAM_DATA` slab whose 12-byte base header was stamped
+///   in-place right into `StreamSendBuffer`'s slab -> 0 extra memcpy & 0 heap allocation!
+/// - `Raw` handles control frames, `STREAM_OPEN`, `STREAM_FIN`, `CHAFF_NOISE`, or padded/split frames.
+enum OutboundFrame {
+    PreEncodedData {
+        stream_id: u32,
+        stream_seq: u32,
+        payload_len: usize,
+        wire: Bytes,
+    },
+    Raw(RawFrame),
+}
+
+impl OutboundFrame {
+    #[inline]
+    fn encoded_len(&self) -> usize {
+        match self {
+            Self::PreEncodedData { wire, .. } => wire.len(),
+            Self::Raw(f) => f.encoded_len(),
+        }
+    }
+
+    #[inline]
+    fn frame_type(&self) -> FrameType {
+        match self {
+            Self::PreEncodedData { .. } => FrameType::StreamData,
+            Self::Raw(f) => f.frame_type,
+        }
+    }
+
+    #[inline]
+    fn stream_id(&self) -> u32 {
+        match self {
+            Self::PreEncodedData { stream_id, .. } => *stream_id,
+            Self::Raw(f) => f.stream_id,
+        }
+    }
+
+    #[inline]
+    fn into_raw(self) -> RawFrame {
+        match self {
+            Self::PreEncodedData {
+                stream_id,
+                stream_seq,
+                wire,
+                ..
+            } => RawFrame {
+                frame_type: FrameType::StreamData,
+                flags: 0,
+                stream_id,
+                stream_seq,
+                ext_type: None,
+                payload: wire.slice(BASE_HEADER_LEN..),
+                pad_len: 0,
+            },
+            Self::Raw(f) => f,
+        }
+    }
+}
+
+/// Pack queued non-control `OutboundFrame`s into an EXACT `16,375 B` State B H2 DATA payload:
+/// - 99.9% bulk fast-path: `OutboundFrame::PreEncodedData` of exact `16,375 B` returns `wire`
+///   directly with ZERO memcpy and ZERO heap allocation (V1.6 P1-8)!
+fn pack_state_b_chunk_outbound(
+    frames: &mut VecDeque<OutboundFrame>,
     high_watermark: bool,
     encode_buf: &mut BytesMut,
     wire_counters: Option<&CarrierWireCounters>,
@@ -1070,12 +1445,32 @@ fn pack_state_b_chunk_into(
         return Ok(None);
     }
 
-    // Ultra-fast zero-alloc path: 99.9% of State B bulk frames are already an exact 16,375 B frame!
+    // Ultra-fast TRUE zero-copy path: pre-framed exact 16,375 B bulk STREAM_DATA!
+    if matches!(
+        frames.front(),
+        Some(OutboundFrame::PreEncodedData { wire, .. }) if wire.len() == STATE_B_H2_DATA_PAYLOAD
+    ) {
+        if let Some(OutboundFrame::PreEncodedData {
+            stream_id,
+            payload_len,
+            wire,
+            ..
+        }) = frames.pop_front()
+        {
+            if let Some(wc) = wire_counters {
+                wc.record_single_data_frame(payload_len, 0);
+            }
+            meta_out.push((FrameType::StreamData, stream_id, payload_len));
+            return Ok(Some(wire));
+        }
+    }
+
+    // Fast path for exact 16,375 B `RawFrame`
     if frames
         .front()
         .is_some_and(|f| f.encoded_len() == STATE_B_H2_DATA_PAYLOAD)
     {
-        let f = frames.pop_front().unwrap();
+        let f = frames.pop_front().unwrap().into_raw();
         if let Some(wc) = wire_counters {
             wc.record_frames(std::slice::from_ref(&f));
         }
@@ -1101,7 +1496,7 @@ fn pack_state_b_chunk_into(
             break;
         }
         total += len;
-        taken.push(frames.pop_front().unwrap());
+        taken.push(frames.pop_front().unwrap().into_raw());
     }
 
     if taken.is_empty() {
@@ -1121,18 +1516,18 @@ fn pack_state_b_chunk_into(
             } else if taken.len() > 1 {
                 let popped = taken.pop().unwrap();
                 let new_rem = rem + popped.encoded_len();
-                frames.push_front(popped);
+                frames.push_front(OutboundFrame::Raw(popped));
                 if !high_watermark && new_rem >= BASE_HEADER_LEN {
                     taken.push(make_chaff_frame(new_rem - BASE_HEADER_LEN));
                 } else {
                     for f in taken.into_iter().rev() {
-                        frames.push_front(f);
+                        frames.push_front(OutboundFrame::Raw(f));
                     }
                     return Ok(None);
                 }
             } else {
                 for f in taken.into_iter().rev() {
-                    frames.push_front(f);
+                    frames.push_front(OutboundFrame::Raw(f));
                 }
                 return Ok(None);
             }
@@ -1140,7 +1535,7 @@ fn pack_state_b_chunk_into(
             taken.push(make_chaff_frame(rem - BASE_HEADER_LEN));
         } else {
             for f in taken.into_iter().rev() {
-                frames.push_front(f);
+                frames.push_front(OutboundFrame::Raw(f));
             }
             return Ok(None);
         }
@@ -1165,6 +1560,27 @@ fn pack_state_b_chunk_into(
     Ok(Some(encode_buf.split().freeze()))
 }
 
+/// Pack queued non-control frames into an EXACT `16,375 B` State B H2 DATA payload using
+/// a reusable caller `encode_buf` & `meta_out` (retained for standalone public helpers/tests).
+fn pack_state_b_chunk_into(
+    frames: &mut VecDeque<RawFrame>,
+    high_watermark: bool,
+    encode_buf: &mut BytesMut,
+    wire_counters: Option<&CarrierWireCounters>,
+    meta_out: &mut Vec<(FrameType, u32, usize)>,
+) -> Result<Option<Bytes>, FrameError> {
+    let mut outbound: VecDeque<OutboundFrame> = frames.drain(..).map(OutboundFrame::Raw).collect();
+    let res = pack_state_b_chunk_outbound(
+        &mut outbound,
+        high_watermark,
+        encode_buf,
+        wire_counters,
+        meta_out,
+    );
+    frames.extend(outbound.into_iter().map(OutboundFrame::into_raw));
+    res
+}
+
 /// Pack queued non-control frames into an EXACT `16,375 B` State B H2 DATA payload,
 /// returning `(FrameType, stream_id, stream_data_payload_len)` for exact `poll_flush` tracking.
 pub fn pack_state_b_chunk_with_lens(
@@ -1187,7 +1603,7 @@ pub fn pack_state_b_chunk_with_lens(
 #[allow(clippy::too_many_arguments)]
 fn pack_state_a_slot(
     shared: &Arc<Mutex<SharedCarrierState>>,
-    data_queue: &mut VecDeque<RawFrame>,
+    data_queue: &mut VecDeque<OutboundFrame>,
     data_queue_bytes: &mut usize,
     control_queue: &mut VecDeque<QueuedControlFrame>,
     deferred_after_open: &mut HashMap<u32, Vec<QueuedControlFrame>>,
@@ -1206,15 +1622,15 @@ fn pack_state_a_slot(
     while let Some(front) = data_queue.front() {
         let len = front.encoded_len();
         if total + len > slot_bytes {
-            if taken.is_empty() && front.frame_type == FrameType::StreamOpen {
-                let frame = data_queue.pop_front().unwrap();
+            if taken.is_empty() && front.frame_type() == FrameType::StreamOpen {
+                let frame = data_queue.pop_front().unwrap().into_raw();
                 *data_queue_bytes = data_queue_bytes.saturating_sub(len);
                 total += len;
                 taken.push(frame);
             }
             break;
         }
-        let frame = data_queue.pop_front().unwrap();
+        let frame = data_queue.pop_front().unwrap().into_raw();
         *data_queue_bytes = data_queue_bytes.saturating_sub(len);
         total += len;
         taken.push(frame);
@@ -1227,8 +1643,8 @@ fn pack_state_a_slot(
     // for any stream that STILL has an earlier frame `K` sitting in `data_queue`!
     let blocked_sids: HashSet<u32> = data_queue
         .iter()
-        .filter(|f| f.stream_id != 0)
-        .map(|f| f.stream_id)
+        .filter(|f| f.stream_id() != 0)
+        .map(|f| f.stream_id())
         .collect();
 
     // 2. F4: Pull STREAM_DATA / STREAM_FIN directly from StreamSendBuffers capped to `slot_bytes - total`
@@ -1730,10 +2146,13 @@ impl KiteConnectOptions {
     }
 }
 
-/// Per-stream bounded outbound send buffer providing true `Poll::Pending` backpressure for TCP
-/// and bounded BDP head-drop semantics for UDP streams (P0-1 / P0-2 / P0-B / v1.3 #7/#10).
+/// Per-stream bounded outbound send buffer providing true `Poll::Pending` backpressure for TCP,
+/// pre-framed zero-copy `16,375 B` slabs (12 B header headroom + payload, V1.6 P1-8),
+/// global outbound budget accounting (V1.6 P1-7), and bounded head-drop semantics for UDP streams.
 struct StreamSendBuffer {
-    chunks: VecDeque<Bytes>,
+    /// Pre-framed TCP slabs: each `BytesMut` holds `[0..12]` reserved Kite base-header headroom
+    /// followed by `1..=MAX_STREAM_DATA_CHUNK` payload bytes (total `<= STATE_B_H2_DATA_PAYLOAD`).
+    chunks: VecDeque<BytesMut>,
     /// Present for UDP streams (512 KiB / 250ms head-drop + 15s stall timeout).
     udp_queue: Option<UdpBoundedQueue>,
     buffered_bytes: usize,
@@ -1748,10 +2167,16 @@ struct StreamSendBuffer {
     flush_waker: Option<Waker>,
     /// Carrier-wide atomic count of streams with an armed `flush_waker` (O(1) `has_any_flush_waiter`, v1.3 #7).
     flush_counter: Arc<AtomicUsize>,
+    /// Process-wide outbound buffer budget for P1-7 global RSS capping.
+    global_budget: Arc<GlobalCreditBudget>,
 }
 
 impl StreamSendBuffer {
-    fn new_with_kind(kind: StreamKind, flush_counter: Arc<AtomicUsize>) -> Self {
+    fn new_with_kind(
+        kind: StreamKind,
+        flush_counter: Arc<AtomicUsize>,
+        global_budget: Arc<GlobalCreditBudget>,
+    ) -> Self {
         Self {
             chunks: VecDeque::new(),
             udp_queue: match kind {
@@ -1768,7 +2193,60 @@ impl StreamSendBuffer {
             write_waker: None,
             flush_waker: None,
             flush_counter,
+            global_budget,
         }
+    }
+
+    /// Append TCP payload bytes into pre-framed `16,375 B` slabs (12-byte header headroom at `[0..12]`),
+    /// coalescing into any partial tail slab first and batch-allocating remaining slabs in ONE allocation!
+    fn push_tcp_preframed(&mut self, mut src: &[u8]) {
+        if src.is_empty() {
+            return;
+        }
+        let added = src.len();
+        if let Some(tail) = self.chunks.back_mut() {
+            let room = STATE_B_H2_DATA_PAYLOAD.saturating_sub(tail.len());
+            if room > 0 {
+                let take = src.len().min(room);
+                tail.extend_from_slice(&src[..take]);
+                src = &src[take..];
+            }
+        }
+        if !src.is_empty() {
+            let num_slabs = src.len().div_ceil(MAX_STREAM_DATA_CHUNK);
+            let total_cap = num_slabs * BASE_HEADER_LEN + src.len();
+            let mut arena = BytesMut::with_capacity(total_cap);
+            while !src.is_empty() {
+                let take = src.len().min(MAX_STREAM_DATA_CHUNK);
+                arena.extend_from_slice(&[0u8; BASE_HEADER_LEN]);
+                arena.extend_from_slice(&src[..take]);
+                let slab = arena.split_to(BASE_HEADER_LEN + take);
+                self.chunks.push_back(slab);
+                src = &src[take..];
+            }
+        }
+        self.buffered_bytes += added;
+        self.written_total += added as u64;
+        self.global_budget.add_outbound_buffered(added);
+    }
+
+    #[inline]
+    fn sub_buffered(&mut self, n: usize) {
+        let actual = n.min(self.buffered_bytes);
+        self.buffered_bytes -= actual;
+        self.global_budget.sub_outbound_buffered(actual);
+    }
+
+    #[inline]
+    fn set_udp_buffered(&mut self, new_total: usize) {
+        if new_total > self.buffered_bytes {
+            self.global_budget
+                .add_outbound_buffered(new_total - self.buffered_bytes);
+        } else if self.buffered_bytes > new_total {
+            self.global_budget
+                .sub_outbound_buffered(self.buffered_bytes - new_total);
+        }
+        self.buffered_bytes = new_total;
     }
 
     fn set_flush_waker(&mut self, waker: Waker) {
@@ -1802,7 +2280,10 @@ impl StreamSendBuffer {
         if let Some(uq) = self.udp_queue.as_mut() {
             uq.clear();
         }
-        self.buffered_bytes = 0;
+        if self.buffered_bytes > 0 {
+            self.global_budget.sub_outbound_buffered(self.buffered_bytes);
+            self.buffered_bytes = 0;
+        }
         self.ready_queued = false;
         self.wake_all();
     }
@@ -1811,6 +2292,10 @@ impl StreamSendBuffer {
 impl Drop for StreamSendBuffer {
     fn drop(&mut self) {
         let _ = self.take_flush_waker();
+        if self.buffered_bytes > 0 {
+            self.global_budget.sub_outbound_buffered(self.buffered_bytes);
+            self.buffered_bytes = 0;
+        }
     }
 }
 
@@ -2028,6 +2513,9 @@ impl SharedCarrierState {
         now: Instant,
         force_first: bool,
     ) -> Option<u32> {
+        let fast_init_4m = self.protocol_version >= PROTOCOL_VERSION_V1_2
+            && self.validator.active_streams.len() <= 16
+            && self.global_budget.has_fast_init_headroom();
         let st = self.validator.active_streams.get_mut(&stream_id)?;
         if !force_first && !st.recv_credit.should_replenish_auto(now) {
             if st.recv_credit.consumed_unreported > 0 {
@@ -2037,7 +2525,9 @@ impl SharedCarrierState {
         }
         let live = st.recv_credit.live_ceiling();
         let max_c = st.recv_credit.max_credit;
-        let desired = st.recv_credit.desired_target_window(force_first);
+        let desired = st
+            .recv_credit
+            .desired_target_window_with_headroom(force_first, fast_init_4m);
         let (delta, eff_win) = self
             .global_budget
             .try_reserve_grant_for_target(live, desired, max_c);
@@ -2306,10 +2796,22 @@ impl KiteClientCarrier {
         // then release coalescing so PRI(24B) + SETTINGS + WINDOW_UPDATE + HEADERS + DATA(EarlyEnvelope)
         // flush in ONE single TLS record (eliminating the standalone 41 B H2 preface record, v1.3 #4!).
         enum PendingH2Conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
-            Rustls(h2::client::Connection<CountingIo<tokio_rustls::client::TlsStream<S>>, Bytes>),
+            Rustls(
+                h2::client::Connection<
+                    CountingIo<tokio_rustls::client::TlsStream<CiphertextBatchWriter<S>>>,
+                    Bytes,
+                >,
+            ),
             #[cfg(feature = "tls-btls")]
-            Btls(h2::client::Connection<CountingIo<tokio_btls::SslStream<S>>, Bytes>),
+            Btls(
+                h2::client::Connection<
+                    CountingIo<tokio_btls::SslStream<CiphertextBatchWriter<S>>>,
+                    Bytes,
+                >,
+            ),
         }
+
+        let (batched_io, batch_enable) = CiphertextBatchWriter::new(io);
 
         let (
             mut h2_client,
@@ -2317,6 +2819,7 @@ impl KiteClientCarrier {
             tls_binding,
             tls_written_counter,
             preface_coalesce,
+            post_auth_coalesce,
             io_wake,
             needs_post_handshake_window_expand,
         ) = {
@@ -2340,11 +2843,12 @@ impl KiteClientCarrier {
                         &connector,
                         resolved,
                         &cfg.server_name,
-                        io,
+                        batched_io,
                     )
                     .await?;
-                    let (counting_tls, counter, coalesce, wake) =
-                        CountingIo::new_with_coalesce(btls_stream);
+                    batch_enable.enable();
+                    let (counting_tls, counter, coalesce, post_coalesce, wake) =
+                        CountingIo::new_with_coalesce_v3(btls_stream);
                     let h2_builder = build_h2_client_builder_v1_3(opts.fingerprint);
                     let (client, conn) = h2_builder.handshake(counting_tls).await?;
                     (
@@ -2353,6 +2857,7 @@ impl KiteClientCarrier {
                         binding,
                         counter,
                         coalesce,
+                        post_coalesce,
                         wake,
                         true,
                     )
@@ -2363,10 +2868,12 @@ impl KiteClientCarrier {
                 let server_name = ServerName::try_from(cfg.server_name.clone())
                     .map_err(|_| TransportError::InvalidServerName(cfg.server_name.clone()))?;
                 let connector = TlsConnector::from(Arc::clone(&cfg.tls_config));
-                let tls = connector.connect(server_name, io).await?;
+                let tls = connector.connect(server_name, batched_io).await?;
+                batch_enable.enable();
 
                 let binding = export_tls_binding_client(tls.get_ref().1)?;
-                let (counting_tls, counter, coalesce, wake) = CountingIo::new_with_coalesce(tls);
+                let (counting_tls, counter, coalesce, post_coalesce, wake) =
+                    CountingIo::new_with_coalesce_v3(tls);
 
                 // v1.3 #1: Rustls uses 16 MiB stream / 32 MiB conn H2 windows directly (fixes 19 MB/s cap!)
                 let h2_builder = build_h2_client_builder_v1_3(ClientFingerprint::Rustls);
@@ -2377,6 +2884,7 @@ impl KiteClientCarrier {
                     binding,
                     counter,
                     coalesce,
+                    post_coalesce,
                     wake,
                     false,
                 )
@@ -2458,14 +2966,19 @@ impl KiteClientCarrier {
         // Release preface coalescing ONLY after EarlyEnvelope is queued when synchronous (P0-2)
         if sent_sync {
             preface_coalesce.release();
+        } else {
+            // Async EarlyEnvelope will follow HEADERS as a 9B DATA header + env_bytes payload;
+            // tell CountingIo to hold Phase-2 coalescing until those bytes are flushed!
+            post_auth_coalesce.expect_early_bytes(9 + env_bytes.len() as u64);
         }
         let (conn_abort, abort_rx) = ConnectionAbortHandle::new();
-        let (win_expand_tx, win_expand_rx) = oneshot::channel::<()>();
+        let (win_expand_tx, win_expand_rx) = oneshot::channel::<oneshot::Sender<()>>();
         match pending_conn {
             PendingH2Conn::Rustls(mut conn) => {
                 tokio::spawn(async move {
                     let mut expand_rx = Some(win_expand_rx);
                     let mut pending_stream_win_expand = false;
+                    let mut expand_done_tx: Option<oneshot::Sender<()>> = None;
                     tokio::pin!(abort_rx);
                     loop {
                         if pending_stream_win_expand {
@@ -2479,11 +2992,11 @@ impl KiteClientCarrier {
                         tokio::select! {
                             biased;
                             _ = &mut abort_rx => break,
-                            _ = async {
+                            done_res = async {
                                 if let Some(rx) = expand_rx.as_mut() {
-                                    let _ = rx.await;
+                                    rx.await.ok()
                                 } else {
-                                    std::future::pending::<()>().await;
+                                    std::future::pending::<Option<oneshot::Sender<()>>>().await
                                 }
                             }, if expand_rx.is_some() => {
                                 expand_rx = None;
@@ -2492,6 +3005,7 @@ impl KiteClientCarrier {
                                     tracing::warn!(error = %e, "client rustls post-handshake set_initial_window_size failed; will retry after SETTINGS ACK");
                                     pending_stream_win_expand = true;
                                 }
+                                expand_done_tx = done_res;
                             }
                             res = poll_fn(|cx| {
                                 if pending_stream_win_expand {
@@ -2505,6 +3019,9 @@ impl KiteClientCarrier {
                                         pending_stream_win_expand = false;
                                         let _ = Pin::new(&mut conn).poll(cx);
                                     }
+                                }
+                                if let Some(tx) = expand_done_tx.take() {
+                                    let _ = tx.send(());
                                 }
                                 polled
                             }) => {
@@ -2520,6 +3037,7 @@ impl KiteClientCarrier {
                 tokio::spawn(async move {
                     let mut expand_rx = Some(win_expand_rx);
                     let mut pending_stream_win_expand = false;
+                    let mut expand_done_tx: Option<oneshot::Sender<()>> = None;
                     tokio::pin!(abort_rx);
                     loop {
                         if pending_stream_win_expand {
@@ -2533,11 +3051,11 @@ impl KiteClientCarrier {
                         tokio::select! {
                             biased;
                             _ = &mut abort_rx => break,
-                            _ = async {
+                            done_res = async {
                                 if let Some(rx) = expand_rx.as_mut() {
-                                    let _ = rx.await;
+                                    rx.await.ok()
                                 } else {
-                                    std::future::pending::<()>().await;
+                                    std::future::pending::<Option<oneshot::Sender<()>>>().await
                                 }
                             }, if expand_rx.is_some() => {
                                 expand_rx = None;
@@ -2546,6 +3064,7 @@ impl KiteClientCarrier {
                                     tracing::warn!(error = %e, "client btls post-handshake set_initial_window_size failed; will retry after SETTINGS ACK");
                                     pending_stream_win_expand = true;
                                 }
+                                expand_done_tx = done_res;
                             }
                             res = poll_fn(|cx| {
                                 if pending_stream_win_expand {
@@ -2559,6 +3078,9 @@ impl KiteClientCarrier {
                                         pending_stream_win_expand = false;
                                         let _ = Pin::new(&mut conn).poll(cx);
                                     }
+                                }
+                                if let Some(tx) = expand_done_tx.take() {
+                                    let _ = tx.send(());
                                 }
                                 polled
                             }) => {
@@ -2650,9 +3172,15 @@ impl KiteClientCarrier {
             )));
         }
 
-        // For btls Chrome/Safari, expand H2 receive window to 16/32 MiB now that handshake & ETag succeeded!
+        // For btls Chrome/Safari, expand H2 receive window to 16/32 MiB now that handshake & ETag succeeded,
+        // and await the H2 driver's local poll (~5 µs, 0 RTT) so `SETTINGS ACK + WINDOW_UPDATE + SETTINGS`
+        // are buffered inside `CountingIo` BEFORE the first randomized post-auth Kite frame releases them
+        // as ONE randomized TLS record (V1.6 P1-9: eliminates fixed 26 B & 45 B records!).
         if needs_post_handshake_window_expand {
-            let _ = win_expand_tx.send(());
+            let (done_tx, done_rx) = oneshot::channel();
+            if win_expand_tx.send(done_tx).is_ok() {
+                let _ = timeout(Duration::from_millis(50), done_rx).await;
+            }
         } else {
             drop(win_expand_tx);
         }
@@ -2697,6 +3225,7 @@ impl KiteClientCarrier {
             opts.shape_adv,
             opts.conn_lifetime_enabled,
             noise_ctrl,
+            Some(post_auth_coalesce),
         );
         Ok((carrier, early_stream))
     }
@@ -2907,6 +3436,7 @@ impl KiteClientCarrier {
         shape_adv: ShapeAdvConfig,
         conn_lifetime_enabled: bool,
         noise_ctrl: Option<Arc<NoiseStreamController>>,
+        post_auth_coalesce: Option<PostAuthCoalesceHandle>,
     ) -> (Self, Option<KiteStream>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let writer_notify = Arc::new(Notify::new());
@@ -2941,6 +3471,7 @@ impl KiteClientCarrier {
             let send_buf = Arc::new(Mutex::new(StreamSendBuffer::new_with_kind(
                 kind,
                 Arc::clone(&active_flush_waiters),
+                Arc::clone(&global_budget),
             )));
             stream_sinks.insert(sid, ev_tx);
             stream_send_bufs.insert(sid, Arc::clone(&send_buf));
@@ -2972,8 +3503,8 @@ impl KiteClientCarrier {
             active_bulk_bytes: Arc::new(AtomicU64::new(0)),
         }));
 
-        // Immediately expand Stream 1 S->C receive credit to 16 MiB on 0x03 TCP streams
-        // so bulk downloads skip the 256 KiB slow-start RTT!
+        // Immediately expand Stream 1 S->C receive credit on 0x03 TCP streams so bulk downloads
+        // start at 4 MiB (0 slow-start RTT), and also serve as the randomized post-auth frame!
         if matches!(early_stream_meta, Some((StreamKind::Tcp, _))) {
             let delta_opt = shared.lock().unwrap().try_commit_credit_grant(1, now, true);
             if let Some(delta) = delta_opt {
@@ -3037,6 +3568,7 @@ impl KiteClientCarrier {
                 shape_adv,
                 conn_lifetime_enabled,
                 None,
+                post_auth_coalesce,
             )
             .await;
         });
@@ -3197,6 +3729,7 @@ impl KiteClientCarrier {
                 ShapeAdvConfig::default(),
                 false,
                 None,
+                None,
             )
             .await;
         });
@@ -3291,6 +3824,7 @@ impl KiteClientCarrier {
                 None,
                 shape_adv,
                 conn_lifetime_enabled,
+                None,
                 None,
             )
             .await;
@@ -3835,6 +4369,7 @@ impl KiteServerCarrier {
                 shape_adv,
                 false,
                 wire_counters,
+                None,
             )
             .await;
         });
@@ -3904,6 +4439,38 @@ impl KiteServerCarrier {
             err_code,
         });
         self.writer_notify.notify_one();
+    }
+
+    /// Reset all currently active UDP streams on this carrier without disturbing TCP streams
+    /// (V1.6 P2: immediate enforcement when node/user UDP permission is revoked via `PUT /configs`).
+    pub fn reset_udp_streams(&self, err_code: ErrCode) -> usize {
+        let udp_ids: Vec<u32> = {
+            let mut st = self.shared.lock().unwrap();
+            let ids: Vec<u32> = st.udp_sids.iter().copied().collect();
+            for &sid in &ids {
+                st.remove_active_stream_accounted(sid);
+                if let Some(tx) = st.stream_sinks.remove(&sid) {
+                    let _ = tx.send(StreamEvent::Rst(err_code));
+                }
+                if let Some(sb) = st.stream_send_bufs.remove(&sid) {
+                    sb.lock()
+                        .unwrap()
+                        .close_with_error(io::ErrorKind::PermissionDenied);
+                }
+            }
+            ids
+        };
+        let count = udp_ids.len();
+        for sid in udp_ids {
+            let _ = self.cmd_tx.send(WriterCmd::SendRst {
+                stream_id: sid,
+                err_code,
+            });
+        }
+        if count > 0 {
+            self.writer_notify.notify_one();
+        }
+        count
     }
 
     /// Override per-carrier concurrent active stream cap (P0-B, default 128).
@@ -4249,12 +4816,12 @@ impl AsyncWrite for KiteStream {
             return Poll::Ready(Ok(0));
         }
 
-        let high_wm = self.shared.lock().unwrap().global_budget.is_high_watermark();
-        let max_buf = if high_wm {
-            MAX_STREAM_SEND_BUF_HIGH_WM
-        } else {
-            MAX_STREAM_SEND_BUF
-        };
+        let max_buf = self
+            .shared
+            .lock()
+            .unwrap()
+            .global_budget
+            .effective_stream_send_buf_cap(MAX_STREAM_SEND_BUF, MAX_STREAM_SEND_BUF_HIGH_WM);
         let mut sb = self.send_buf.lock().unwrap();
         if let Some(kind) = sb.closed_err {
             return Poll::Ready(Err(io::Error::new(kind, "kite stream closed")));
@@ -4272,9 +4839,7 @@ impl AsyncWrite for KiteStream {
 
         let space = max_buf - sb.buffered_bytes;
         let n = buf.len().min(space);
-        sb.chunks.push_back(Bytes::copy_from_slice(&buf[..n]));
-        sb.buffered_bytes += n;
-        sb.written_total += n as u64;
+        sb.push_tcp_preframed(&buf[..n]);
         let need_enqueue = !sb.ready_queued;
         if need_enqueue {
             sb.ready_queued = true;
@@ -4303,7 +4868,14 @@ impl AsyncWrite for KiteStream {
                 "kite carrier closed",
             )));
         }
+        let had_waker = sb.flush_waker.is_some();
         sb.set_flush_waker(cx.waker().clone());
+        drop(sb);
+        // V1.6 P0-1: Wake carrier writer immediately when an explicit flush waiter arms so
+        // partial frames held in State B flush without waiting the 10 ms coalesce timer!
+        if !had_waker {
+            self.writer_notify.notify_one();
+        }
         Poll::Pending
     }
 
@@ -4450,7 +5022,8 @@ impl KiteUdpStream {
             }
             let uq = sb.udp_queue.get_or_insert_with(UdpBoundedQueue::new);
             let d = uq.push_record(encoded, now);
-            sb.buffered_bytes = uq.total_bytes();
+            let new_bytes = uq.total_bytes();
+            sb.set_udp_buffered(new_bytes);
             let ne = !sb.ready_queued;
             if ne {
                 sb.ready_queued = true;
@@ -4628,6 +5201,7 @@ async fn run_carrier_reader(
                                 let send_buf = Arc::new(Mutex::new(StreamSendBuffer::new_with_kind(
                                     kind,
                                     Arc::clone(&st.active_flush_waiters),
+                                    Arc::clone(&st.global_budget),
                                 )));
                                 st.stream_sinks.insert(sid, ev_tx);
                                 st.stream_send_bufs.insert(sid, Arc::clone(&send_buf));
@@ -4794,13 +5368,27 @@ async fn run_carrier_reader(
                         }
                     }
                     ValidationAction::SilentDrop
-                    | ValidationAction::StreamData { .. }
-                    | ValidationAction::StreamFin { .. } => {
+                    | ValidationAction::StreamData { .. } => {
                         if let Some(sid) = dropped_sink_rst {
                             let _ = cmd_tx.send(WriterCmd::SendRst {
                                 stream_id: sid,
                                 err_code: ErrCode::Refused,
                             });
+                            writer_notify.notify_one();
+                        }
+                    }
+                    ValidationAction::StreamFin {
+                        became_inactive, ..
+                    } => {
+                        if let Some(sid) = dropped_sink_rst {
+                            let _ = cmd_tx.send(WriterCmd::SendRst {
+                                stream_id: sid,
+                                err_code: ErrCode::Refused,
+                            });
+                            writer_notify.notify_one();
+                        } else if became_inactive {
+                            // V1.6 P1-3: Wake writer when the last active stream finishes via peer FIN
+                            // so a soft-retired or draining carrier emits H2 END_STREAM promptly!
                             writer_notify.notify_one();
                         }
                     }
@@ -4903,6 +5491,7 @@ async fn run_carrier_writer(
     shape_adv: ShapeAdvConfig,
     conn_lifetime_enabled: bool,
     wire_counters: Option<Arc<CarrierWireCounters>>,
+    mut post_auth_coalesce: Option<PostAuthCoalesceHandle>,
 ) {
     let mut scheduler = TrafficScheduler::new(manifest.clone(), shaping_enabled);
     let mut pending_opens: PendingAdmissionQueue<PendingOpenEntry> =
@@ -4919,7 +5508,7 @@ async fn run_carrier_writer(
     // P1-3: Control frames (e.g. rapid local RST) whose stream's OPEN is still queued in `data_queue`.
     let mut deferred_after_open: HashMap<u32, Vec<QueuedControlFrame>> = HashMap::new();
     let mut queued_open_sids: HashSet<u32> = HashSet::new();
-    let mut data_queue: VecDeque<RawFrame> = VecDeque::new();
+    let mut data_queue: VecDeque<OutboundFrame> = VecDeque::new();
     let mut data_queue_bytes: usize = 0;
     // v1.2 P0 #4: Dedicated high-priority UDP data lane sent BEFORE TCP State A/B/C!
     let mut udp_data_queue: VecDeque<RawFrame> = VecDeque::new();
@@ -4929,11 +5518,12 @@ async fn run_carrier_writer(
     // P1-b: Remaining tail bytes of an already-started non-State-B write (contiguous on H2).
     let mut in_flight: Option<InFlightWrite> = None;
     let mut reserved_target: usize = 0;
-    // v1.3 #7: Single reusable slab buffer for frame batch encoding (cuts heap allocs & copies!).
+    // v1.3 #7: Single reusable slab buffer for non-preframed batch encoding.
     let mut encode_buf = BytesMut::with_capacity(64 * 1024);
     let mut burst_meta: Vec<(FrameType, u32, usize)> = Vec::with_capacity(BULK_BURST_FRAMES * 2);
     // v1.3 #9: Tracks whether this carrier is already warm (single OPEN on tier>=2 skips State A wait).
     let mut has_sent_any_frame = false;
+    let mut post_auth_seeded = false;
 
     let mut state_a_rt: Option<StateARuntime> = None;
     let mut state_b_flush_deadline: Option<Instant> = None;
@@ -4980,7 +5570,21 @@ async fn run_carrier_writer(
         }
 
         let now = Instant::now();
-        let (high_wm, next_credit_dl, _any_flush_waiter, next_udp_stall_dl, is_soft_retired) = {
+        // V1.6 P1-9: For 0x03 client carriers with post-auth coalescing armed, if no initial
+        // STREAM_CREDIT is already queued (e.g. prewarm carrier), enqueue one small randomized
+        // CHAFF_NOISE frame (24..=240 B) so `SETTINGS ACK + WINDOW_UPDATE + SETTINGS + H2 DATA`
+        // flush as ONE variable-length TLS record instead of fixed 26 B / 45 B records!
+        if !post_auth_seeded {
+            post_auth_seeded = true;
+            if post_auth_coalesce.is_some() && control_queue.is_empty() {
+                let chaff_len = rng.gen_range(24..=240);
+                control_queue.push_back(QueuedControlFrame {
+                    stream_id: 0,
+                    frame: make_chaff_frame(chaff_len),
+                });
+            }
+        }
+        let (high_wm, next_credit_dl, any_flush_waiter, next_udp_stall_dl, is_soft_retired) = {
             let mut st = shared.lock().unwrap();
             let hw = st.global_budget.is_high_watermark();
             // v1.1 P1-3 + v1.2 R-1: Event-driven credit fallback with exponential backoff (0 spin!)
@@ -5092,7 +5696,7 @@ async fn run_carrier_writer(
                                 now,
                             );
                             if !high_wm {
-                                if let Some(last) = data_queue.back_mut() {
+                                if let Some(OutboundFrame::Raw(last)) = data_queue.back_mut() {
                                     let room = STATE_B_H2_DATA_PAYLOAD.saturating_sub(last.encoded_len());
                                     let max_pad = room.min(255) as u16;
                                     if max_pad > 0 && last.pad_len == 0 && (last.flags & FLAG_EXT_PAD) == 0 {
@@ -5333,12 +5937,13 @@ async fn run_carrier_writer(
             }
         }
 
-        // 5. Check CARRIER_DRAIN expiry & bilateral END_STREAM completion (P1-9)
-        let (drain_deadline, active_empty) = {
+        // 5. Check CARRIER_DRAIN expiry & bilateral END_STREAM completion (P1-9, V1.6 P1-3)
+        let (drain_deadline, active_empty, pending_reservations) = {
             let st = shared.lock().unwrap();
             (
                 st.validator.drain_deadline,
                 st.validator.active_streams.is_empty(),
+                st.pending_stream_reservations,
             )
         };
         if let Some(dl) = drain_deadline {
@@ -5420,14 +6025,13 @@ async fn run_carrier_writer(
                 in_flight = Some(fl);
             }
         } else if !control_queue.is_empty() {
-            // v1.5 P0-2: Synchronously pre-reserve `front_len + pad_headroom` BEFORE writing so
-            // control frames never emit with starved 0 padding when peer window is ample, while
-            // still preempting immediately whenever peer window is tight (`avail > 0`, P1-b)!
+            // V1.6 P1-9: Pre-reserve `front_len + 255` headroom so control frames NEVER emit at
+            // fixed bare lengths (kills 42 B / 45 B D-2 clusters while still preempting immediately!).
             let front_len = control_queue
                 .front()
                 .map(|c| c.frame.encoded_len())
                 .unwrap_or(1);
-            let ctrl_pad_headroom = if high_wm { 0 } else { 128 };
+            let ctrl_pad_headroom = if high_wm { 0 } else { 255 };
             let desired = front_len
                 .saturating_add(ctrl_pad_headroom)
                 .min(STATE_B_H2_DATA_PAYLOAD);
@@ -5457,9 +6061,14 @@ async fn run_carrier_writer(
                 }
                 if !high_wm && total_len < budget {
                     if let Some(last) = batch.last_mut() {
-                        let max_extra = (budget - total_len).min(128);
+                        let max_extra = (budget - total_len).min(255);
                         if max_extra > 0 && last.pad_len == 0 && (last.flags & FLAG_EXT_PAD) == 0 {
-                            let pad = rng.gen_range(0..=max_extra as u16);
+                            let min_pad = if post_auth_coalesce.is_some() {
+                                24.min(max_extra)
+                            } else {
+                                1.min(max_extra)
+                            };
+                            let pad = rng.gen_range(min_pad as u16..=max_extra as u16);
                             last.pad_len = pad;
                             total_len += pad as usize;
                         }
@@ -5487,6 +6096,9 @@ async fn run_carrier_writer(
                 if send_stream.send_data(piece, false).is_err() {
                     shared.lock().unwrap().close_all_streams();
                     return;
+                }
+                if let Some(h) = post_auth_coalesce.take() {
+                    h.release();
                 }
                 has_sent_any_frame = true;
                 reserved_target = 0;
@@ -5661,13 +6273,13 @@ async fn run_carrier_writer(
                     want_capacity = Some(STATE_B_H2_DATA_PAYLOAD);
                 }
             } else if scheduler.is_state_b() && !data_queue.is_empty() {
-                // v1.5 P1-5: Tail frame padding ONLY when stream has FIN queued OR upstream waited >= 10 ms!
-                // Never break State B full-frame coalescing on brief 2 ms mid-bulk pauses!
-                let has_fin_in_queue = data_queue.iter().any(|f| f.frame_type == FrameType::StreamFin);
+                // v1.5 P1-5 + V1.6 P0-1: Tail frame flushes on FIN, explicit flush waiter, or >= 10 ms wait!
+                let has_fin_in_queue = data_queue.iter().any(|f| f.frame_type() == FrameType::StreamFin);
                 let ready_to_pack = data_queue_bytes >= STATE_B_H2_DATA_PAYLOAD
                     || high_wm
                     || drain_deadline.is_some()
                     || has_fin_in_queue
+                    || any_flush_waiter
                     || state_b_flush_deadline.is_some_and(|dl| now >= dl);
 
                 if !ready_to_pack {
@@ -5680,8 +6292,9 @@ async fn run_carrier_writer(
                     state_b_flush_deadline = None;
                     let is_v1_4_tail = use_continuous_v1_4 && data_queue_bytes < STATE_B_H2_DATA_PAYLOAD;
                     if is_v1_4_tail {
-                        // Kite v1.5 P1-5: Tail padding applied ONLY on FIN or >=10ms upstream wait (<= 255 B).
-                        let allow_tail_pad = !high_wm && (has_fin_in_queue || state_b_tail_wait_elapsed);
+                        // Kite v1.5 P1-5 + V1.6 P0-1: Tail padding on FIN, explicit flush, or >=10ms wait (<= 255 B).
+                        let allow_tail_pad = !high_wm
+                            && (has_fin_in_queue || any_flush_waiter || state_b_tail_wait_elapsed);
                         let target_len = if allow_tail_pad {
                             shape_adv.tail_frame_len(&mut rng, data_queue_bytes)
                         } else {
@@ -5698,7 +6311,7 @@ async fn run_carrier_writer(
                                 if !batch.is_empty() && total_len + flen > budget {
                                     break;
                                 }
-                                let frame = data_queue.pop_front().unwrap();
+                                let frame = data_queue.pop_front().unwrap().into_raw();
                                 data_queue_bytes = data_queue_bytes.saturating_sub(flen);
                                 let data_len = if frame.frame_type == FrameType::StreamData {
                                     frame.payload.len()
@@ -5742,6 +6355,9 @@ async fn run_carrier_writer(
                                 shared.lock().unwrap().close_all_streams();
                                 return;
                             }
+                            if let Some(h) = post_auth_coalesce.take() {
+                                h.release();
+                            }
                             has_sent_any_frame = true;
                             reserved_target = 0;
                             on_frames_emitted(
@@ -5760,7 +6376,6 @@ async fn run_carrier_writer(
                         }
                     } else {
                         // Pre-reserve batch H2 capacity (up to 16 full 16,375 B frames = ~256 KiB)
-                        // so `h2` actually grants multi-frame capacity instead of capping bursts at 1 frame!
                         let desired_cap = data_queue_bytes
                             .max(STATE_B_H2_DATA_PAYLOAD)
                             .min(BULK_BURST_FRAMES * STATE_B_H2_DATA_PAYLOAD);
@@ -5781,7 +6396,7 @@ async fn run_carrier_writer(
                                 let front_single_exact = data_queue
                                     .front()
                                     .is_some_and(|f| f.encoded_len() == STATE_B_H2_DATA_PAYLOAD);
-                                match pack_state_b_chunk_into(
+                                match pack_state_b_chunk_outbound(
                                     &mut data_queue,
                                     high_wm,
                                     &mut encode_buf,
@@ -5799,6 +6414,9 @@ async fn run_carrier_writer(
                                         if send_stream.send_data(chunk_16375, false).is_err() {
                                             shared.lock().unwrap().close_all_streams();
                                             return;
+                                        }
+                                        if let Some(h) = post_auth_coalesce.take() {
+                                            h.release();
                                         }
                                         has_sent_any_frame = true;
                                         reserved_target = 0;
@@ -5855,39 +6473,40 @@ async fn run_carrier_writer(
                         if avail == 0 {
                             break;
                         }
-                        // Zero-alloc fast path when front frame is an exact 16,375 B bulk frame!
-                        if avail >= STATE_B_H2_DATA_PAYLOAD
-                            && data_queue
-                                .front()
-                                .is_some_and(|f| f.encoded_len() == STATE_B_H2_DATA_PAYLOAD)
-                        {
-                            let frame = data_queue.pop_front().unwrap();
-                            data_queue_bytes =
-                                data_queue_bytes.saturating_sub(STATE_B_H2_DATA_PAYLOAD);
-                            if let Some(ref wc) = wire_counters {
-                                wc.record_frames(std::slice::from_ref(&frame));
+                        // TRUE zero-copy fast path (V1.6 P1-8): pre-framed STREAM_DATA slab (exact 16,375 B
+                        // OR sole queued frame fitting in `avail`) goes straight to `h2` with 0 memcpy & 0 alloc!
+                        let can_zero_copy = match data_queue.front() {
+                            Some(OutboundFrame::PreEncodedData { wire, .. }) => {
+                                avail >= wire.len()
+                                    && (wire.len() == STATE_B_H2_DATA_PAYLOAD || data_queue.len() == 1)
                             }
-                            encode_buf.clear();
-                            encode_buf.reserve(STATE_B_H2_DATA_PAYLOAD);
-                            if frame.encode(&mut encode_buf).is_err() {
-                                shared.lock().unwrap().close_all_streams();
-                                return;
+                            _ => false,
+                        };
+                        if can_zero_copy {
+                            if let Some(OutboundFrame::PreEncodedData {
+                                stream_id,
+                                payload_len,
+                                wire,
+                                ..
+                            }) = data_queue.pop_front()
+                            {
+                                data_queue_bytes = data_queue_bytes.saturating_sub(wire.len());
+                                if let Some(ref wc) = wire_counters {
+                                    wc.record_single_data_frame(payload_len, 0);
+                                }
+                                if send_stream.send_data(wire, false).is_err() {
+                                    shared.lock().unwrap().close_all_streams();
+                                    return;
+                                }
+                                if let Some(h) = post_auth_coalesce.take() {
+                                    h.release();
+                                }
+                                burst_meta.push((FrameType::StreamData, stream_id, payload_len));
+                                has_sent_any_frame = true;
+                                reserved_target = 0;
+                                burst_sent += 1;
+                                continue;
                             }
-                            let piece = encode_buf.split().freeze();
-                            if send_stream.send_data(piece, false).is_err() {
-                                shared.lock().unwrap().close_all_streams();
-                                return;
-                            }
-                            let data_len = if frame.frame_type == FrameType::StreamData {
-                                frame.payload.len()
-                            } else {
-                                0
-                            };
-                            burst_meta.push((frame.frame_type, frame.stream_id, data_len));
-                            has_sent_any_frame = true;
-                            reserved_target = 0;
-                            burst_sent += 1;
-                            continue;
                         }
 
                         // General coalescing path for smaller/mixed State C frames
@@ -5900,7 +6519,7 @@ async fn run_carrier_writer(
                             if !batch.is_empty() && total_len + flen > budget {
                                 break;
                             }
-                            let frame = data_queue.pop_front().unwrap();
+                            let frame = data_queue.pop_front().unwrap().into_raw();
                             data_queue_bytes = data_queue_bytes.saturating_sub(flen);
                             let data_len = if frame.frame_type == FrameType::StreamData {
                                 frame.payload.len()
@@ -5936,6 +6555,9 @@ async fn run_carrier_writer(
                         if send_stream.send_data(piece, false).is_err() {
                             shared.lock().unwrap().close_all_streams();
                             return;
+                        }
+                        if let Some(h) = post_auth_coalesce.take() {
+                            h.release();
                         }
                         has_sent_any_frame = true;
                         reserved_target = 0;
@@ -5973,9 +6595,12 @@ async fn run_carrier_writer(
             }
         }
 
-        // 7. If draining OR soft-retired & all active streams cleared & queues empty -> send H2 END_STREAM and exit (P1-9, P1-1)!
+        // 7. If draining OR soft-retired & all active/reserved/pending streams cleared & queues empty
+        //    -> send H2 END_STREAM and exit (P1-9, P1-1, V1.6 P1-3)!
         if (drain_deadline.is_some() || soft_retired_now)
             && active_empty
+            && pending_reservations == 0
+            && pending_opens.is_empty()
             && in_flight.is_none()
             && control_queue.is_empty()
             && udp_data_queue.is_empty()
@@ -6316,7 +6941,7 @@ fn pull_stream_send_buffers(
     check_udp_stalls: bool,
     hold_partial_tcp_for_full_frame: bool,
     held_partial_tcp: &mut bool,
-    data_queue: &mut VecDeque<RawFrame>,
+    data_queue: &mut VecDeque<OutboundFrame>,
     data_queue_bytes: &mut usize,
     udp_data_queue: &mut VecDeque<RawFrame>,
     udp_data_queue_bytes: &mut usize,
@@ -6338,11 +6963,9 @@ fn pull_stream_send_buffers(
         } else {
             MAX_CARRIER_DATA_QUEUE_BYTES
         };
-        let max_stream_buf = if high_wm {
-            MAX_STREAM_SEND_BUF_HIGH_WM
-        } else {
-            MAX_STREAM_SEND_BUF
-        };
+        let max_stream_buf = st
+            .global_budget
+            .effective_stream_send_buf_cap(MAX_STREAM_SEND_BUF, MAX_STREAM_SEND_BUF_HIGH_WM);
 
         // Only inspect UDP stall timers when a UDP stall deadline is actually due (O(0) on TCP-only carriers!)
         if check_udp_stalls && !st.udp_sids.is_empty() {
@@ -6392,13 +7015,15 @@ fn pull_stream_send_buffers(
                 continue;
             }
 
-            // v1.5 P1-5: In State B bulk shaping, hold partial TCP chunks (< 16,363 B) in `sb.chunks`
-            // until they coalesce into a full 16,363 B frame (0 B CHAFF!), FIN arrives, or 10 ms elapses!
+            // v1.5 P1-5 + V1.6 P0-1: In State B bulk shaping, hold partial TCP chunks (< 16,363 B)
+            // until they coalesce to exact 16,363 B, FIN arrives, an explicit `poll_flush` waiter
+            // is armed (`sb.flush_waker.is_some()`), or 10 ms elapses!
             if !is_udp
                 && hold_partial_tcp_for_full_frame
                 && !sb.chunks.is_empty()
                 && sb.buffered_bytes < MAX_STREAM_DATA_CHUNK
                 && !sb.fin_requested
+                && sb.flush_waker.is_none()
                 && active.send_credit.send_credit as usize >= MAX_STREAM_DATA_CHUNK
             {
                 *held_partial_tcp = true;
@@ -6420,7 +7045,8 @@ fn pull_stream_send_buffers(
                     let avail = active.send_credit.send_credit as usize;
                     if avail > 0 {
                         if let Some(piece) = uq.take_bytes(avail.min(MAX_STREAM_DATA_CHUNK), now) {
-                            sb.buffered_bytes = uq.total_bytes();
+                            let new_total = uq.total_bytes();
+                            sb.set_udp_buffered(new_total);
                             if active.send_credit.try_consume(piece.len() as u32) {
                                 match active.take_send_seq() {
                                     Ok(seq) => {
@@ -6443,51 +7069,108 @@ fn pull_stream_send_buffers(
                 let avail = active.send_credit.send_credit as usize;
                 let limit = avail.min(MAX_STREAM_DATA_CHUNK);
                 if limit > 0 {
-                    let first = sb.chunks.pop_front().unwrap();
-                    let piece = if first.len() >= limit || sb.chunks.is_empty() {
-                        let mut first = first;
-                        let take = first.len().min(limit);
-                        let p = first.split_to(take);
-                        if !first.is_empty() {
-                            sb.chunks.push_front(first);
+                    let mut first = sb.chunks.pop_front().unwrap();
+                    let first_plen = first.len().saturating_sub(BASE_HEADER_LEN);
+                    if first_plen == 0 {
+                        // Defensive: drop empty slab
+                    } else if first_plen <= limit && (first_plen == MAX_STREAM_DATA_CHUNK || sb.chunks.is_empty()) {
+                        // V1.6 P1-8 TRUE ZERO-COPY FAST PATH: stamp 12-byte header in-place & freeze!
+                        sb.sub_buffered(first_plen);
+                        woke_writer = true;
+                        if active.send_credit.try_consume(first_plen as u32) {
+                            match active.take_send_seq() {
+                                Ok(seq) => {
+                                    stamp_stream_data_header(
+                                        &mut first[..BASE_HEADER_LEN],
+                                        sid,
+                                        seq,
+                                        first_plen as u16,
+                                    );
+                                    let wire = first.freeze();
+                                    *data_queue_bytes += wire.len();
+                                    data_queue.push_back(OutboundFrame::PreEncodedData {
+                                        stream_id: sid,
+                                        stream_seq: seq,
+                                        payload_len: first_plen,
+                                        wire,
+                                    });
+                                }
+                                Err(ErrCode::SeqExhausted) => {
+                                    exhausted = true;
+                                    sb.ready_queued = false;
+                                    seq_exhausted_sids.push(sid);
+                                }
+                                Err(_) => {}
+                            }
                         }
-                        p
                     } else {
-                        let mut merged = BytesMut::with_capacity(sb.buffered_bytes.min(limit));
-                        merged.extend_from_slice(&first);
-                        while merged.len() < limit {
-                            let Some(mut next_c) = sb.chunks.pop_front() else {
+                        // Partial credit or merging two partial slabs into one pre-framed slab
+                        let mut merged = BytesMut::with_capacity(
+                            BASE_HEADER_LEN + sb.buffered_bytes.min(limit),
+                        );
+                        merged.extend_from_slice(&[0u8; BASE_HEADER_LEN]);
+                        let take0 = first_plen.min(limit);
+                        merged.extend_from_slice(&first[BASE_HEADER_LEN..BASE_HEADER_LEN + take0]);
+                        if take0 < first_plen {
+                            let mut rem = BytesMut::with_capacity(
+                                BASE_HEADER_LEN + (first_plen - take0),
+                            );
+                            rem.extend_from_slice(&[0u8; BASE_HEADER_LEN]);
+                            rem.extend_from_slice(&first[BASE_HEADER_LEN + take0..]);
+                            sb.chunks.push_front(rem);
+                        }
+                        while merged.len() - BASE_HEADER_LEN < limit {
+                            let Some(next_c) = sb.chunks.pop_front() else {
                                 break;
                             };
-                            let room = limit - merged.len();
-                            if next_c.len() <= room {
-                                merged.extend_from_slice(&next_c);
+                            let nplen = next_c.len().saturating_sub(BASE_HEADER_LEN);
+                            if nplen == 0 {
+                                continue;
+                            }
+                            let room = limit - (merged.len() - BASE_HEADER_LEN);
+                            if nplen <= room {
+                                merged.extend_from_slice(&next_c[BASE_HEADER_LEN..]);
                             } else {
-                                let part = next_c.split_to(room);
-                                merged.extend_from_slice(&part);
-                                sb.chunks.push_front(next_c);
+                                merged.extend_from_slice(
+                                    &next_c[BASE_HEADER_LEN..BASE_HEADER_LEN + room],
+                                );
+                                let mut rem = BytesMut::with_capacity(
+                                    BASE_HEADER_LEN + (nplen - room),
+                                );
+                                rem.extend_from_slice(&[0u8; BASE_HEADER_LEN]);
+                                rem.extend_from_slice(&next_c[BASE_HEADER_LEN + room..]);
+                                sb.chunks.push_front(rem);
                                 break;
                             }
                         }
-                        merged.freeze()
-                    };
-
-                    sb.buffered_bytes = sb.buffered_bytes.saturating_sub(piece.len());
-                    woke_writer = true;
-
-                    if active.send_credit.try_consume(piece.len() as u32) {
-                        match active.take_send_seq() {
-                            Ok(seq) => {
-                                let frame = make_stream_data_frame(sid, seq, piece, 0);
-                                *data_queue_bytes += frame.encoded_len();
-                                data_queue.push_back(frame);
+                        let plen = merged.len() - BASE_HEADER_LEN;
+                        sb.sub_buffered(plen);
+                        woke_writer = true;
+                        if active.send_credit.try_consume(plen as u32) {
+                            match active.take_send_seq() {
+                                Ok(seq) => {
+                                    stamp_stream_data_header(
+                                        &mut merged[..BASE_HEADER_LEN],
+                                        sid,
+                                        seq,
+                                        plen as u16,
+                                    );
+                                    let wire = merged.freeze();
+                                    *data_queue_bytes += wire.len();
+                                    data_queue.push_back(OutboundFrame::PreEncodedData {
+                                        stream_id: sid,
+                                        stream_seq: seq,
+                                        payload_len: plen,
+                                        wire,
+                                    });
+                                }
+                                Err(ErrCode::SeqExhausted) => {
+                                    exhausted = true;
+                                    sb.ready_queued = false;
+                                    seq_exhausted_sids.push(sid);
+                                }
+                                Err(_) => {}
                             }
-                            Err(ErrCode::SeqExhausted) => {
-                                exhausted = true;
-                                sb.ready_queued = false;
-                                seq_exhausted_sids.push(sid);
-                            }
-                            Err(_) => {}
                         }
                     }
                 }
@@ -6510,7 +7193,7 @@ fn pull_stream_send_buffers(
                             udp_data_queue.push_back(frame);
                         } else {
                             *data_queue_bytes += frame.encoded_len();
-                            data_queue.push_back(frame);
+                            data_queue.push_back(OutboundFrame::Raw(frame));
                         }
                     }
                     Err(ErrCode::SeqExhausted) => {
@@ -6615,7 +7298,7 @@ fn pull_stream_frames_bounded(
     control_queue: &mut VecDeque<QueuedControlFrame>,
     deferred_after_open: &mut HashMap<u32, Vec<QueuedControlFrame>>,
     queued_open_sids: &HashSet<u32>,
-    data_queue: &mut VecDeque<RawFrame>,
+    data_queue: &mut VecDeque<OutboundFrame>,
     data_queue_bytes: &mut usize,
     state_a_emit_queue: &mut VecDeque<RawFrame>,
     progress: &mut WriteProgressTracker,
@@ -6631,6 +7314,9 @@ fn pull_stream_frames_bounded(
     let mut seq_exhausted_sids = Vec::new();
     {
         let mut st = shared.lock().unwrap();
+        let max_stream_buf = st
+            .global_budget
+            .effective_stream_send_buf_cap(MAX_STREAM_SEND_BUF, MAX_STREAM_SEND_BUF_HIGH_WM);
         let mut sids: Vec<u32> = st.stream_send_bufs.keys().copied().collect();
         if sids.is_empty() {
             return out;
@@ -6669,16 +7355,25 @@ fn pull_stream_frames_bounded(
                 if rem > BASE_HEADER_LEN {
                     let avail = active.send_credit.send_credit as usize;
                     let max_payload = (rem - BASE_HEADER_LEN).min(MAX_STREAM_DATA_CHUNK);
-                    if let Some(mut chunk) = sb.chunks.pop_front() {
-                        if avail == 0 || max_payload == 0 {
-                            sb.chunks.push_front(chunk);
-                        } else {
-                            let take = chunk.len().min(avail).min(max_payload);
-                            let piece = chunk.split_to(take);
-                            if !chunk.is_empty() {
-                                sb.chunks.push_front(chunk);
+                    if let Some(slab) = sb.chunks.pop_front() {
+                        let plen = slab.len().saturating_sub(BASE_HEADER_LEN);
+                        if avail == 0 || max_payload == 0 || plen == 0 {
+                            if plen > 0 {
+                                sb.chunks.push_front(slab);
                             }
-                            sb.buffered_bytes = sb.buffered_bytes.saturating_sub(piece.len());
+                        } else {
+                            let take = plen.min(avail).min(max_payload);
+                            let piece = if take == plen {
+                                slab.freeze().slice(BASE_HEADER_LEN..)
+                            } else {
+                                let p = Bytes::copy_from_slice(&slab[BASE_HEADER_LEN..BASE_HEADER_LEN + take]);
+                                let mut leftover = BytesMut::with_capacity(BASE_HEADER_LEN + (plen - take));
+                                leftover.extend_from_slice(&[0u8; BASE_HEADER_LEN]);
+                                leftover.extend_from_slice(&slab[BASE_HEADER_LEN + take..]);
+                                sb.chunks.push_front(leftover);
+                                p
+                            };
+                            sb.sub_buffered(piece.len());
                             woke_writer = true;
 
                             if active.send_credit.try_consume(piece.len() as u32) {
@@ -6727,7 +7422,7 @@ fn pull_stream_frames_bounded(
                     }
                 }
 
-                if woke_writer && sb.buffered_bytes < MAX_STREAM_SEND_BUF {
+                if woke_writer && sb.buffered_bytes < max_stream_buf {
                     if let Some(w) = sb.write_waker.take() {
                         w.wake();
                     }
@@ -6777,11 +7472,12 @@ fn pull_stream_frames_bounded(
 /// Irrevocably claim `StreamID` right before encoding an already-validated `STREAM_OPEN` (P1-4, P2-14, F1).
 /// On `0x03` TCP streams, immediately queues first-round S->C `STREAM_CREDIT` (16 MiB) right behind
 /// `STREAM_OPEN` via `deferred_after_open` so bulk downloads eliminate the 256 KiB slow-start RTT!
-fn admit_client_open(
+fn admit_client_open_impl<Q>(
     entry: PendingOpenEntry,
     shared: &Arc<Mutex<SharedCarrierState>>,
-    target_queue: &mut VecDeque<RawFrame>,
+    target_queue: &mut VecDeque<Q>,
     target_queue_bytes: &mut usize,
+    wrap: impl FnOnce(RawFrame) -> Q,
     queued_open_sids: &mut HashSet<u32>,
     deferred_after_open: &mut HashMap<u32, Vec<QueuedControlFrame>>,
     now: Instant,
@@ -6825,6 +7521,7 @@ fn admit_client_open(
                 let send_buf = Arc::new(Mutex::new(StreamSendBuffer::new_with_kind(
                     kind,
                     Arc::clone(&st.active_flush_waiters),
+                    Arc::clone(&st.global_budget),
                 )));
                 st.stream_sinks.insert(sid, ev_tx);
                 st.stream_send_bufs.insert(sid, Arc::clone(&send_buf));
@@ -6845,7 +7542,7 @@ fn admit_client_open(
         Ok((sid, frame, ev_rx, send_buf, init_credit_delta)) => {
             tracing::debug!(stream_id = sid, is_udp, "kite stream OPEN enqueued");
             *target_queue_bytes += frame.encoded_len();
-            target_queue.push_back(frame);
+            target_queue.push_back(wrap(frame));
             queued_open_sids.insert(sid);
             if let Some(delta) = init_credit_delta {
                 deferred_after_open
@@ -6864,6 +7561,48 @@ fn admit_client_open(
     }
 }
 
+fn admit_client_open(
+    entry: PendingOpenEntry,
+    shared: &Arc<Mutex<SharedCarrierState>>,
+    target_queue: &mut VecDeque<OutboundFrame>,
+    target_queue_bytes: &mut usize,
+    queued_open_sids: &mut HashSet<u32>,
+    deferred_after_open: &mut HashMap<u32, Vec<QueuedControlFrame>>,
+    now: Instant,
+) {
+    admit_client_open_impl(
+        entry,
+        shared,
+        target_queue,
+        target_queue_bytes,
+        OutboundFrame::Raw,
+        queued_open_sids,
+        deferred_after_open,
+        now,
+    );
+}
+
+fn admit_client_open_udp(
+    entry: PendingOpenEntry,
+    shared: &Arc<Mutex<SharedCarrierState>>,
+    target_queue: &mut VecDeque<RawFrame>,
+    target_queue_bytes: &mut usize,
+    queued_open_sids: &mut HashSet<u32>,
+    deferred_after_open: &mut HashMap<u32, Vec<QueuedControlFrame>>,
+    now: Instant,
+) {
+    admit_client_open_impl(
+        entry,
+        shared,
+        target_queue,
+        target_queue_bytes,
+        |f| f,
+        queued_open_sids,
+        deferred_after_open,
+        now,
+    );
+}
+
 /// Enqueue `STREAM_RST` upholding §5.1 invariants #1 (never overtake own `OPEN`) & #3 (purge unsent `DATA`/`FIN`) (P1-3).
 #[allow(clippy::too_many_arguments)]
 fn enqueue_rst_respecting_open(
@@ -6872,7 +7611,7 @@ fn enqueue_rst_respecting_open(
     control_queue: &mut VecDeque<QueuedControlFrame>,
     deferred_after_open: &mut HashMap<u32, Vec<QueuedControlFrame>>,
     queued_open_sids: &HashSet<u32>,
-    data_queue: &mut VecDeque<RawFrame>,
+    data_queue: &mut VecDeque<OutboundFrame>,
     data_queue_bytes: &mut usize,
     udp_data_queue: &mut VecDeque<RawFrame>,
     udp_data_queue_bytes: &mut usize,
@@ -6882,7 +7621,7 @@ fn enqueue_rst_respecting_open(
 ) {
     // Purge all unsent DATA/FIN for this stream (keep OPEN so odd StreamIDs never gap!)
     data_queue.retain(|f| {
-        if f.stream_id == stream_id && f.frame_type != FrameType::StreamOpen {
+        if f.stream_id() == stream_id && f.frame_type() != FrameType::StreamOpen {
             *data_queue_bytes = data_queue_bytes.saturating_sub(f.encoded_len());
             false
         } else {
@@ -6924,7 +7663,7 @@ fn handle_writer_cmd(
     control_queue: &mut VecDeque<QueuedControlFrame>,
     deferred_after_open: &mut HashMap<u32, Vec<QueuedControlFrame>>,
     queued_open_sids: &mut HashSet<u32>,
-    data_queue: &mut VecDeque<RawFrame>,
+    data_queue: &mut VecDeque<OutboundFrame>,
     data_queue_bytes: &mut usize,
     udp_data_queue: &mut VecDeque<RawFrame>,
     udp_data_queue_bytes: &mut usize,
@@ -6947,7 +7686,7 @@ fn handle_writer_cmd(
         } => {
             if is_udp {
                 // v1.2 P0 #4: UDP STREAM_OPEN enters the dedicated high-priority `udp_data_queue`!
-                admit_client_open(
+                admit_client_open_udp(
                     (open, encoded_payload, true, reservation, reply),
                     shared,
                     udp_data_queue,
@@ -7050,7 +7789,7 @@ fn handle_writer_cmd(
         }
         WriterCmd::PurgeStreamOnPeerRst { stream_id } => {
             data_queue.retain(|f| {
-                if f.stream_id == stream_id && f.frame_type != FrameType::StreamOpen {
+                if f.stream_id() == stream_id && f.frame_type() != FrameType::StreamOpen {
                     *data_queue_bytes = data_queue_bytes.saturating_sub(f.encoded_len());
                     false
                 } else {

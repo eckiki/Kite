@@ -166,6 +166,7 @@ async fn test_k5_controller_loopback_auth_and_443_isolation() {
         cert_resolver: None,
         stats,
         preauth_budget: None,
+        shape_adv: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -314,6 +315,7 @@ async fn test_k1_k4_hot_reload_users_key_epoch_and_removed_user_kick() {
         cert_resolver: Some(resolver),
         stats: Arc::clone(&stats),
         preauth_budget: None,
+        shape_adv: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -474,6 +476,7 @@ async fn test_k2_per_user_64mib_download_and_initial_payload_upload_reset() {
         cert_resolver: None,
         stats,
         preauth_budget: None,
+        shape_adv: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -582,6 +585,7 @@ async fn test_k3_k4_connections_registry_and_delete_kick_sends_drain() {
         cert_resolver: None,
         stats,
         preauth_budget: None,
+        shape_adv: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -719,6 +723,7 @@ async fn test_k6_cert_mismatch_reload_retains_old_certificate() {
         cert_resolver: Some(Arc::clone(&resolver)),
         stats,
         preauth_budget: None,
+        shape_adv: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -1134,6 +1139,7 @@ async fn test_p1_12_concurrent_put_secret_rotation_and_authed_revocation() {
         cert_resolver: Some(resolver),
         stats,
         preauth_budget: None,
+        shape_adv: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;
@@ -1451,6 +1457,7 @@ async fn test_p1_d_and_p2_8_revocation_race_and_profile_disable_rollback_guard()
         cert_resolver: Some(resolver),
         stats: Arc::clone(&stats),
         preauth_budget: None,
+        shape_adv: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;

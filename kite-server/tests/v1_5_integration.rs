@@ -678,6 +678,7 @@ async fn v1_5_p1_5_stats_endpoint_and_bulk_shaping_overhead_le_3pct() {
         cert_resolver: None,
         stats: stats_arc,
         preauth_budget: Some(budget_arc),
+        shape_adv: None,
     };
     tokio::spawn(async move {
         let _ = run_controller(ctrl_listener, ctrl_state).await;

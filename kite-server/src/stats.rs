@@ -361,6 +361,39 @@ impl StatsAndRegistry {
         count
     }
 
+    /// Reset all active UDP streams belonging to `user_name` without disturbing TCP streams (V1.6 P2).
+    pub fn reset_udp_for_user(&self, user_name: &str) -> usize {
+        let carriers: Vec<Arc<KiteServerCarrier>> = {
+            let guard = self.connections.lock().unwrap();
+            guard
+                .values()
+                .filter(|r| r.user_name == user_name)
+                .filter_map(|r| r.carrier.upgrade())
+                .collect()
+        };
+        let mut count = 0usize;
+        for c in carriers {
+            count += c.reset_udp_streams(kite_core::frame::ErrCode::Refused);
+        }
+        count
+    }
+
+    /// Reset all active UDP streams across the entire node without disturbing TCP streams (V1.6 P2).
+    pub fn reset_all_udp(&self) -> usize {
+        let carriers: Vec<Arc<KiteServerCarrier>> = {
+            let guard = self.connections.lock().unwrap();
+            guard
+                .values()
+                .filter_map(|r| r.carrier.upgrade())
+                .collect()
+        };
+        let mut count = 0usize;
+        for c in carriers {
+            count += c.reset_udp_streams(kite_core::frame::ErrCode::Refused);
+        }
+        count
+    }
+
     fn unregister(&self, id: &str) {
         self.connections.lock().unwrap().remove(id);
     }

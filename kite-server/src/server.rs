@@ -41,15 +41,15 @@ use kite_core::scheduler::TierManifest;
 use kite_core::shape_adv::ShapeAdvConfig;
 use kite_core::ssrf::{SsrfError, connect_validated};
 use kite_core::transport::{
-    CarrierLowatControl, ConnectionAbortHandle, CountingIo, IncomingKiteStream, IoWakeHandle,
-    KiteServerCarrier, build_h2_server_builder_preauth, configure_tcp_socket,
-    export_tls_binding_server,
+    CarrierLowatControl, CiphertextBatchWriter, ConnectionAbortHandle, CountingIo,
+    IncomingKiteStream, IoWakeHandle, KiteServerCarrier, build_h2_server_builder_preauth,
+    configure_tcp_socket, export_tls_binding_server,
 };
 use kite_core::{
     AUTH_TOKEN_B64_LEN, CONTROL_ZERO_PROGRESS_TIMEOUT_MS, EARLY_ENVELOPE_MAX, EARLY_LEN_MAX,
     EARLY_LEN_MIN, EARLY_MAX_PENDING_GLOBAL_DEFAULT, EARLY_MAX_PENDING_GLOBAL_HARD_MAX,
     EARLY_READ_TIMEOUT_DEFAULT_MS, EARLY_READ_TIMEOUT_HARD_MAX_MS, H2_MAX_HEADER_LIST_SIZE,
-    H2_V1_2_INITIAL_CONN_WINDOW, H2_V1_2_INITIAL_STREAM_WINDOW, PATH_SYNC_CHANNEL,
+    H2_V1_2_INITIAL_CONN_WINDOW, PATH_SYNC_CHANNEL,
     PATH_SYNC_SESSION, PREAUTH_BUDGET_BYTES_DEFAULT, PREAUTH_BUDGET_BYTES_HARD_MAX, PREAUTH_MAX_CONNS_DEFAULT,
     PREAUTH_MAX_CONNS_HARD_MAX, PROTOCOL_VERSION_V1_2, RAW_TOKEN_LEN, SESSION_TOKEN_B64_LEN,
     extract_auth_cookie_token,
@@ -57,9 +57,9 @@ use kite_core::{
 
 use crate::config::CredentialStore;
 use crate::cover::{
-    CoverConfig, apply_cover_baseline_headers, bad_request_response,
+    CoverConfig, CoverProxyBudget, apply_cover_baseline_headers, bad_request_response,
     handle_cover_request_with_config, log_http_request, serve_h2_cover_response,
-    serve_http1_cover_connection, too_many_requests_response,
+    serve_h2_cover_response_with_prefix, serve_http1_cover_connection, too_many_requests_response,
 };
 use crate::ratelimit::{AntiDosLimiter, MAX_CONN_AUTH_FAILURES};
 use crate::stats::{ConnectionGuard, CountingTcpStream, StatsAndRegistry};
@@ -408,8 +408,10 @@ pub struct KiteServerOptions {
     pub manifest_v1_2: TierManifest,
     /// Same-process Cover backend configuration (BuiltinHtml / StaticDir / ReverseProxy; v1.4 D7).
     pub cover: CoverConfig,
-    /// Advanced shaping parameters exposed from TOML config (v1.5 P1-5).
-    pub shape_adv: ShapeAdvConfig,
+    /// Independent resource budget strictly for Cover `reverse_proxy` (V1.6 P0-3: isolated from 0x03 auth!).
+    pub cover_budget: Arc<CoverProxyBudget>,
+    /// Hot-reloadable advanced shaping parameters exposed from TOML config (v1.5 P1-5, V1.6 P2).
+    pub shape_adv: Arc<ArcSwap<ShapeAdvConfig>>,
     /// `false` = `T7-OFF` (disable Kite auth/channel middleware; all requests go to Cover).
     pub kite_enabled: bool,
     /// `false` = `Ablation-OFF` (auth enabled, traffic shaping disabled).
@@ -445,7 +447,8 @@ impl KiteServerOptions {
             manifest: TierManifest::baseline_v1(),
             manifest_v1_2: TierManifest::v1_4_continuous(),
             cover: CoverConfig::default(),
-            shape_adv: ShapeAdvConfig::default(),
+            cover_budget: CoverProxyBudget::new(),
+            shape_adv: Arc::new(ArcSwap::from_pointee(ShapeAdvConfig::default())),
             kite_enabled: true,
             shaping_enabled: true,
             connect_timeout: Duration::from_millis(kite_core::DEFAULT_CONNECT_TIMEOUT_MS),
@@ -602,8 +605,12 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
         let opts = opts.clone();
         tokio::spawn(async move {
             let _conn_permit = permit;
-            match timeout(opts.tls_handshake_timeout, acceptor.accept(tcp)).await {
+            let (batched_tcp, batch_enable) = CiphertextBatchWriter::new(tcp);
+            match timeout(opts.tls_handshake_timeout, acceptor.accept(batched_tcp)).await {
                 Ok(Ok(tls_stream)) => {
+                    // Enable 128 KiB ciphertext write batching ONLY post-handshake (V1.6 P1-8:
+                    // cuts 16 KiB download write() syscalls by ~4-8x with 0 handshake flush risk!)
+                    batch_enable.enable();
                     // C4 (v1.3 #5) + v1.5 P2-3: Bare TLS connections count against BOTH global
                     // `preauth_max_conns` AND per-source-IP (`IPv4 /32`, `IPv6 /64`) cap IMMEDIATELY!
                     let Some(preauth_slot) = opts
@@ -631,7 +638,7 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
                                 tls_stream,
                                 peer_addr,
                                 opts.cover.clone(),
-                                Arc::clone(&opts.preauth_budget),
+                                Arc::clone(&opts.cover_budget),
                                 opts.h2_handshake_timeout,
                                 opts.h2_idle_timeout,
                             )
@@ -640,6 +647,7 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
                             serve_http1_cover_connection(
                                 tls_stream,
                                 opts.cover.clone(),
+                                Arc::clone(&opts.cover_budget),
                                 opts.h2_handshake_timeout,
                             )
                             .await;
@@ -688,7 +696,7 @@ async fn serve_h2_cover_only<IO>(
     io: IO,
     peer_addr: SocketAddr,
     cover_cfg: CoverConfig,
-    preauth_budget: Arc<PreAuthBudget>,
+    cover_budget: Arc<CoverProxyBudget>,
     handshake_timeout: Duration,
     idle_timeout: Duration,
 ) where
@@ -708,7 +716,7 @@ async fn serve_h2_cover_only<IO>(
         match timeout(idle_timeout, h2_conn.accept()).await {
             Ok(Some(Ok((req, respond)))) => {
                 let cfg = cover_cfg.clone();
-                let budget = Arc::clone(&preauth_budget);
+                let budget = Arc::clone(&cover_budget);
                 tokio::spawn(async move {
                     serve_h2_cover_response(req, respond, &cfg, &budget).await;
                 });
@@ -816,20 +824,13 @@ async fn handle_h2_connection_with_controls<IO>(
     let in_flight_requests = Arc::new(AtomicUsize::new(0));
     let carrier_state_notify = Arc::new(Notify::new());
     let expand_h2_window_pending = Arc::new(AtomicBool::new(false));
-    let mut pending_stream_win_expand = false;
 
     loop {
         if expand_h2_window_pending.swap(false, Ordering::AcqRel) {
-            // v1.5 P0-1 Plan A + opportunistic 16 MiB BDP upgrade:
-            // Initial stream window is already 6 MiB from handshake (0 delay), conn window expands
-            // immediately to 32 MiB, and stream window upgrades to 16 MiB as soon as SETTINGS ACK arrives!
+            // V1.6 P1-1 / P1-9: Initial stream window is already 16 MiB from pre-auth handshake
+            // (memory bounded by 64 KiB conn window), so post-auth only expands the connection
+            // window via WINDOW_UPDATE — zero redundant server SETTINGS, zero client 26 B ACK!
             h2_conn.set_target_window_size(H2_V1_2_INITIAL_CONN_WINDOW);
-            if h2_conn
-                .set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW)
-                .is_err()
-            {
-                pending_stream_win_expand = true;
-            }
         }
         let is_busy = active_carrier.lock().unwrap().is_some()
             || in_flight_requests.load(Ordering::Acquire) > 0;
@@ -874,21 +875,7 @@ async fn handle_h2_connection_with_controls<IO>(
                 // P1-10: Close truly idle non-carrier H2 connection cleanly
                 break;
             }
-            stream_res = poll_fn(|cx| {
-                let res = h2_conn.poll_accept(cx);
-                if pending_stream_win_expand {
-                    if h2_conn
-                        .set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW)
-                        .is_ok()
-                    {
-                        pending_stream_win_expand = false;
-                        if res.is_pending() {
-                            return h2_conn.poll_accept(cx);
-                        }
-                    }
-                }
-                res
-            }) => {
+            stream_res = h2_conn.accept() => {
                 let (req, respond) = match stream_res {
                     Some(Ok(pair)) => pair,
                     Some(Err(e)) => {
@@ -1253,6 +1240,7 @@ async fn handle_http_request(
             .is_some_and(|t| t.len() == SESSION_TOKEN_B64_LEN);
 
     if method == Method::POST && (is_v3_post_candidate || is_v1_post_candidate) {
+        let authority_host = req.uri().authority().map(|a| a.as_str().to_string());
         let presented = presented_post.as_deref();
 
         let (
@@ -1270,8 +1258,7 @@ async fn handle_http_request(
                 .ok()
                 .filter(|v| v.len() == RAW_TOKEN_LEN);
             let Some(raw_92) = decoded_raw else {
-                let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
-                send_simple_response(respond, r, b);
+                serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
                 return;
             };
 
@@ -1292,12 +1279,12 @@ async fn handle_http_request(
                     &tls_binding,
                 );
                 drop(kem_permit);
-                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                    too_many_requests_response(&method, &path_raw, &headers)
+                if record_auth_failure_atomic(&conn_ctx) {
+                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                    send_simple_response(respond, r, b);
                 } else {
-                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                };
-                send_simple_response(respond, r, b);
+                    serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+                }
                 return;
             }
 
@@ -1319,24 +1306,25 @@ async fn handle_http_request(
                 Ok(o) => o,
                 Err(_) => {
                     drop(kem_permit);
-                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                        too_many_requests_response(&method, &path_raw, &headers)
+                    if record_auth_failure_atomic(&conn_ctx) {
+                        let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                        send_simple_response(respond, r, b);
                     } else {
-                        handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                    };
-                    send_simple_response(respond, r, b);
+                        // V1.6 P1-6: Stream full POST body identically to non-__k Cover reverse_proxy!
+                        serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+                    }
                     return;
                 }
             };
 
             let Some(user_rec) = creds.users.get(&opened.user_id) else {
                 drop(kem_permit);
-                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                    too_many_requests_response(&method, &path_raw, &headers)
+                if record_auth_failure_atomic(&conn_ctx) {
+                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                    send_simple_response(respond, r, b);
                 } else {
-                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                };
-                send_simple_response(respond, r, b);
+                    serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+                }
                 return;
             };
             let uname = user_rec.name.clone();
@@ -1379,12 +1367,12 @@ async fn handle_http_request(
                 Err(over) => {
                     drop(budget_ticket);
                     drop(kem_permit);
-                    let (r, b) = if over {
-                        too_many_requests_response(&method, &path_raw, &headers)
+                    if over {
+                        let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                        send_simple_response(respond, r, b);
                     } else {
-                        handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                    };
-                    send_simple_response(respond, r, b);
+                        serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+                    }
                     return;
                 }
             };
@@ -1423,12 +1411,24 @@ async fn handle_http_request(
                         if expected_total.is_none() && early_buf.len() >= 2 {
                             let early_len = u16::from_be_bytes([early_buf[0], early_buf[1]]) as usize;
                             if !(EARLY_LEN_MIN..=EARLY_LEN_MAX).contains(&early_len) {
-                                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                                    too_many_requests_response(&method, &path_raw, &headers)
+                                drop(early_guard);
+                                if record_auth_failure_atomic(&conn_ctx) {
+                                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                                    send_simple_response(respond, r, b);
                                 } else {
-                                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                                };
-                                send_simple_response(respond, r, b);
+                                    serve_h2_cover_response_with_prefix(
+                                        method,
+                                        path_raw,
+                                        authority_host,
+                                        headers,
+                                        early_buf.freeze(),
+                                        recv_stream,
+                                        respond,
+                                        &opts.cover,
+                                        &opts.cover_budget,
+                                    )
+                                    .await;
+                                }
                                 return;
                             }
                             expected_total = Some(2 + early_len);
@@ -1441,12 +1441,24 @@ async fn handle_http_request(
                     }
                     Ok(Some(Err(_))) | Ok(None) | Err(_) => {
                         // Premature EOF, RST, H2 error, or absolute timeout -> Closed, count failure, Cover
-                        let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                            too_many_requests_response(&method, &path_raw, &headers)
+                        drop(early_guard);
+                        if record_auth_failure_atomic(&conn_ctx) {
+                            let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                            send_simple_response(respond, r, b);
                         } else {
-                            handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                        };
-                        send_simple_response(respond, r, b);
+                            serve_h2_cover_response_with_prefix(
+                                method,
+                                path_raw,
+                                authority_host,
+                                headers,
+                                early_buf.freeze(),
+                                recv_stream,
+                                respond,
+                                &opts.cover,
+                                &opts.cover_budget,
+                            )
+                            .await;
+                        }
                         return;
                     }
                 }
@@ -1466,7 +1478,7 @@ async fn handle_http_request(
                     match poll_res {
                         None => break,
                         Some(None) => {
-                            // Standalone empty DATA frame with END_STREAM=1 -> MUST reject 401!
+                            // Standalone empty DATA frame with END_STREAM=1 -> MUST reject!
                             saw_end_stream = true;
                             break;
                         }
@@ -1489,12 +1501,24 @@ async fn handle_http_request(
                 }
             }
             if saw_end_stream {
-                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                    too_many_requests_response(&method, &path_raw, &headers)
+                drop(early_guard);
+                if record_auth_failure_atomic(&conn_ctx) {
+                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                    send_simple_response(respond, r, b);
                 } else {
-                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                };
-                send_simple_response(respond, r, b);
+                    serve_h2_cover_response_with_prefix(
+                        method,
+                        path_raw,
+                        authority_host,
+                        headers,
+                        early_buf.freeze(),
+                        recv_stream,
+                        respond,
+                        &opts.cover,
+                        &opts.cover_budget,
+                    )
+                    .await;
+                }
                 return;
             }
 
@@ -1505,12 +1529,28 @@ async fn handle_http_request(
             let early_pt = match open_early_envelope_v3(&opened, &early_envelope) {
                 Ok(pt) => pt,
                 Err(_) => {
-                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                        too_many_requests_response(&method, &path_raw, &headers)
+                    drop(early_guard);
+                    if record_auth_failure_atomic(&conn_ctx) {
+                        let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                        send_simple_response(respond, r, b);
                     } else {
-                        handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                    };
-                    send_simple_response(respond, r, b);
+                        let mut full_prefix =
+                            BytesMut::with_capacity(early_envelope.len() + prelude_tail.len());
+                        full_prefix.extend_from_slice(&early_envelope);
+                        full_prefix.extend_from_slice(&prelude_tail);
+                        serve_h2_cover_response_with_prefix(
+                            method,
+                            path_raw,
+                            authority_host,
+                            headers,
+                            full_prefix.freeze(),
+                            recv_stream,
+                            respond,
+                            &opts.cover,
+                            &opts.cover_budget,
+                        )
+                        .await;
+                    }
                     return;
                 }
             };
@@ -1518,12 +1558,28 @@ async fn handle_http_request(
                 Ok(f) => f,
                 Err(_) => {
                     drop(early_pt);
-                    let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                        too_many_requests_response(&method, &path_raw, &headers)
+                    drop(early_guard);
+                    if record_auth_failure_atomic(&conn_ctx) {
+                        let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                        send_simple_response(respond, r, b);
                     } else {
-                        handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                    };
-                    send_simple_response(respond, r, b);
+                        let mut full_prefix =
+                            BytesMut::with_capacity(early_envelope.len() + prelude_tail.len());
+                        full_prefix.extend_from_slice(&early_envelope);
+                        full_prefix.extend_from_slice(&prelude_tail);
+                        serve_h2_cover_response_with_prefix(
+                            method,
+                            path_raw,
+                            authority_host,
+                            headers,
+                            full_prefix.freeze(),
+                            recv_stream,
+                            respond,
+                            &opts.cover,
+                            &opts.cover_budget,
+                        )
+                        .await;
+                    }
                     return;
                 }
             };
@@ -1730,7 +1786,7 @@ async fn handle_http_request(
                 prelude_tail,
                 lowat_ctrl,
                 io_wake,
-                opts.shape_adv.clone(),
+                (**opts.shape_adv.load()).clone(),
                 Some(Arc::clone(&opts.stats.wire_counters)),
             );
         let carrier = Arc::new(carrier);
@@ -1833,7 +1889,7 @@ async fn handle_http_request(
     }
 
     // All other routes -> same-process Cover (streaming bidirectional hyper ReverseProxy / StaticDir / BuiltinHtml)
-    serve_h2_cover_response(req, respond, &opts.cover, &opts.preauth_budget).await;
+    serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
 }
 
 /// Dial validated target via §7.4 four-step anti-SSRF and bidirectionally proxy the Kite stream.
