@@ -1,9 +1,9 @@
 [package]
 name = "kite-core"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Kite v1.4 HTTP/2 encrypted transport protocol core (3-RTT EarlyEnvelope + Chrome btls + DPI hardening + TCP/UDP)"
+description = "Kite v1.5 HTTP/2 encrypted transport protocol core (3-RTT EarlyEnvelope + Chrome btls + high-throughput + DPI hardening + TCP/UDP)"
 
 [features]
 default = []
@@ -25,6 +25,7 @@ hmac = "0.12"
 http = "1"
 rand = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 socket2 = "0.6"
 subtle = "2"

@@ -4676,7 +4676,7 @@ dependencies = [
 
 [[package]]
 name = "kite-core"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "base64 0.22.1",
  "brotli-decompressor",
@@ -4693,6 +4693,7 @@ dependencies = [
  "rand 0.8.6",
  "rcgen",
  "rustls",
+ "serde",
  "sha2 0.10.9",
  "socket2",
  "subtle",
@@ -4709,7 +4710,7 @@ dependencies = [
 
 [[package]]
 name = "kite-server"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",

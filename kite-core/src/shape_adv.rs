@@ -15,6 +15,7 @@
 //! - CBR padding is disabled by default (`cbr_enabled = false`).
 
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 
 use crate::STATE_B_H2_DATA_PAYLOAD;
 
@@ -35,8 +36,9 @@ pub const DEFAULT_CHANNEL_PATH_POOL: &[&str] = &[
     "/api/v1/metrics",
 ];
 
-/// Kite v1.4 continuous traffic-shaping & camouflage timing configuration (`rev 3`).
-#[derive(Debug, Clone, PartialEq)]
+/// Kite v1.5 continuous traffic-shaping & camouflage timing configuration (`rev 3`, configurable).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ShapeAdvConfig {
     /// Fixed bulk non-tail H2 DATA payload size (`16_375 B`, matching 16 KiB TLS plaintext).
     pub bulk_full_len: usize,

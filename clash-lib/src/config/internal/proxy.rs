@@ -411,8 +411,10 @@ pub struct OutboundKite {
     pub credential_carrier: Option<String>,
     /// Enable concurrent H2 Cover noise GET streams every 8–20 real streams (default `true`, v1.4 D10).
     pub noise_streams: Option<bool>,
-    /// Enable randomized carrier connection lifetime `CARRIER_DRAIN` (default `true`, v1.4 L2).
+    /// Enable randomized carrier connection lifetime soft-retirement (default `true`, v1.5 P1-1).
     pub conn_lifetime: Option<bool>,
+    /// Optional advanced shaping parameters (`ShapeAdvConfig`, v1.5 P1-5).
+    pub shape: Option<kite_core::shape_adv::ShapeAdvConfig>,
 }
 
 impl std::fmt::Debug for OutboundKite {
@@ -436,6 +438,7 @@ impl std::fmt::Debug for OutboundKite {
             .field("credential_carrier", &self.credential_carrier)
             .field("noise_streams", &self.noise_streams)
             .field("conn_lifetime", &self.conn_lifetime)
+            .field("shape", &self.shape)
             .finish()
     }
 }

@@ -1259,6 +1259,7 @@ async fn test_p0_a_active_carrier_survives_idle_timeout_and_idle_conn_closes() {
     let creds = Arc::new(CredentialStore {
         key_epochs: eps,
         users,
+        node_udp_enabled: true,
     });
 
     // Local TCP echo server
@@ -1534,6 +1535,7 @@ async fn test_f2_stale_cgroup_read_never_evicts_and_cooldown_throttles() {
     let creds = Arc::new(CredentialStore {
         key_epochs: eps,
         users,
+        node_udp_enabled: true,
     });
 
     // Silent TCP sink so streams stay open

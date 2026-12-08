@@ -33,6 +33,7 @@ use kite_core::frame::{BASE_HEADER_LEN, TargetAddr, encode_stream_open_payload, 
 use kite_core::scheduler::{
     TierManifest, baseline_tier_manifest_hash, v1_2_tier_manifest_hash, v1_4_tier_manifest_hash,
 };
+use kite_core::shape_adv::ShapeAdvConfig;
 use kite_core::tls_profile::ClientFingerprint;
 use kite_core::transport::{
     CredentialCarrier, FirstFrameIntent, KiteClientCarrier, KiteClientConfig, KiteConnectOptions,
@@ -462,8 +463,10 @@ pub struct HandlerOptions {
     pub noise_paths: Vec<String>,
     /// Enable concurrent H2 Cover noise GET streams (D10).
     pub noise_streams_enabled: bool,
-    /// Enable randomized carrier connection lifetime `CARRIER_DRAIN` (v1.4 L2).
+    /// Enable randomized carrier connection lifetime soft-retirement (v1.5 P1-1).
     pub conn_lifetime_enabled: bool,
+    /// Advanced shaping parameters exposed from YAML config (v1.5 P1-5).
+    pub shape_adv: ShapeAdvConfig,
     pub root_certs: RootCertStore,
     /// Optional Pure Ed25519 `(primary, backup)` public keys for `PROFILE_PUSH` (`0x9`).
     pub profile_public_keys: Option<([u8; 32], Option<[u8; 32]>)>,
@@ -677,7 +680,9 @@ impl KiteCarrierPool {
     fn purge_dead_slots(guard: &mut HashMap<CarrierPoolKey, Vec<PooledCarrierEntry>>) {
         guard.retain(|_, list| {
             list.retain(|entry| {
-                !entry.carrier.is_closed() && entry.carrier.drain_deadline().is_none()
+                !entry.carrier.is_closed()
+                    && entry.carrier.drain_deadline().is_none()
+                    && !entry.carrier.is_retiring()
             });
             // v1.1 K-4: Reclaim excess zero-stream carriers idle > 60s while retaining 1 warm carrier.
             if list.len() > 1 {
@@ -1080,11 +1085,11 @@ impl KiteCarrierPool {
                 } else {
                     let in_flight_len = in_flight.get(key).map(|v| v.len()).unwrap_or(0);
                     let live_len = self.live_carrier_count(key);
-                    // v1.3 #1: Cold-start waiter fan-out — for TCP bursts (e.g. 8 concurrent downloads),
-                    // allow up to 2 parallel cold-start leaders so traffic spreads across >= 2 carriers immediately!
+                    // v1.5 P2-1: Cold-start waiter fan-out — use full `MAX_SOFT_PARALLEL_CARRIERS` (4)
+                    // parallel TCP leaders so 30-concurrent cold bursts spread across 4 carriers immediately!
                     let allow_parallel_cold_leader = !is_udp
                         && dial_leader_opt.is_some()
-                        && (live_len + in_flight_len) < 2;
+                        && (live_len + in_flight_len) < MAX_SOFT_PARALLEL_CARRIERS;
                     if allow_parallel_cold_leader || (in_flight_len == 0 && dial_leader_opt.is_some()) {
                         let (tx, rx) = watch::channel(None);
                         let dial_id = self.next_dial_id.fetch_add(1, Ordering::AcqRel);
@@ -1195,6 +1200,7 @@ struct LazyDialContext {
     noise_paths: Vec<String>,
     noise_streams_enabled: bool,
     conn_lifetime_enabled: bool,
+    shape_adv: ShapeAdvConfig,
     tls_config: Arc<rustls::ClientConfig>,
     profile_ctx: Option<ProfileVerifyContext>,
     profile_cb: Option<ProfileAppliedCallback>,
@@ -1249,6 +1255,7 @@ impl LazyDialContext {
             let noise_paths = self.noise_paths.clone();
             let noise_streams_enabled = self.noise_streams_enabled;
             let conn_lifetime_enabled = self.conn_lifetime_enabled;
+            let shape_adv = self.shape_adv.clone();
             let tls_config = Arc::clone(&self.tls_config);
             let profile_ctx = self.profile_ctx.clone();
             let profile_cb = self.profile_cb.clone();
@@ -1272,6 +1279,7 @@ impl LazyDialContext {
                     noise_paths,
                     noise_streams_enabled,
                     conn_lifetime_enabled,
+                    shape_adv,
                     ..KiteConnectOptions::v1_4()
                 };
                 KiteClientCarrier::connect_over_stream_v3_with_intent(
@@ -1831,6 +1839,8 @@ pub struct Handler {
     /// v1.3 #12: Lazily starts K-4 background idle reaper inside any active Tokio runtime
     /// even when `Handler::new` was constructed on a synchronous config-loading thread!
     reaper_started: AtomicBool,
+    /// v1.5 P2-1: Lazily starts background prewarm loop maintaining 1 authenticated TCP carrier.
+    prewarm_started: AtomicBool,
     connector: tokio::sync::RwLock<Option<Arc<dyn RemoteConnector>>>,
 }
 
@@ -1869,10 +1879,129 @@ impl Handler {
             tls_config,
             pool,
             reaper_started: AtomicBool::new(false),
+            prewarm_started: AtomicBool::new(false),
             connector: Default::default(),
         };
         handler.ensure_background_reaper();
+        handler.ensure_background_prewarm();
         Ok(handler)
+    }
+
+    /// v1.5 P2-1: Proactively keep 1 authenticated direct TCP carrier resident in the pool right
+    /// after client startup (and replenish if soft-retired/closed), cutting first-request latency!
+    fn ensure_background_prewarm(&self) {
+        if self.prewarm_started.load(Ordering::Acquire)
+            || self.opts.common_opts.connector.is_some()
+            || self.opts.root_certs.is_empty()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .prewarm_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let weak_pool = Arc::downgrade(&self.pool);
+        let server = self.opts.server.clone();
+        let port = self.opts.port;
+        let sni = self.opts.sni.clone();
+        let authority = self.opts.authority.clone();
+        let key_epoch = self.opts.key_epoch;
+        let server_public_key = self.opts.server_public_key;
+        let user_id = self.opts.user_id;
+        let user_secret = self.opts.user_secret.clone();
+        let shaping_enabled = self.opts.shaping_enabled;
+        let client_fingerprint = self.opts.client_fingerprint;
+        let credential_carrier = self.opts.credential_carrier;
+        let channel_paths = self.opts.channel_paths.clone();
+        let noise_paths = self.opts.noise_paths.clone();
+        let noise_streams_enabled = self.opts.noise_streams_enabled;
+        let conn_lifetime_enabled = self.opts.conn_lifetime_enabled;
+        let shape_adv = self.opts.shape_adv.clone();
+        let tls_config = Arc::clone(&self.tls_config);
+        let (profile_ctx, profile_cb) = self.build_profile_verify_context();
+        let direct_key = CarrierPoolKey {
+            connector_chain: vec!["direct".to_string()],
+            iface: None,
+            so_mark: None,
+            protocol_version: PROTOCOL_VERSION_V1_2,
+            is_udp_carrier: false,
+        };
+
+        handle.spawn(async move {
+            let mut first = true;
+            loop {
+                if !first {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                }
+                first = false;
+                let Some(pool) = weak_pool.upgrade() else {
+                    break;
+                };
+                if pool.live_carrier_count(&direct_key) > 0 || pool.check_node_backoff().is_err() {
+                    continue;
+                }
+                let chaff_len = pool.sample_prewarm_chaff_len();
+                let addr_str = format!("{server}:{port}");
+                let tcp_res = timeout(CARRIER_CONNECT_TIMEOUT, tokio::net::TcpStream::connect(&addr_str)).await;
+                let Ok(Ok(raw_tcp)) = tcp_res else {
+                    pool.record_dial_failure();
+                    continue;
+                };
+                let connect_opts = KiteConnectOptions {
+                    protocol_version: PROTOCOL_VERSION_V1_2,
+                    one_step_auth: true,
+                    fingerprint: client_fingerprint,
+                    on_profile_applied: profile_cb.clone(),
+                    credential_carrier,
+                    channel_paths: channel_paths.clone(),
+                    noise_paths: noise_paths.clone(),
+                    noise_streams_enabled,
+                    conn_lifetime_enabled,
+                    shape_adv: shape_adv.clone(),
+                    ..KiteConnectOptions::v1_4()
+                };
+                let cfg = KiteClientConfig {
+                    server_addr: addr_str,
+                    server_name: sni.clone(),
+                    authority: authority.clone(),
+                    key_epoch,
+                    server_static_pub: server_public_key,
+                    user_id,
+                    user_secret: user_secret.0,
+                    tls_config: Arc::clone(&tls_config),
+                    manifest: TierManifest::v1_4_continuous(),
+                    shaping_enabled,
+                    profile_ctx: profile_ctx.clone(),
+                };
+                let dial_res = timeout(
+                    CARRIER_CONNECT_TIMEOUT,
+                    KiteClientCarrier::connect_over_stream_v3_with_intent(
+                        raw_tcp,
+                        cfg,
+                        connect_opts,
+                        None,
+                        Some(chaff_len),
+                    ),
+                )
+                .await;
+                match dial_res {
+                    Ok(Ok((carrier, _))) => {
+                        pool.record_dial_success();
+                        pool.install(direct_key.clone(), carrier);
+                        debug!(server = %server, port, "kite: background prewarm carrier ready");
+                    }
+                    _ => {
+                        pool.record_dial_failure();
+                    }
+                }
+            }
+        });
     }
 
     /// Ensure the K-4 idle carrier reaper is running once a Tokio runtime is available (v1.3 #12).
@@ -2060,13 +2189,20 @@ impl Handler {
             server_public_key: self.opts.server_public_key,
             user_id: self.opts.user_id,
             user_secret: self.opts.user_secret.clone(),
-            shaping_enabled: self.opts.shaping_enabled,
+            // v1.5 P2-2: Dedicated UDP carriers disable TCP State A/B shaping & coalesce waits
+            // for minimal jitter while preserving U[0, 255] random per-frame padding!
+            shaping_enabled: if is_udp {
+                false
+            } else {
+                self.opts.shaping_enabled
+            },
             client_fingerprint: self.opts.client_fingerprint,
             credential_carrier: self.opts.credential_carrier,
             channel_paths: self.opts.channel_paths.clone(),
             noise_paths: self.opts.noise_paths.clone(),
             noise_streams_enabled: self.opts.noise_streams_enabled,
             conn_lifetime_enabled: self.opts.conn_lifetime_enabled,
+            shape_adv: self.opts.shape_adv.clone(),
             tls_config: Arc::clone(&self.tls_config),
             profile_ctx,
             profile_cb,
@@ -2088,6 +2224,7 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
+        is_udp_carrier: bool,
     ) -> io::Result<KiteClientCarrier> {
         self.pool.check_node_backoff()?;
         let raw_tcp: AnyStream = connector
@@ -2117,6 +2254,7 @@ impl Handler {
             noise_paths: self.opts.noise_paths.clone(),
             noise_streams_enabled: self.opts.noise_streams_enabled,
             conn_lifetime_enabled: self.opts.conn_lifetime_enabled,
+            shape_adv: self.opts.shape_adv.clone(),
             ..KiteConnectOptions::v1_4()
         };
         let cfg = KiteClientConfig {
@@ -2129,7 +2267,11 @@ impl Handler {
             user_secret: self.opts.user_secret.0,
             tls_config: Arc::clone(&self.tls_config),
             manifest,
-            shaping_enabled: self.opts.shaping_enabled,
+            shaping_enabled: if is_udp_carrier {
+                false
+            } else {
+                self.opts.shaping_enabled
+            },
             profile_ctx,
         };
         let res = if proto_ver == PROTOCOL_VERSION_V1_2 {
@@ -2164,10 +2306,11 @@ impl Handler {
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
+        is_udp_carrier: bool,
     ) -> io::Result<KiteClientCarrier> {
         timeout(
             CARRIER_CONNECT_TIMEOUT,
-            self.dial_fresh_carrier_raw(sess, resolver, connector),
+            self.dial_fresh_carrier_raw(sess, resolver, connector, is_udp_carrier),
         )
         .await
         .map_err(|_| {
@@ -2192,7 +2335,7 @@ impl Handler {
                 key,
                 DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
                 CARRIER_CONNECT_TIMEOUT,
-                || self.dial_fresh_carrier_raw(sess, resolver.clone(), connector),
+                || self.dial_fresh_carrier_raw(sess, resolver.clone(), connector, false),
             )
             .await
     }
@@ -2209,7 +2352,7 @@ impl Handler {
                 DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
                 MAX_ACTIVE_UDP_STREAMS_PER_CARRIER,
                 CARRIER_CONNECT_TIMEOUT,
-                || self.dial_fresh_carrier_raw(sess, resolver.clone(), connector),
+                || self.dial_fresh_carrier_raw(sess, resolver.clone(), connector, true),
             )
             .await
     }
@@ -2248,8 +2391,9 @@ impl OutboundHandler for Handler {
             .unwrap_or_else(|| GLOBAL_DIRECT_CONNECTOR.clone());
         drop(dialer);
 
-        // v1.3 #12: Start background K-4 reaper even if Handler::new ran outside a Tokio runtime
+        // v1.3 #12 + v1.5 P2-1: Ensure background K-4 reaper & prewarm loop run inside Tokio runtime
         self.ensure_background_reaper();
+        self.ensure_background_prewarm();
 
         // C2 + D2 (v1.3): ALL clients use `Version = 0x03`. When a warm pooled carrier exists,
         // open directly (1 RTT); otherwise return `LazyKiteStream` for true 3-RTT cold start!
@@ -2324,7 +2468,7 @@ impl OutboundHandler for Handler {
             if target_port == 443 && !self.opts.allow_udp_443 {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "kite v1.3 rejects UDP/443 (QUIC) by default; set allow-udp-443: true to enable",
+                    "kite v1.5 rejects UDP/443 (QUIC) by default; set allow-udp-443: true to enable",
                 ));
             }
             let pool_key = CarrierPoolKey::from_session_for_traffic(
@@ -2404,7 +2548,7 @@ impl OutboundHandler for Handler {
         if !self.opts.udp {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "kite outbound has udp=false (Version 0x01 pure-TCP mode)",
+                "kite outbound has udp=false",
             ));
         }
 
@@ -2412,7 +2556,7 @@ impl OutboundHandler for Handler {
         if target_port == 443 && !self.opts.allow_udp_443 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "kite v1.1 rejects UDP/443 (QUIC) by default; set allow-udp-443: true to enable",
+                "kite v1.5 rejects UDP/443 (QUIC) by default; set allow-udp-443: true to enable",
             ));
         }
 
@@ -2455,7 +2599,9 @@ impl OutboundHandler for Handler {
                 }
             }
         } else {
-            let carrier = self.dial_fresh_carrier(sess, resolver, connector).await?;
+            let carrier = self
+                .dial_fresh_carrier(sess, resolver, connector, true)
+                .await?;
             carrier
                 .open_udp_stream(target_addr, target_port, Bytes::new())
                 .await
@@ -2528,7 +2674,9 @@ impl OutboundHandler for Handler {
             }
         } else {
             // P1-f: Anonymous connector without stable_pool_chain() -> dial fresh unpooled carrier
-            let carrier = self.dial_fresh_carrier(sess, resolver, connector).await?;
+            let carrier = self
+                .dial_fresh_carrier(sess, resolver, connector, false)
+                .await?;
             carrier
                 .open_stream(target_addr, target_port, Bytes::new())
                 .await
@@ -2651,6 +2799,7 @@ mod tests {
             noise_paths: Vec::new(),
             noise_streams_enabled: true,
             conn_lifetime_enabled: true,
+            shape_adv: ShapeAdvConfig::default(),
             root_certs: RootCertStore::empty(),
             profile_public_keys: Some((primary, Some(backup))),
             profile_state_path: Some(state_file.clone()),
@@ -3043,6 +3192,7 @@ mod tests {
             noise_paths: Vec::new(),
             noise_streams_enabled: true,
             conn_lifetime_enabled: true,
+            shape_adv: ShapeAdvConfig::default(),
             root_certs: RootCertStore::empty(),
             profile_public_keys: None,
             profile_state_path: None,
@@ -3073,6 +3223,7 @@ mod tests {
             noise_paths: Vec::new(),
             noise_streams_enabled: true,
             conn_lifetime_enabled: true,
+            shape_adv: ShapeAdvConfig::default(),
             root_certs: RootCertStore::empty(),
             profile_public_keys: None,
             profile_state_path: None,

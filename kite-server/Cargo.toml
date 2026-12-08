@@ -1,9 +1,9 @@
 [package]
 name = "kite-server"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Kite v1.4 1C1G single-binary HTTP/2 server (3-RTT 0x03 + dual-stack Cover + Cookie/path hardening + TCP/UDP)"
+description = "Kite v1.5 1C1G single-binary HTTP/2 server (3-RTT 0x03 + streaming hyper Cover + UDP perms + TCP/UDP)"
 
 [dependencies]
 arc-swap = "1"
@@ -12,6 +12,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 h2 = { package = "http2", version = "0.5.20" }
 hex = "0.4"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
 kite-core = { path = "../kite-core" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

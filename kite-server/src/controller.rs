@@ -296,6 +296,11 @@ async fn handle_controller_conn(stream: TcpStream, state: ControllerState) -> io
             let payload = serde_json::to_vec(&snap).unwrap();
             write_http_response(&mut stream, "200 OK", Some("application/json"), &payload).await
         }
+        ("GET", "/stats") => {
+            let snap = state.stats.wire_stats_snapshot();
+            let payload = serde_json::to_vec(&snap).unwrap();
+            write_http_response(&mut stream, "200 OK", Some("application/json"), &payload).await
+        }
         ("GET", "/connections") => {
             let snap = state.stats.list_connections();
             let payload = serde_json::to_vec(&snap).unwrap();
@@ -428,7 +433,7 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
     let revoked_users = old_creds.revoked_user_names(&new_creds);
     let user_count = new_creds.users.len();
 
-    // Atomically commit new credentials, profile_push, and hot-reloadable pre-auth budget limits (§4.4)
+    // Atomically commit new credentials, profile_push, and hot-reloadable pre-auth budget limits (§4.4, v1.5 P2-3)
     if let Some(budget) = &state.preauth_budget {
         budget.update_limits(
             new_cfg.early_read_timeout_ms,
@@ -436,6 +441,7 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
             new_cfg.preauth_budget_bytes,
             new_cfg.preauth_max_conns,
         )?;
+        budget.set_max_conns_per_ip(new_cfg.preauth_max_conns_per_ip)?;
     }
     state.credentials.store(Arc::new(new_creds));
     state.profile_push_payload.store(Arc::new(new_profile));

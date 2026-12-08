@@ -314,7 +314,7 @@ async fn v1_3_btls_chrome_ja4_and_cross_stack_exporter_kat() {
     let (srv_bind_tx, srv_bind_rx) = tokio::sync::oneshot::channel::<[u8; 32]>();
 
     tokio::spawn(async move {
-        let (mut tcp, _) = listener.accept().await.unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
         // Peek first TLS ClientHello record without consuming it from the TCP stream!
         let mut peek_buf = vec![0u8; 4096];
         let n = tcp.peek(&mut peek_buf).await.unwrap();

@@ -176,14 +176,14 @@ async fn test_p0_1_backpressure_bounded_send_buffer() {
         .unwrap();
     let mut srv_inc = inc_rx.recv().await.unwrap();
 
-    // Server tries writing 2 MiB while client NEVER reads (so client never sends S->C STREAM_CREDIT!).
-    // Server's initial send_credit is 256 KiB + bounded StreamSendBuffer is 256 KiB (~512 KiB max).
-    // Writing 2 MiB MUST stall with backpressure (Poll::Pending) instead of buffering 2 MiB in RAM!
+    // Server tries writing 4 MiB while client NEVER reads (so client never sends S->C STREAM_CREDIT!).
+    // Server's initial send_credit is 256 KiB + bounded StreamSendBuffer is 2 MiB (~2.25 MiB max).
+    // Writing 4 MiB MUST stall with backpressure (Poll::Pending) instead of buffering unbounded RAM!
     let write_task = tokio::spawn(async move {
         let chunk = vec![0x7Au8; 16 * 1024];
         let mut written = 0usize;
-        while written < 2 * 1024 * 1024 {
-            let rem = 2 * 1024 * 1024 - written;
+        while written < 4 * 1024 * 1024 {
+            let rem = 4 * 1024 * 1024 - written;
             let n = srv_inc.stream.write(&chunk[..rem.min(chunk.len())]).await.unwrap();
             written += n;
         }
@@ -198,13 +198,13 @@ async fn test_p0_1_backpressure_bounded_send_buffer() {
         "P0-1: server write MUST block on backpressure when client stalls reading (no unbounded RAM!)"
     );
 
-    // Verify bounded cap constant is sane (v1.1 P0-4: 128 KiB per-stream send buffer)
-    assert_eq!(MAX_STREAM_SEND_BUF, 128 * 1024);
+    // Verify bounded cap constant is sane (v1.5 P1-3: 2 MiB per-stream send buffer)
+    assert_eq!(MAX_STREAM_SEND_BUF, 2 * 1024 * 1024);
 
-    // Now client reads all 2 MiB -> sends STREAM_CREDIT -> server writer wakes and completes!
+    // Now client reads all 4 MiB -> sends STREAM_CREDIT -> server writer wakes and completes!
     let mut got = 0usize;
     let mut rbuf = vec![0u8; 32 * 1024];
-    while got < 2 * 1024 * 1024 {
+    while got < 4 * 1024 * 1024 {
         let n = cli_s.read(&mut rbuf).await.unwrap();
         assert!(n > 0);
         got += n;
@@ -213,7 +213,7 @@ async fn test_p0_1_backpressure_bounded_send_buffer() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(total_written, 2 * 1024 * 1024);
+    assert_eq!(total_written, 4 * 1024 * 1024);
 }
 
 #[test]
@@ -796,7 +796,8 @@ async fn test_p0_b_bounded_outbound_memory_and_max_active_streams_cap() {
     let w_cnt = Arc::clone(&written);
     let blast = tokio::spawn(async move {
         let buf = vec![0xEEu8; 16 * 1024];
-        for _ in 0..128 {
+        // Write 4 MiB (> 2 MiB MAX_STREAM_SEND_BUF + 1 MiB MAX_CARRIER_DATA_QUEUE_BYTES)
+        for _ in 0..256 {
             let n = s.write(&buf).await.unwrap();
             w_cnt.fetch_add(n as u64, Ordering::Relaxed);
         }

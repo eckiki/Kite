@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Kite v1.4 Active Probe Hardening Audit (rev 3)
+# Kite v1.5 Active Probe Hardening Audit (P2-4 calibrated for Plan A)
 # Verifies:
 #   1. TLS 1.2 handshake succeeds (Cover)
 #   2. ALPN http/1.1 succeeds and returns real HTML on /
 #   3. Unknown path & /v1/sync/channel return identical 404 HTML (no 401 JSON fingerprint)
 #   4. TLS 1.2 + h2 with dummy __k Cookie is strictly rejected to Cover (downgrade redline)
-#   5. Pre-auth HTTP/2 SETTINGS advertises MAX_CONCURRENT_STREAMS=128 and INITIAL_WINDOW_SIZE=65535
+#   5. Pre-auth HTTP/2 SETTINGS advertises MAX_CONCURRENT_STREAMS=128 and Plan A INITIAL_WINDOW_SIZE=6291456
+#      (while pre-auth connection window remains capped at 65,535 B).
 #
 # Usage:
 #   bash tools/kite_probe.sh <host> [port] [insecure: 0|1]
@@ -66,11 +67,11 @@ else
   fail "tls12_h2_kite_auth unexpected status=${S_T12_H2} (expected 404)"
 fi
 
-# 5. Pre-auth HTTP/2 SETTINGS inspection (via curl -v / nghttp if installed)
+# 5. Pre-auth HTTP/2 SETTINGS inspection (Plan A: MAX_CONCURRENT_STREAMS=128, INITIAL_WINDOW_SIZE=6291456)
 if command -v nghttp >/dev/null 2>&1; then
   NG_OUT=$(nghttp -nv "https://${HOST}:${PORT}/" 2>&1 || true)
-  if echo "$NG_OUT" | grep -q "SETTINGS_MAX_CONCURRENT_STREAMS.*:128" && echo "$NG_OUT" | grep -q "SETTINGS_INITIAL_WINDOW_SIZE.*:65535"; then
-    ok "settings_max_concurrent == 128 && initial_window_size == 65535"
+  if echo "$NG_OUT" | grep -q "SETTINGS_MAX_CONCURRENT_STREAMS.*:128" && echo "$NG_OUT" | grep -q "SETTINGS_INITIAL_WINDOW_SIZE.*:6291456"; then
+    ok "settings_max_concurrent == 128 && initial_window_size == 6291456 (Plan A)"
   else
     fail "unexpected pre-auth H2 SETTINGS (check nghttp -nv output)"
   fi

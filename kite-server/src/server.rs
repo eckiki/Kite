@@ -10,8 +10,9 @@
 //! - Zero-output-byte connection-fatal teardown aborting H2 driver BEFORE dropping streams (P1-8)
 //! - Outbound `CountingTcpStream` per-user payload accounting (K2) with `InitialPayload` via `poll_read` (P1-6)
 
+use std::collections::HashMap;
 use std::future::poll_fn;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -37,6 +38,7 @@ use kite_core::crypto::{
 };
 use kite_core::frame::{ErrCode, PROFILE_PUSH_PAYLOAD_LEN, RawFrame};
 use kite_core::scheduler::TierManifest;
+use kite_core::shape_adv::ShapeAdvConfig;
 use kite_core::ssrf::{SsrfError, connect_validated};
 use kite_core::transport::{
     CarrierLowatControl, ConnectionAbortHandle, CountingIo, IncomingKiteStream, IoWakeHandle,
@@ -47,17 +49,17 @@ use kite_core::{
     AUTH_TOKEN_B64_LEN, CONTROL_ZERO_PROGRESS_TIMEOUT_MS, EARLY_ENVELOPE_MAX, EARLY_LEN_MAX,
     EARLY_LEN_MIN, EARLY_MAX_PENDING_GLOBAL_DEFAULT, EARLY_MAX_PENDING_GLOBAL_HARD_MAX,
     EARLY_READ_TIMEOUT_DEFAULT_MS, EARLY_READ_TIMEOUT_HARD_MAX_MS, H2_MAX_HEADER_LIST_SIZE,
-    H2_V1_2_INITIAL_CONN_WINDOW, H2_V1_2_INITIAL_STREAM_WINDOW, PATH_SYNC_CHANNEL,
-    PATH_SYNC_SESSION, PREAUTH_BUDGET_BYTES_DEFAULT, PREAUTH_BUDGET_BYTES_HARD_MAX,
-    PREAUTH_MAX_CONNS_DEFAULT, PREAUTH_MAX_CONNS_HARD_MAX, PROTOCOL_VERSION_V1_2, RAW_TOKEN_LEN,
-    SESSION_TOKEN_B64_LEN, extract_auth_cookie_token,
+    H2_V1_2_INITIAL_CONN_WINDOW, PATH_SYNC_CHANNEL, PATH_SYNC_SESSION,
+    PREAUTH_BUDGET_BYTES_DEFAULT, PREAUTH_BUDGET_BYTES_HARD_MAX, PREAUTH_MAX_CONNS_DEFAULT,
+    PREAUTH_MAX_CONNS_HARD_MAX, PROTOCOL_VERSION_V1_2, RAW_TOKEN_LEN, SESSION_TOKEN_B64_LEN,
+    extract_auth_cookie_token,
 };
 
 use crate::config::CredentialStore;
 use crate::cover::{
     CoverConfig, apply_cover_baseline_headers, bad_request_response,
-    handle_cover_request_with_config, log_http_request, serve_http1_cover_connection,
-    too_many_requests_response,
+    handle_cover_request_with_config, log_http_request, serve_h2_cover_response,
+    serve_http1_cover_connection, too_many_requests_response,
 };
 use crate::ratelimit::{AntiDosLimiter, MAX_CONN_AUTH_FAILURES};
 use crate::stats::{ConnectionGuard, CountingTcpStream, StatsAndRegistry};
@@ -69,19 +71,45 @@ pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_H2_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_H2_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Global node-level pre-auth & `EarlyPending` resource budget governor (v1.2 C4 / §4.4).
+/// Default per-source-IP (IPv4 `/32`, IPv6 `/64`) pre-auth connection cap (v1.5 P2-3).
+pub const DEFAULT_PREAUTH_MAX_CONNS_PER_IP: usize = 64;
+
+/// Canonical per-source-IP bucket key: IPv4 `/32` (incl. IPv4-mapped IPv6), IPv6 `/64` prefix (v1.5 P2-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum IpBucketKey {
+    V4([u8; 4]),
+    V6Prefix64([u8; 8]),
+}
+
+fn ip_to_bucket_key(ip: IpAddr) -> IpBucketKey {
+    match ip {
+        IpAddr::V4(v4) => IpBucketKey::V4(v4.octets()),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpBucketKey::V4(v4.octets())
+            } else {
+                let o = v6.octets();
+                IpBucketKey::V6Prefix64([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
+            }
+        }
+    }
+}
+
+/// Global node-level pre-auth & `EarlyPending` resource budget governor (v1.2 C4 / §4.4 / v1.5 P2-3).
 ///
 /// Hot-reloadable for new connections via `update_limits(...)` while rejecting any value
-/// exceeding frozen hard upper bounds. All permits/bytes are RAII-released on drop!
+/// exceeding frozen hard upper bounds. All permits/bytes (including per-IP slots) are RAII-released on drop!
 #[derive(Debug)]
 pub struct PreAuthBudget {
     early_read_timeout_ms: AtomicU64,
     early_max_pending_global: AtomicUsize,
     preauth_budget_bytes: AtomicUsize,
     preauth_max_conns: AtomicUsize,
+    preauth_max_conns_per_ip: AtomicUsize,
     pending_early_count: AtomicUsize,
     allocated_preauth_bytes: AtomicUsize,
     active_preauth_conns: AtomicUsize,
+    per_ip_preauth_conns: Mutex<HashMap<IpBucketKey, usize>>,
 }
 
 impl Default for PreAuthBudget {
@@ -91,9 +119,11 @@ impl Default for PreAuthBudget {
             early_max_pending_global: AtomicUsize::new(EARLY_MAX_PENDING_GLOBAL_DEFAULT),
             preauth_budget_bytes: AtomicUsize::new(PREAUTH_BUDGET_BYTES_DEFAULT),
             preauth_max_conns: AtomicUsize::new(PREAUTH_MAX_CONNS_DEFAULT),
+            preauth_max_conns_per_ip: AtomicUsize::new(DEFAULT_PREAUTH_MAX_CONNS_PER_IP),
             pending_early_count: AtomicUsize::new(0),
             allocated_preauth_bytes: AtomicUsize::new(0),
             active_preauth_conns: AtomicUsize::new(0),
+            per_ip_preauth_conns: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -177,7 +207,18 @@ impl PreAuthBudget {
         self.allocated_preauth_bytes.load(Ordering::Acquire)
     }
 
-    /// Atomically claim a pre-auth connection slot (released when entering `ChannelActive` or closing).
+    /// Set per-source-IP (IPv4 /32, IPv6 /64) max concurrent pre-auth connections (v1.5 P2-3).
+    pub fn set_max_conns_per_ip(&self, cap: usize) -> Result<(), String> {
+        if cap == 0 || cap > PREAUTH_MAX_CONNS_HARD_MAX {
+            return Err(format!(
+                "preauth_max_conns_per_ip {cap} out of range 1..={PREAUTH_MAX_CONNS_HARD_MAX}"
+            ));
+        }
+        self.preauth_max_conns_per_ip.store(cap, Ordering::Release);
+        Ok(())
+    }
+
+    /// Atomically claim a global pre-auth connection slot (without per-IP accounting; legacy/tests).
     pub fn try_acquire_preauth_conn(self: &Arc<Self>) -> Option<PreAuthConnGuard> {
         let mut cur = self.active_preauth_conns.load(Ordering::Acquire);
         loop {
@@ -194,12 +235,55 @@ impl PreAuthBudget {
                 Ok(_) => {
                     return Some(PreAuthConnGuard {
                         budget: Arc::clone(self),
+                        ip_bucket: None,
                         active: true,
                     });
                 }
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    /// Atomically claim a global + per-source-IP (IPv4 `/32`, IPv6 `/64`) pre-auth slot (v1.5 P2-3).
+    /// Ensures a single flooding IP (or IPv6 `/64`) can NEVER starve other clients' connections!
+    pub fn try_acquire_preauth_conn_for_ip(
+        self: &Arc<Self>,
+        ip: IpAddr,
+    ) -> Option<PreAuthConnGuard> {
+        let mut cur = self.active_preauth_conns.load(Ordering::Acquire);
+        loop {
+            let cap = self.preauth_max_conns.load(Ordering::Acquire);
+            if cur >= cap {
+                return None;
+            }
+            match self.active_preauth_conns.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+
+        let bucket = ip_to_bucket_key(ip);
+        let per_ip_cap = self.preauth_max_conns_per_ip.load(Ordering::Acquire);
+        {
+            let mut map = self.per_ip_preauth_conns.lock().unwrap();
+            let entry = map.entry(bucket).or_insert(0);
+            if *entry >= per_ip_cap {
+                self.active_preauth_conns.fetch_sub(1, Ordering::AcqRel);
+                return None;
+            }
+            *entry += 1;
+        }
+
+        Some(PreAuthConnGuard {
+            budget: Arc::clone(self),
+            ip_bucket: Some(bucket),
+            active: true,
+        })
     }
 
     /// Atomically claim one global `EarlyPending` slot AND `reserve_bytes` from `PREAUTH_BUDGET_BYTES` (C4).
@@ -254,6 +338,7 @@ impl PreAuthBudget {
 
 pub struct PreAuthConnGuard {
     budget: Arc<PreAuthBudget>,
+    ip_bucket: Option<IpBucketKey>,
     active: bool,
 }
 
@@ -261,6 +346,15 @@ impl PreAuthConnGuard {
     pub fn release(&mut self) {
         if self.active {
             self.active = false;
+            if let Some(bucket) = self.ip_bucket.take() {
+                let mut map = self.budget.per_ip_preauth_conns.lock().unwrap();
+                if let Some(cnt) = map.get_mut(&bucket) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        map.remove(&bucket);
+                    }
+                }
+            }
             self.budget
                 .active_preauth_conns
                 .fetch_sub(1, Ordering::AcqRel);
@@ -314,6 +408,8 @@ pub struct KiteServerOptions {
     pub manifest_v1_2: TierManifest,
     /// Same-process Cover backend configuration (BuiltinHtml / StaticDir / ReverseProxy; v1.4 D7).
     pub cover: CoverConfig,
+    /// Advanced shaping parameters exposed from TOML config (v1.5 P1-5).
+    pub shape_adv: ShapeAdvConfig,
     /// `false` = `T7-OFF` (disable Kite auth/channel middleware; all requests go to Cover).
     pub kite_enabled: bool,
     /// `false` = `Ablation-OFF` (auth enabled, traffic shaping disabled).
@@ -349,6 +445,7 @@ impl KiteServerOptions {
             manifest: TierManifest::baseline_v1(),
             manifest_v1_2: TierManifest::v1_4_continuous(),
             cover: CoverConfig::default(),
+            shape_adv: ShapeAdvConfig::default(),
             kite_enabled: true,
             shaping_enabled: true,
             connect_timeout: Duration::from_millis(kite_core::DEFAULT_CONNECT_TIMEOUT_MS),
@@ -507,12 +604,15 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
             let _conn_permit = permit;
             match timeout(opts.tls_handshake_timeout, acceptor.accept(tcp)).await {
                 Ok(Ok(tls_stream)) => {
-                    // C4 (v1.3 #5): Bare TLS connections count against `preauth_max_conns` IMMEDIATELY
-                    // upon TLS handshake completion — BEFORE H2 preface/handshake — closing on exhaustion!
-                    let Some(preauth_slot) = opts.preauth_budget.try_acquire_preauth_conn() else {
+                    // C4 (v1.3 #5) + v1.5 P2-3: Bare TLS connections count against BOTH global
+                    // `preauth_max_conns` AND per-source-IP (`IPv4 /32`, `IPv6 /64`) cap IMMEDIATELY!
+                    let Some(preauth_slot) = opts
+                        .preauth_budget
+                        .try_acquire_preauth_conn_for_ip(peer_addr.ip())
+                    else {
                         tracing::warn!(
                             peer = %peer_addr,
-                            "preauth_max_conns reached on bare TLS; closing connection"
+                            "preauth connection cap (global or per-IP) reached on bare TLS; closing"
                         );
                         lowat_ctrl.close();
                         return;
@@ -531,6 +631,7 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
                                 tls_stream,
                                 peer_addr,
                                 opts.cover.clone(),
+                                Arc::clone(&opts.preauth_budget),
                                 opts.h2_handshake_timeout,
                                 opts.h2_idle_timeout,
                             )
@@ -587,6 +688,7 @@ async fn serve_h2_cover_only<IO>(
     io: IO,
     peer_addr: SocketAddr,
     cover_cfg: CoverConfig,
+    preauth_budget: Arc<PreAuthBudget>,
     handshake_timeout: Duration,
     idle_timeout: Duration,
 ) where
@@ -605,18 +707,10 @@ async fn serve_h2_cover_only<IO>(
     loop {
         match timeout(idle_timeout, h2_conn.accept()).await {
             Ok(Some(Ok((req, respond)))) => {
-                let method = req.method().clone();
-                let path_raw = req
-                    .uri()
-                    .path_and_query()
-                    .map(|pq| pq.as_str().to_string())
-                    .unwrap_or_else(|| req.uri().path().to_string());
-                let headers = req.headers().clone();
                 let cfg = cover_cfg.clone();
+                let budget = Arc::clone(&preauth_budget);
                 tokio::spawn(async move {
-                    let (r, b) =
-                        handle_cover_request_with_config(&cfg, &method, &path_raw, &headers).await;
-                    send_simple_response(respond, r, b);
+                    serve_h2_cover_response(req, respond, &cfg, &budget).await;
                 });
             }
             _ => break,
@@ -657,8 +751,11 @@ pub async fn handle_h2_connection<IO>(
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Some(preauth_slot) = opts.preauth_budget.try_acquire_preauth_conn() else {
-        tracing::warn!(peer = %peer_addr, "preauth_max_conns reached; dropping connection");
+    let Some(preauth_slot) = opts
+        .preauth_budget
+        .try_acquire_preauth_conn_for_ip(peer_addr.ip())
+    else {
+        tracing::warn!(peer = %peer_addr, "preauth connection cap reached; dropping connection");
         return;
     };
     handle_h2_connection_with_controls(
@@ -722,8 +819,9 @@ async fn handle_h2_connection_with_controls<IO>(
 
     loop {
         if expand_h2_window_pending.swap(false, Ordering::AcqRel) {
+            // v1.5 P0-1 Plan A: Initial stream window is already 6 MiB from handshake (zero delay,
+            // zero SETTINGS ACK race!); expand connection window from 64 KiB -> 32 MiB immediately!
             h2_conn.set_target_window_size(H2_V1_2_INITIAL_CONN_WINDOW);
-            let _ = h2_conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW);
         }
         let is_busy = active_carrier.lock().unwrap().is_some()
             || in_flight_requests.load(Ordering::Acquire) > 0;
@@ -1594,22 +1692,25 @@ async fn handle_http_request(
             opts.manifest.clone()
         };
 
-        let (carrier, mut incoming_rx) = KiteServerCarrier::spawn_with_v3_prelude_and_controls(
-            send_stream,
-            recv_stream,
-            written_counter,
-            conn_abort,
-            carrier_manifest,
-            opts.shaping_enabled,
-            Arc::clone(&opts.global_budget),
-            None,
-            Duration::from_millis(CONTROL_ZERO_PROGRESS_TIMEOUT_MS),
-            authed_version,
-            prelude_frame,
-            prelude_tail,
-            lowat_ctrl,
-            io_wake,
-        );
+        let (carrier, mut incoming_rx) =
+            KiteServerCarrier::spawn_with_v3_prelude_and_controls_and_stats(
+                send_stream,
+                recv_stream,
+                written_counter,
+                conn_abort,
+                carrier_manifest,
+                opts.shaping_enabled,
+                Arc::clone(&opts.global_budget),
+                None,
+                Duration::from_millis(CONTROL_ZERO_PROGRESS_TIMEOUT_MS),
+                authed_version,
+                prelude_frame,
+                prelude_tail,
+                lowat_ctrl,
+                io_wake,
+                opts.shape_adv.clone(),
+                Some(Arc::clone(&opts.stats.wire_counters)),
+            );
         let carrier = Arc::new(carrier);
 
         // P0-A + P1-11: Set active_carrier, notify H2 loop, and attach RAII guard
@@ -1665,6 +1766,17 @@ async fn handle_http_request(
                     let allow_loopback = opts.allow_loopback_for_tests;
                     let stream_cancel = conn_cancel.clone();
                     if inc.is_udp {
+                        // v1.5 P0-4: Enforce node-wide + per-user UDP permissions on UDP STREAM_OPEN!
+                        // When denied, reply `STREAM_RST(Refused)` immediately without affecting TCP.
+                        if !opts.credentials.load().is_udp_allowed(&authed_user_id) {
+                            tracing::debug!(
+                                user = %user_name,
+                                stream_id = inc.stream_id,
+                                "rejecting UDP STREAM_OPEN: UDP disabled for node or user"
+                            );
+                            carrier.send_rst(inc.stream_id, ErrCode::Refused);
+                            continue;
+                        }
                         let uname = user_name.clone();
                         let udp_limits = Arc::clone(&opts.udp_limits);
                         tokio::spawn(async move {
@@ -1698,9 +1810,8 @@ async fn handle_http_request(
         return;
     }
 
-    // All other routes -> same-process Cover unmodified
-    let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
-    send_simple_response(respond, r, b);
+    // All other routes -> same-process Cover (streaming bidirectional hyper ReverseProxy / StaticDir / BuiltinHtml)
+    serve_h2_cover_response(req, respond, &opts.cover, &opts.preauth_budget).await;
 }
 
 /// Dial validated target via §7.4 four-step anti-SSRF and bidirectionally proxy the Kite stream.
@@ -1754,7 +1865,8 @@ async fn proxy_incoming_stream(
     tokio::select! {
         biased;
         _ = conn_cancel.cancelled() => {}
-        // v1.3 #1/#7: 65,452 B (= 4 × 16,363 B MAX_STREAM_DATA_CHUNK) eliminates remainder fragmentation & extra copies!
-        _ = tokio::io::copy_bidirectional_with_sizes(&mut inc.stream, &mut outbound, 65_452, 65_452) => {}
+        // v1.5 P1-3: 261,808 B (= 16 × 16,363 B MAX_STREAM_DATA_CHUNK, ~256 KiB) boosts download
+        // pipelining and cuts read/write syscalls per GB without remainder fragmentation!
+        _ = tokio::io::copy_bidirectional_with_sizes(&mut inc.stream, &mut outbound, 261_808, 261_808) => {}
     }
 }

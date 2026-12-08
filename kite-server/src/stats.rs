@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use chrono::Utc;
-use kite_core::transport::KiteServerCarrier;
+use kite_core::transport::{CarrierWireCounters, KiteServerCarrier};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_util::sync::CancellationToken;
@@ -176,17 +176,39 @@ pub struct ConnectionsResponse {
     pub connections: Vec<ConnectionSnapshot>,
 }
 
+/// Wire-level framing counters returned by `GET /stats` (v1.5 P1-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct WireStatsSnapshot {
+    pub payload_bytes: u64,
+    pub padding_bytes: u64,
+    pub chaff_bytes: u64,
+    pub frame_count: u64,
+}
+
 /// Shared traffic stats + active carrier registry (telemetry, kick & MemEvict only; NEVER used for auth).
 #[derive(Default)]
 pub struct StatsAndRegistry {
     next_id: AtomicU64,
     users: Mutex<HashMap<String, Arc<UserCounters>>>,
     connections: Mutex<HashMap<String, ActiveConnectionRecord>>,
+    /// Node-wide wire framing telemetry (payload / padding / CHAFF / frames; v1.5 P1-5).
+    pub wire_counters: Arc<CarrierWireCounters>,
 }
 
 impl StatsAndRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Snapshot cumulative wire-level payload, padding, CHAFF, and frame counters (`GET /stats`, v1.5 P1-5).
+    pub fn wire_stats_snapshot(&self) -> WireStatsSnapshot {
+        let (payload_bytes, padding_bytes, chaff_bytes, frame_count) = self.wire_counters.snapshot();
+        WireStatsSnapshot {
+            payload_bytes,
+            padding_bytes,
+            chaff_bytes,
+            frame_count,
+        }
     }
 
     /// Get or create atomic payload counters for `user_name`.

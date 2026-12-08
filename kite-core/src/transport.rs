@@ -68,12 +68,74 @@ use crate::{
 /// Default timeout awaiting `200 + ETag` response on v1.2 `0x03` 3-RTT carrier connect (§5.4).
 pub const CARRIER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Hard per-stream outbound send buffer cap when peer credit or H2 window stalls (v1.1 P0-4: 128 KiB).
-pub const MAX_STREAM_SEND_BUF: usize = 128 * 1024;
+/// Hard per-stream outbound send buffer cap when peer credit or H2 window stalls (v1.5 P1-3: 2 MiB;
+/// throttled to 128 KiB under server high-watermark so 1C1G memory stays strictly bounded).
+pub const MAX_STREAM_SEND_BUF: usize = 2 * 1024 * 1024;
+pub const MAX_STREAM_SEND_BUF_HIGH_WM: usize = 128 * 1024;
 
 /// Hard per-carrier queued non-control frame cap so slow H2 delivery propagates backpressure
-/// directly into per-stream `StreamSendBuffer`s even when peer credit is 4 MiB (v1.1 P0-4: 8 frames).
-pub const MAX_CARRIER_DATA_QUEUE_BYTES: usize = 8 * STATE_B_H2_DATA_PAYLOAD; // 131,000 B
+/// directly into per-stream `StreamSendBuffer`s (v1.5 P1-3: ~1 MiB = 64 full frames).
+pub const MAX_CARRIER_DATA_QUEUE_BYTES: usize = 64 * STATE_B_H2_DATA_PAYLOAD; // 1,048,000 B
+pub const MAX_CARRIER_DATA_QUEUE_BYTES_HIGH_WM: usize = 8 * STATE_B_H2_DATA_PAYLOAD;
+
+/// Pre-auth server H2 initial stream receive window (v1.5 P0-1 Plan A: 6 MiB common server/browser value;
+/// connection receive window stays capped at 64 KiB until authenticated so pre-auth memory is unchanged!).
+pub const H2_PREAUTH_INITIAL_STREAM_WINDOW: u32 = 6_291_456; // 6 MiB
+
+/// Atomic wire-level framing telemetry counters exposed via `kite-server` `/stats` (v1.5 P1-5).
+#[derive(Debug, Default)]
+pub struct CarrierWireCounters {
+    pub payload_bytes: AtomicU64,
+    pub padding_bytes: AtomicU64,
+    pub chaff_bytes: AtomicU64,
+    pub frame_count: AtomicU64,
+}
+
+impl CarrierWireCounters {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    #[inline]
+    pub fn record_frames(&self, frames: &[RawFrame]) {
+        let mut payload = 0u64;
+        let mut padding = 0u64;
+        let mut chaff = 0u64;
+        for f in frames {
+            match f.frame_type {
+                FrameType::StreamData | FrameType::StreamOpen => {
+                    payload += f.payload.len() as u64;
+                    padding += f.pad_len as u64;
+                }
+                FrameType::ChaffNoise => {
+                    chaff += f.encoded_len() as u64;
+                }
+                _ => {
+                    padding += f.pad_len as u64;
+                }
+            }
+        }
+        if payload > 0 {
+            self.payload_bytes.fetch_add(payload, Ordering::Relaxed);
+        }
+        if padding > 0 {
+            self.padding_bytes.fetch_add(padding, Ordering::Relaxed);
+        }
+        if chaff > 0 {
+            self.chaff_bytes.fetch_add(chaff, Ordering::Relaxed);
+        }
+        self.frame_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.payload_bytes.load(Ordering::Relaxed),
+            self.padding_bytes.load(Ordering::Relaxed),
+            self.chaff_bytes.load(Ordering::Relaxed),
+            self.frame_count.load(Ordering::Relaxed),
+        )
+    }
+}
 
 /// Maximum single `STREAM_DATA` payload size so any frame fits inside a `16,375 B` State B H2 DATA frame.
 pub const MAX_STREAM_DATA_CHUNK: usize = STATE_B_H2_DATA_PAYLOAD - BASE_HEADER_LEN; // 16,363 B
@@ -271,11 +333,15 @@ pub fn build_h2_server_builder_v1_2() -> h2::server::Builder {
     b
 }
 
-/// Build C4 pre-auth `h2` server Builder (v1.3 #5): starts at 64 KiB stream & connection receive
-/// windows before authentication succeeds; server dynamically expands to 16/32 MiB after auth!
+/// Build C4 pre-auth `h2` server Builder (v1.5 P0-1 Plan A):
+/// - Connection receive window starts strictly at `65,535 B` (64 KiB pre-auth memory ceiling unchanged!)
+/// - Initial stream window starts at `6 MiB` (`H2_PREAUTH_INITIAL_STREAM_WINDOW`), eliminating the v1.3/v1.4
+///   post-auth `set_initial_window_size` `SettingsAckPending` failure that capped uploads to 0.5 MB/s!
+/// - After `ChannelActive`, server immediately expands connection window to 32 MiB via `set_target_window_size`
+///   and dynamically upgrades stream window to 16 MiB once the client's `SETTINGS ACK` arrives!
 pub fn build_h2_server_builder_preauth() -> h2::server::Builder {
     let mut b = h2::server::Builder::new();
-    b.initial_window_size(65_535)
+    b.initial_window_size(H2_PREAUTH_INITIAL_STREAM_WINDOW)
         .initial_connection_window_size(65_535)
         .max_frame_size(H2_MAX_FRAME_SIZE)
         .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
@@ -418,6 +484,9 @@ pub struct CountingIo<T> {
     coalesce_buf: BytesMut,
     coalesce_done: bool,
     io_wake: Option<IoWakeHandle>,
+    /// Reusable 16 KiB staging buffer for coalescing vectored writes when `inner.is_write_vectored() == false`
+    /// (e.g. `tokio_btls::SslStream`), eliminating 273 + 16145 TLS splits and halving AEAD calls (v1.5 P0-2)!
+    vec_buf: Vec<u8>,
 }
 
 impl<T> CountingIo<T> {
@@ -431,6 +500,7 @@ impl<T> CountingIo<T> {
                 coalesce_buf: BytesMut::new(),
                 coalesce_done: true,
                 io_wake: None,
+                vec_buf: Vec::with_capacity(16_384),
             },
             counter,
         )
@@ -451,6 +521,7 @@ impl<T> CountingIo<T> {
                 coalesce_buf: BytesMut::with_capacity(2048),
                 coalesce_done: false,
                 io_wake: Some(io_wake.clone()),
+                vec_buf: Vec::with_capacity(16_384),
             },
             counter,
             PrefaceCoalesceHandle { armed },
@@ -470,6 +541,7 @@ impl<T> CountingIo<T> {
                 coalesce_buf: BytesMut::new(),
                 coalesce_done: true,
                 io_wake: Some(io_wake.clone()),
+                vec_buf: Vec::with_capacity(16_384),
             },
             counter,
             io_wake,
@@ -628,14 +700,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 
-    /// v1.1 P0-2: Forward vectored writes so `h2` `poll_write_buf` (1024B + 15360B chain)
-    /// produces a single `16,401 B` full TLS record instead of alternating `1041 / 15377 B`!
+    /// v1.5 P0-2: ALWAYS report `true` for vectored writes so `h2` passes header+payload slices together
+    /// even over non-vectored TLS streams like `tokio_btls::SslStream` (eliminates 273 + 16145 split!).
     fn is_write_vectored(&self) -> bool {
-        if !self.coalesce_done {
-            true
-        } else {
-            self.inner.is_write_vectored()
-        }
+        true
     }
 
     fn poll_write_vectored(
@@ -703,6 +771,58 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
                 }
             }
             this.coalesce_done = true;
+        }
+
+        // v1.5 P0-2: When inner does NOT natively support vectored writes (e.g. `tokio_btls::SslStream`),
+        // coalesce up to one full 16,384 B TLS plaintext record into `vec_buf` and submit ONE `poll_write`!
+        if !self.inner.is_write_vectored() {
+            let mut non_empty_count = 0usize;
+            let mut single_idx = 0usize;
+            for (i, s) in bufs.iter().enumerate() {
+                if !s.is_empty() {
+                    non_empty_count += 1;
+                    single_idx = i;
+                }
+            }
+            if non_empty_count == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            if non_empty_count == 1 {
+                let res = Pin::new(&mut self.inner).poll_write(cx, &bufs[single_idx]);
+                if let Poll::Ready(Ok(n)) = res {
+                    if n > 0 {
+                        self.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        if let Some(ref w) = self.io_wake {
+                            w.maybe_wake();
+                        }
+                    }
+                }
+                return res;
+            }
+            let this = self.as_mut().get_mut();
+            this.vec_buf.clear();
+            let mut copied = 0usize;
+            for s in bufs {
+                if s.is_empty() {
+                    continue;
+                }
+                let take = s.len().min(16_384 - copied);
+                this.vec_buf.extend_from_slice(&s[..take]);
+                copied += take;
+                if copied >= 16_384 {
+                    break;
+                }
+            }
+            let res = Pin::new(&mut this.inner).poll_write(cx, &this.vec_buf[..copied]);
+            if let Poll::Ready(Ok(n)) = res {
+                if n > 0 {
+                    this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    if let Some(ref w) = this.io_wake {
+                        w.maybe_wake();
+                    }
+                }
+            }
+            return res;
         }
 
         let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
@@ -934,17 +1054,19 @@ pub fn pack_state_b_chunk(
     }))
 }
 
-/// Pack queued non-control frames into an EXACT `16,375 B` State B H2 DATA payload,
-/// returning `(FrameType, stream_id, stream_data_payload_len)` for exact `poll_flush` tracking.
-pub fn pack_state_b_chunk_with_lens(
+/// Pack queued non-control frames into an EXACT `16,375 B` State B H2 DATA payload using
+/// a reusable caller `encode_buf` (v1.5 P1-3/P1-4 zero-alloc fast path) and optional wire stats.
+fn pack_state_b_chunk_into(
     frames: &mut VecDeque<RawFrame>,
     high_watermark: bool,
+    encode_buf: &mut BytesMut,
+    wire_counters: Option<&CarrierWireCounters>,
 ) -> Result<Option<(Bytes, Vec<(FrameType, u32, usize)>)>, FrameError> {
     if frames.is_empty() {
         return Ok(None);
     }
 
-    let mut taken: Vec<RawFrame> = Vec::new();
+    let mut taken: Vec<RawFrame> = Vec::with_capacity(4);
     let mut total = 0usize;
 
     while let Some(front) = frames.front() {
@@ -957,49 +1079,40 @@ pub fn pack_state_b_chunk_with_lens(
     }
 
     if taken.is_empty() {
-        // Single frame somehow exceeded 16,375B; cannot happen for bounded STREAM_DATA/OPEN,
-        // return None so caller falls back cleanly without spinning.
         return Ok(None);
     }
 
     let rem = STATE_B_H2_DATA_PAYLOAD - total;
     if rem > 0 {
         if rem < BASE_HEADER_LEN {
-            // Fold `1 <= rem < 12` into the last taken frame's `pad_len` (P0-3!)
             let last = taken.last_mut().unwrap();
             let already_ext = (last.flags & FLAG_EXT_PAD) != 0 || last.pad_len > 255;
             if already_ext || (last.pad_len as usize + rem) <= 255 {
                 last.pad_len += rem as u16;
             } else if rem >= 2 {
-                // Crossing 255 -> 256+ adds 2 bytes for ExtPadLen
                 last.flags |= FLAG_EXT_PAD;
                 last.pad_len += (rem - 2) as u16;
-            } else {
-                // rem == 1 && pad_len == 255: push last back if possible, else pad via CHAFF when !hw
-                if taken.len() > 1 {
-                    let popped = taken.pop().unwrap();
-                    let new_rem = rem + popped.encoded_len();
-                    frames.push_front(popped);
-                    if !high_watermark && new_rem >= BASE_HEADER_LEN {
-                        taken.push(make_chaff_frame(new_rem - BASE_HEADER_LEN));
-                    } else {
-                        for f in taken.into_iter().rev() {
-                            frames.push_front(f);
-                        }
-                        return Ok(None);
-                    }
+            } else if taken.len() > 1 {
+                let popped = taken.pop().unwrap();
+                let new_rem = rem + popped.encoded_len();
+                frames.push_front(popped);
+                if !high_watermark && new_rem >= BASE_HEADER_LEN {
+                    taken.push(make_chaff_frame(new_rem - BASE_HEADER_LEN));
                 } else {
                     for f in taken.into_iter().rev() {
                         frames.push_front(f);
                     }
                     return Ok(None);
                 }
+            } else {
+                for f in taken.into_iter().rev() {
+                    frames.push_front(f);
+                }
+                return Ok(None);
             }
         } else if !high_watermark {
-            // rem >= 12 and not in high-watermark: exact CHAFF_NOISE filler
             taken.push(make_chaff_frame(rem - BASE_HEADER_LEN));
         } else {
-            // High-watermark forbids CHAFF_NOISE (§7.3): put frames back so caller exits B & flushes
             for f in taken.into_iter().rev() {
                 frames.push_front(f);
             }
@@ -1007,10 +1120,15 @@ pub fn pack_state_b_chunk_with_lens(
         }
     }
 
-    let mut out = BytesMut::with_capacity(STATE_B_H2_DATA_PAYLOAD);
+    if let Some(wc) = wire_counters {
+        wc.record_frames(&taken);
+    }
+
+    encode_buf.clear();
+    encode_buf.reserve(STATE_B_H2_DATA_PAYLOAD);
     let mut meta = Vec::with_capacity(taken.len());
     for f in &taken {
-        f.encode(&mut out)?;
+        f.encode(encode_buf)?;
         let data_len = if f.frame_type == FrameType::StreamData {
             f.payload.len()
         } else {
@@ -1018,8 +1136,18 @@ pub fn pack_state_b_chunk_with_lens(
         };
         meta.push((f.frame_type, f.stream_id, data_len));
     }
-    debug_assert_eq!(out.len(), STATE_B_H2_DATA_PAYLOAD);
-    Ok(Some((out.freeze(), meta)))
+    debug_assert_eq!(encode_buf.len(), STATE_B_H2_DATA_PAYLOAD);
+    Ok(Some((encode_buf.split().freeze(), meta)))
+}
+
+/// Pack queued non-control frames into an EXACT `16,375 B` State B H2 DATA payload,
+/// returning `(FrameType, stream_id, stream_data_payload_len)` for exact `poll_flush` tracking.
+pub fn pack_state_b_chunk_with_lens(
+    frames: &mut VecDeque<RawFrame>,
+    high_watermark: bool,
+) -> Result<Option<(Bytes, Vec<(FrameType, u32, usize)>)>, FrameError> {
+    let mut tmp = BytesMut::with_capacity(STATE_B_H2_DATA_PAYLOAD);
+    pack_state_b_chunk_into(frames, high_watermark, &mut tmp, None)
 }
 
 /// P1-g / F4: Pack queued business frames into one State A RTCD slot of target size `slot_bytes`:
@@ -1778,6 +1906,9 @@ struct SharedCarrierState {
     last_activity: Instant,
     /// Negotiated wire protocol version (`0x01` or `0x03`).
     protocol_version: u8,
+    /// Soft connection-lifetime retirement flag (v1.5 P1-1): once true, pool stops allocating NEW
+    /// streams to this carrier while existing active streams run to natural completion (0 forced RST!).
+    soft_retired: bool,
 }
 
 impl SharedCarrierState {
@@ -2273,16 +2404,27 @@ impl KiteClientCarrier {
             false
         };
 
-        // Release preface coalescing and spawn the H2 driver now!
-        preface_coalesce.release();
+        // Release preface coalescing ONLY after EarlyEnvelope is queued when synchronous (P0-2)
+        if sent_sync {
+            preface_coalesce.release();
+        }
         let (conn_abort, abort_rx) = ConnectionAbortHandle::new();
         let (win_expand_tx, win_expand_rx) = oneshot::channel::<()>();
         match pending_conn {
             PendingH2Conn::Rustls(mut conn) => {
                 tokio::spawn(async move {
                     let mut expand_rx = Some(win_expand_rx);
+                    let mut pending_stream_win_expand = false;
                     tokio::pin!(abort_rx);
                     loop {
+                        if pending_stream_win_expand {
+                            match conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW) {
+                                Ok(()) => pending_stream_win_expand = false,
+                                Err(e) => {
+                                    tracing::debug!(error = %e, "client rustls set_initial_window_size awaiting SETTINGS ACK");
+                                }
+                            }
+                        }
                         tokio::select! {
                             biased;
                             _ = &mut abort_rx => break,
@@ -2295,9 +2437,22 @@ impl KiteClientCarrier {
                             }, if expand_rx.is_some() => {
                                 expand_rx = None;
                                 conn.set_target_window_size(H2_V1_2_INITIAL_CONN_WINDOW);
-                                let _ = conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW);
+                                if let Err(e) = conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW) {
+                                    tracing::warn!(error = %e, "client rustls post-handshake set_initial_window_size failed; will retry after SETTINGS ACK");
+                                    pending_stream_win_expand = true;
+                                }
                             }
-                            _ = &mut conn => break,
+                            res = poll_fn(|cx| {
+                                if pending_stream_win_expand {
+                                    if conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW).is_ok() {
+                                        pending_stream_win_expand = false;
+                                    }
+                                }
+                                Pin::new(&mut conn).poll(cx)
+                            }) => {
+                                let _ = res;
+                                break;
+                            }
                         }
                     }
                 });
@@ -2306,8 +2461,17 @@ impl KiteClientCarrier {
             PendingH2Conn::Btls(mut conn) => {
                 tokio::spawn(async move {
                     let mut expand_rx = Some(win_expand_rx);
+                    let mut pending_stream_win_expand = false;
                     tokio::pin!(abort_rx);
                     loop {
+                        if pending_stream_win_expand {
+                            match conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW) {
+                                Ok(()) => pending_stream_win_expand = false,
+                                Err(e) => {
+                                    tracing::debug!(error = %e, "client btls set_initial_window_size awaiting SETTINGS ACK");
+                                }
+                            }
+                        }
                         tokio::select! {
                             biased;
                             _ = &mut abort_rx => break,
@@ -2320,9 +2484,22 @@ impl KiteClientCarrier {
                             }, if expand_rx.is_some() => {
                                 expand_rx = None;
                                 conn.set_target_window_size(H2_V1_2_INITIAL_CONN_WINDOW);
-                                let _ = conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW);
+                                if let Err(e) = conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW) {
+                                    tracing::warn!(error = %e, "client btls post-handshake set_initial_window_size failed; will retry after SETTINGS ACK");
+                                    pending_stream_win_expand = true;
+                                }
                             }
-                            _ = &mut conn => break,
+                            res = poll_fn(|cx| {
+                                if pending_stream_win_expand {
+                                    if conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW).is_ok() {
+                                        pending_stream_win_expand = false;
+                                    }
+                                }
+                                Pin::new(&mut conn).poll(cx)
+                            }) => {
+                                let _ = res;
+                                break;
+                            }
                         }
                     }
                 });
@@ -2330,6 +2507,7 @@ impl KiteClientCarrier {
         }
 
         if !sent_sync {
+            preface_coalesce.release();
             let mut progress = WriteProgressTracker::new(
                 Arc::clone(&tls_written_counter),
                 CARRIER_CONNECT_TIMEOUT,
@@ -2725,6 +2903,7 @@ impl KiteClientCarrier {
             conn_abort,
             last_activity: now,
             protocol_version: PROTOCOL_VERSION_V1_2,
+            soft_retired: false,
         }));
 
         let early_stream = early_stream_parts.map(|(ev_rx, send_buf)| {
@@ -2778,6 +2957,7 @@ impl KiteClientCarrier {
                 io_wake,
                 shape_adv,
                 conn_lifetime_enabled,
+                None,
             )
             .await;
         });
@@ -2895,6 +3075,7 @@ impl KiteClientCarrier {
             conn_abort,
             last_activity: Instant::now(),
             protocol_version,
+            soft_retired: false,
         }));
 
         let reader_shared = Arc::clone(&shared);
@@ -2935,6 +3116,101 @@ impl KiteClientCarrier {
                 None,
                 ShapeAdvConfig::default(),
                 false,
+                None,
+            )
+            .await;
+        });
+
+        Self {
+            cmd_tx,
+            writer_notify,
+            shared,
+            _h2_client: Arc::new(h2_client),
+            noise_ctrl: None,
+        }
+    }
+
+    /// Build a client carrier from already-established H2 channel streams with explicit `ShapeAdvConfig`
+    /// and connection-lifetime soft-retirement toggle (v1.5 P1-1 / P1-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_h2_channel_streams_v1_5(
+        h2_client: h2::client::SendRequest<Bytes>,
+        send_stream: h2::SendStream<Bytes>,
+        recv_stream: h2::RecvStream,
+        tls_written_counter: Arc<AtomicU64>,
+        conn_abort: ConnectionAbortHandle,
+        manifest: TierManifest,
+        shaping_enabled: bool,
+        protocol_version: u8,
+        shape_adv: ShapeAdvConfig,
+        conn_lifetime_enabled: bool,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let writer_notify = Arc::new(Notify::new());
+        let global_budget = GlobalCreditBudget::new();
+        let shared = Arc::new(Mutex::new(SharedCarrierState {
+            validator: CarrierValidator::new_with_version(
+                EndpointRole::Client,
+                None,
+                protocol_version,
+            ),
+            stream_sinks: HashMap::new(),
+            stream_send_bufs: HashMap::new(),
+            ready_send_sids: VecDeque::new(),
+            udp_sids: HashSet::new(),
+            credit_pending_sids: HashSet::new(),
+            active_flush_waiters: Arc::new(AtomicUsize::new(0)),
+            lowat_ctrl: CarrierLowatControl::default(),
+            pending_stream_reservations: 0,
+            pending_udp_reservations: 0,
+            max_pending_opens: manifest.max_pending_admission,
+            shaping_enabled,
+            global_budget,
+            conn_abort,
+            last_activity: Instant::now(),
+            protocol_version,
+            soft_retired: false,
+        }));
+
+        let reader_shared = Arc::clone(&shared);
+        let reader_cmd = cmd_tx.clone();
+        let reader_notify = Arc::clone(&writer_notify);
+        tokio::spawn(async move {
+            run_carrier_reader(
+                recv_stream,
+                reader_shared,
+                reader_cmd,
+                reader_notify,
+                None,
+                None,
+                None,
+                Bytes::new(),
+            )
+            .await;
+        });
+
+        let writer_shared = Arc::clone(&shared);
+        let wn = Arc::clone(&writer_notify);
+        let progress = WriteProgressTracker::new(
+            tls_written_counter,
+            Duration::from_millis(CONTROL_ZERO_PROGRESS_TIMEOUT_MS),
+        );
+        let rng = StdRng::from_entropy();
+        tokio::spawn(async move {
+            run_carrier_writer(
+                send_stream,
+                cmd_rx,
+                wn,
+                writer_shared,
+                progress,
+                manifest,
+                shaping_enabled,
+                EndpointRole::Client,
+                rng,
+                None,
+                shape_adv,
+                conn_lifetime_enabled,
+                None,
             )
             .await;
         });
@@ -2955,7 +3231,7 @@ impl KiteClientCarrier {
             return None;
         }
         let mut st = self.shared.lock().unwrap();
-        if st.validator.drain_deadline.is_some() || st.validator.stream_id_exhausted {
+        if st.soft_retired || st.validator.drain_deadline.is_some() || st.validator.stream_id_exhausted {
             return None;
         }
         let used = st.validator.active_streams.len() + st.pending_stream_reservations;
@@ -2987,6 +3263,7 @@ impl KiteClientCarrier {
         }
         let mut st = self.shared.lock().unwrap();
         if st.protocol_version < PROTOCOL_VERSION_V1_1
+            || st.soft_retired
             || st.validator.drain_deadline.is_some()
             || st.validator.stream_id_exhausted
         {
@@ -3180,6 +3457,12 @@ impl KiteClientCarrier {
         self.cmd_tx.is_closed()
     }
 
+    /// Returns true once soft connection-lifetime retirement has started (v1.5 P1-1):
+    /// pool stops assigning NEW streams, while existing active streams run to natural completion!
+    pub fn is_retiring(&self) -> bool {
+        self.shared.lock().unwrap().soft_retired
+    }
+
     /// Last activity timestamp on this carrier (for K-4 idle carrier reclamation).
     pub fn last_activity(&self) -> Instant {
         self.shared.lock().unwrap().last_activity
@@ -3348,6 +3631,46 @@ impl KiteServerCarrier {
         lowat_ctrl: CarrierLowatControl,
         io_wake: Option<IoWakeHandle>,
     ) -> (Self, mpsc::UnboundedReceiver<IncomingKiteStream>) {
+        Self::spawn_with_v3_prelude_and_controls_and_stats(
+            send_stream,
+            recv_stream,
+            tls_written_counter,
+            conn_abort,
+            manifest,
+            shaping_enabled,
+            global_budget,
+            rng_seed,
+            stall_timeout,
+            protocol_version,
+            prelude_frame,
+            prelude_tail,
+            lowat_ctrl,
+            io_wake,
+            ShapeAdvConfig::default(),
+            None,
+        )
+    }
+
+    /// Server-side v1.5 carrier spawner wired with configurable `ShapeAdvConfig` and `/stats` wire counters (P1-5).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_v3_prelude_and_controls_and_stats(
+        send_stream: h2::SendStream<Bytes>,
+        recv_stream: h2::RecvStream,
+        tls_written_counter: Arc<AtomicU64>,
+        conn_abort: ConnectionAbortHandle,
+        manifest: TierManifest,
+        shaping_enabled: bool,
+        global_budget: Arc<GlobalCreditBudget>,
+        rng_seed: Option<u64>,
+        stall_timeout: Duration,
+        protocol_version: u8,
+        prelude_frame: Option<RawFrame>,
+        prelude_tail: Bytes,
+        lowat_ctrl: CarrierLowatControl,
+        io_wake: Option<IoWakeHandle>,
+        shape_adv: ShapeAdvConfig,
+        wire_counters: Option<Arc<CarrierWireCounters>>,
+    ) -> (Self, mpsc::UnboundedReceiver<IncomingKiteStream>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let writer_notify = Arc::new(Notify::new());
         if let Some(ref w) = io_wake {
@@ -3375,6 +3698,7 @@ impl KiteServerCarrier {
             conn_abort,
             last_activity: Instant::now(),
             protocol_version,
+            soft_retired: false,
         }));
 
         let reader_shared = Arc::clone(&shared);
@@ -3413,8 +3737,9 @@ impl KiteServerCarrier {
                 EndpointRole::Server,
                 rng,
                 io_wake,
-                ShapeAdvConfig::default(),
+                shape_adv,
                 false,
+                wire_counters,
             )
             .await;
         });
@@ -3549,6 +3874,9 @@ pub struct KiteStream {
     reset_err: Option<ErrCode>,
     first_data_delivered: bool,
     write_closed: bool,
+    /// Per-stream latency timestamps for P2-1 diagnostics (OPEN enqueued / written / first response byte).
+    open_enqueued_at: Instant,
+    first_byte_logged: bool,
 }
 
 impl KiteStream {
@@ -3576,6 +3904,8 @@ impl KiteStream {
             reset_err: None,
             first_data_delivered: false,
             write_closed: false,
+            open_enqueued_at: Instant::now(),
+            first_byte_logged: false,
         }
     }
 
@@ -3696,6 +4026,15 @@ impl AsyncRead for KiteStream {
                     let take = buf.remaining().min(self.read_buf.len());
                     let chunk = self.read_buf.split_to(take);
                     buf.put_slice(&chunk);
+                    if !self.first_byte_logged && self.role == EndpointRole::Client {
+                        self.first_byte_logged = true;
+                        let first_byte_ms = self.open_enqueued_at.elapsed().as_secs_f64() * 1000.0;
+                        tracing::debug!(
+                            stream_id = self.stream_id,
+                            first_byte_ms = first_byte_ms,
+                            "kite stream first response byte delivered"
+                        );
+                    }
                     self.account_upper_delivery(take);
                     return Poll::Ready(Ok(()));
                 }
@@ -3740,6 +4079,12 @@ impl AsyncWrite for KiteStream {
             return Poll::Ready(Ok(0));
         }
 
+        let high_wm = self.shared.lock().unwrap().global_budget.is_high_watermark();
+        let max_buf = if high_wm {
+            MAX_STREAM_SEND_BUF_HIGH_WM
+        } else {
+            MAX_STREAM_SEND_BUF
+        };
         let mut sb = self.send_buf.lock().unwrap();
         if let Some(kind) = sb.closed_err {
             return Poll::Ready(Err(io::Error::new(kind, "kite stream closed")));
@@ -3750,12 +4095,12 @@ impl AsyncWrite for KiteStream {
                 "kite stream write half closed",
             )));
         }
-        if sb.buffered_bytes >= MAX_STREAM_SEND_BUF {
+        if sb.buffered_bytes >= max_buf {
             sb.write_waker = Some(cx.waker().clone());
             return Poll::Pending;
         }
 
-        let space = MAX_STREAM_SEND_BUF - sb.buffered_bytes;
+        let space = max_buf - sb.buffered_bytes;
         let n = buf.len().min(space);
         sb.chunks.push_back(Bytes::copy_from_slice(&buf[..n]));
         sb.buffered_bytes += n;
@@ -4387,6 +4732,7 @@ async fn run_carrier_writer(
     io_wake: Option<IoWakeHandle>,
     shape_adv: ShapeAdvConfig,
     conn_lifetime_enabled: bool,
+    wire_counters: Option<Arc<CarrierWireCounters>>,
 ) {
     let mut scheduler = TrafficScheduler::new(manifest.clone(), shaping_enabled);
     let mut pending_opens: PendingAdmissionQueue<PendingOpenEntry> =
@@ -4463,7 +4809,7 @@ async fn run_carrier_writer(
         }
 
         let now = Instant::now();
-        let (high_wm, next_credit_dl, any_flush_waiter, next_udp_stall_dl) = {
+        let (high_wm, next_credit_dl, _any_flush_waiter, next_udp_stall_dl, is_soft_retired) = {
             let mut st = shared.lock().unwrap();
             let hw = st.global_budget.is_high_watermark();
             // v1.1 P1-3 + v1.2 R-1: Event-driven credit fallback with exponential backoff (0 spin!)
@@ -4494,18 +4840,28 @@ async fn run_carrier_writer(
             };
             let flush_wait = st.has_any_flush_waiter();
             let udp_stall_dl = st.next_udp_stall_deadline();
-            (hw, final_dl, flush_wait, udp_stall_dl)
+            let sr = st.soft_retired;
+            (hw, final_dl, flush_wait, udp_stall_dl, sr)
         };
 
         // 2. Pull newly buffered payload/FIN from active streams' bounded StreamSendBuffers.
-        // v1.2 P0 #4: Always pull UDP streams into `udp_data_queue` (even while TCP is in State A!),
-        // and pull TCP streams into `data_queue` whenever not holding bytes for State A slot packing.
+        // v1.5 P1-5: When in State B bulk shaping (`!high_wm`), hold partial TCP reads (< 16,363 B)
+        // in `sb.chunks` until they coalesce to exact `16,363 B`, stream FIN, or 10 ms tail wait!
+        // This cuts State B CHAFF overhead from 1.25x -> ~1.005x (well under the <= 1.05 target!).
         let pull_tcp = !shaping_enabled || !matches!(scheduler.state, ShapingState::StateA { .. });
         let check_udp_stalls = next_udp_stall_dl.is_some_and(|dl| now >= dl);
+        let state_b_tail_wait_elapsed = state_b_flush_deadline.is_some_and(|dl| now >= dl);
+        let hold_partial_tcp = shaping_enabled
+            && scheduler.is_state_b()
+            && !high_wm
+            && !state_b_tail_wait_elapsed;
+        let mut held_partial_tcp = false;
         pull_stream_send_buffers(
             &shared,
             pull_tcp,
             check_udp_stalls,
+            hold_partial_tcp,
+            &mut held_partial_tcp,
             &mut data_queue,
             &mut data_queue_bytes,
             &mut udp_data_queue,
@@ -4517,6 +4873,9 @@ async fn run_carrier_writer(
             &mut progress,
             now,
         );
+        if held_partial_tcp && state_b_flush_deadline.is_none() {
+            state_b_flush_deadline = Some(now + STATE_B_PARTIAL_COALESCE_WAIT);
+        }
 
         // 3. Expire any client PendingAdmissionQueue items past 1,500 ms (local-only failure, unnumbered)
         for (_, _, _, _res, reply) in pending_opens.expire(now) {
@@ -4541,13 +4900,14 @@ async fn run_carrier_writer(
         } else {
             match scheduler.state {
                 ShapingState::StateC => {
-                    // v1.3 #9: On a warmed v1.2/v1.3 (`tier_id >= 2`) client carrier with a single OPEN,
-                    // skip State A coalesce wait and emit immediately with U[0,255] padding (cuts warm latency to ~1 RTT!).
+                    // v1.5 P2-1: On a warmed v1.2/v1.3/v1.5 (`tier_id >= 2`) client carrier with a
+                    // single OPEN (and <= 4 KiB queued data), skip State A coalesce wait and emit
+                    // immediately with U[0,255] padding (cuts warm latency to ~1 RTT!).
                     if role == EndpointRole::Client
                         && manifest.tier_id >= 2
                         && has_sent_any_frame
                         && pending_opens.len() == 1
-                        && data_queue.is_empty()
+                        && data_queue_bytes <= 4_096
                     {
                         if let Some(entry) = pending_opens.pop_front() {
                             admit_client_open(
@@ -4725,10 +5085,13 @@ async fn run_carrier_writer(
                             } else {
                                 state_a_rt = None;
                                 // F4: Immediately pull any residual StreamSendBuffer bytes on StateA -> StateC exit
+                                let mut _held = false;
                                 pull_stream_send_buffers(
                                     &shared,
                                     true,
                                     false,
+                                    false,
+                                    &mut _held,
                                     &mut data_queue,
                                     &mut data_queue_bytes,
                                     &mut udp_data_queue,
@@ -4780,28 +5143,17 @@ async fn run_carrier_writer(
             }
         }
 
-        // 4b. Kite v1.4 L2 connection lifetime cap: gracefully emit CARRIER_DRAIN(15_000) on expiry
+        // 4b. Kite v1.5 P1-1 soft connection-lifetime retirement:
+        // On expiry, mark `soft_retired = true` so the pool stops assigning NEW streams,
+        // while existing active streams (SSH/WebSocket/voice/games) run to natural completion
+        // with ZERO forced RST! Carrier closes cleanly via H2 END_STREAM only once active_empty!
+        let mut soft_retired_now = is_soft_retired;
         if let Some(life_dl) = conn_lifetime_deadline {
             if now >= life_dl {
                 conn_lifetime_deadline = None;
-                let should_drain = {
-                    let mut st = shared.lock().unwrap();
-                    if st.validator.drain_deadline.is_none() {
-                        st.validator.apply_drain(15_000, now);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if should_drain {
-                    if control_queue.is_empty() {
-                        progress.anchor_control_queued(now);
-                    }
-                    control_queue.push_back(QueuedControlFrame {
-                        stream_id: 0,
-                        frame: make_carrier_drain_frame(15_000),
-                    });
-                }
+                shared.lock().unwrap().soft_retired = true;
+                soft_retired_now = true;
+                tracing::debug!("kite carrier soft-retired at connection lifetime; existing streams preserved");
             }
         }
 
@@ -4891,11 +5243,23 @@ async fn run_carrier_writer(
                 in_flight = Some(fl);
             }
         } else if !control_queue.is_empty() {
+            // v1.5 P0-2: Synchronously pre-reserve `front_len + pad_headroom` BEFORE writing so
+            // control frames never emit with starved 0 padding when peer window is ample, while
+            // still preempting immediately whenever peer window is tight (`avail > 0`, P1-b)!
+            let front_len = control_queue
+                .front()
+                .map(|c| c.frame.encoded_len())
+                .unwrap_or(1);
+            let ctrl_pad_headroom = if high_wm { 0 } else { 128 };
+            let desired = front_len
+                .saturating_add(ctrl_pad_headroom)
+                .min(STATE_B_H2_DATA_PAYLOAD);
+            if send_stream.capacity() < desired {
+                send_stream.reserve_capacity(desired);
+            }
             let avail = send_stream.capacity();
             if avail > 0 {
                 let budget = avail.min(STATE_B_H2_DATA_PAYLOAD);
-                // v1.2 P1 #13 + v1.3 #4: Coalesce queued control frames and add U[0, 128] padding
-                // whenever `!high_wm` — even when `shaping_enabled == false` — eliminating R2/R5 fixed lengths!
                 let mut batch: Vec<RawFrame> = Vec::new();
                 let mut first_ctrl_sid = 0u32;
                 let mut total_len = 0usize;
@@ -4923,6 +5287,9 @@ async fn run_carrier_writer(
                             total_len += pad as usize;
                         }
                     }
+                }
+                if let Some(ref wc) = wire_counters {
+                    wc.record_frames(&batch);
                 }
                 encode_buf.clear();
                 encode_buf.reserve(total_len);
@@ -4958,71 +5325,57 @@ async fn run_carrier_writer(
                 }
                 continue;
             } else {
-                // v1.3 #4: Reserve enough capacity for coalescing + U[0, 128] random padding!
-                // Otherwise h2 grants exact `flen` (`avail == total_len`), starving padding to 0!
-                let need = control_queue
-                    .front()
-                    .map(|c| c.frame.encoded_len())
-                    .unwrap_or(1)
-                    .saturating_add(128)
-                    .min(STATE_B_H2_DATA_PAYLOAD);
-                want_capacity = Some(need);
+                want_capacity = Some(desired.max(1));
             }
         } else {
             progress.disarm_control_timer();
 
-            // v1.2 P0 #4 + v1.3 #4/#10: Dedicated high-priority UDP lane preempts TCP State A, B, C!
-            // Coalesces multiple queued UDP frames up to 16,375 B AND randomizes U[0, 255] padding on
-            // BOTH shaping ON and shaping OFF when `!high_wm` (kills the 1247 B 99.6% DPI fixed-length signature!).
+            // v1.5 P0-2 + P2-2: Dedicated high-priority UDP lane preempts TCP State A/B/C!
+            // - Single-frame direct write with immediate flush (eliminates multi-datagram coalescing jitter!)
+            // - Pre-reserves `flen + 255` capacity BEFORE writing so UDP frames NEVER emit starved fixed
+            //   lengths (kills both 1247 B and 1256 B fixed-length signatures across shaping ON & OFF!).
             if !udp_data_queue.is_empty() {
+                let front_len = udp_data_queue
+                    .front()
+                    .map(|f| f.encoded_len())
+                    .unwrap_or(1);
+                let udp_pad_headroom = if high_wm { 0 } else { 255 };
+                let desired = front_len
+                    .saturating_add(udp_pad_headroom)
+                    .min(STATE_B_H2_DATA_PAYLOAD);
+                if send_stream.capacity() < desired {
+                    send_stream.reserve_capacity(desired);
+                }
                 let avail = send_stream.capacity();
-                if avail > 0 {
+                if avail >= front_len && avail > 0 {
                     let budget = avail.min(STATE_B_H2_DATA_PAYLOAD);
-                    let mut batch: Vec<RawFrame> = Vec::new();
-                    let mut meta: Vec<(FrameType, u32, usize)> = Vec::new();
-                    let mut total_len = 0usize;
-                    while let Some(front) = udp_data_queue.front() {
-                        let flen = front.encoded_len();
-                        if !batch.is_empty() && total_len + flen > budget {
-                            break;
-                        }
-                        let frame = udp_data_queue.pop_front().unwrap();
-                        udp_data_queue_bytes = udp_data_queue_bytes.saturating_sub(flen);
-                        let data_len = if frame.frame_type == FrameType::StreamData {
-                            frame.payload.len()
-                        } else {
-                            0
-                        };
-                        meta.push((frame.frame_type, frame.stream_id, data_len));
-                        total_len += flen;
-                        batch.push(frame);
-                        if total_len >= budget {
-                            break;
+                    let mut frame = udp_data_queue.pop_front().unwrap();
+                    let flen = frame.encoded_len();
+                    udp_data_queue_bytes = udp_data_queue_bytes.saturating_sub(flen);
+                    let data_len = if frame.frame_type == FrameType::StreamData {
+                        frame.payload.len()
+                    } else {
+                        0
+                    };
+                    let meta = vec![(frame.frame_type, frame.stream_id, data_len)];
+                    let mut total_len = flen;
+                    if !high_wm && total_len < budget {
+                        let max_extra = (budget - total_len).min(255);
+                        if max_extra > 0
+                            && frame.pad_len == 0
+                            && (frame.flags & FLAG_EXT_PAD) == 0
+                        {
+                            let pad = rng.gen_range(0..=max_extra as u16);
+                            frame.pad_len = pad;
+                            total_len += pad as usize;
                         }
                     }
-                    if !high_wm && total_len < budget {
-                        if let Some(last) = batch.last_mut() {
-                            let max_extra = (budget - total_len).min(255);
-                            if max_extra > 0
-                                && last.pad_len == 0
-                                && (last.flags & FLAG_EXT_PAD) == 0
-                            {
-                                let pad = rng.gen_range(0..=max_extra as u16);
-                                last.pad_len = pad;
-                                total_len += pad as usize;
-                            }
-                        }
+                    if let Some(ref wc) = wire_counters {
+                        wc.record_frames(std::slice::from_ref(&frame));
                     }
                     encode_buf.clear();
                     encode_buf.reserve(total_len);
-                    let mut encode_ok = true;
-                    for frame in &batch {
-                        if frame.encode(&mut encode_buf).is_err() {
-                            encode_ok = false;
-                            break;
-                        }
-                    }
-                    if !encode_ok {
+                    if frame.encode(&mut encode_buf).is_err() {
                         shared.lock().unwrap().close_all_streams();
                         return;
                     }
@@ -5055,9 +5408,7 @@ async fn run_carrier_writer(
                     }
                     continue;
                 } else {
-                    // v1.3 #4: Reserve full 16,375 B window so UDP batches coalesce AND always have
-                    // headroom for U[0, 255] random padding (fixes 1247 B 99.6% DPI signature!).
-                    want_capacity = Some(STATE_B_H2_DATA_PAYLOAD);
+                    want_capacity = Some(desired.max(1));
                 }
             } else if !state_a_emit_queue.is_empty() {
                 // v1.3 #4: Coalesce all frames belonging to the State A slot into ONE H2 DATA write!
@@ -5084,6 +5435,9 @@ async fn run_carrier_writer(
                         if total_len >= budget {
                             break;
                         }
+                    }
+                    if let Some(ref wc) = wire_counters {
+                        wc.record_frames(&batch);
                     }
                     encode_buf.clear();
                     encode_buf.reserve(total_len);
@@ -5130,21 +5484,17 @@ async fn run_carrier_writer(
                     want_capacity = Some(STATE_B_H2_DATA_PAYLOAD);
                 }
             } else if scheduler.is_state_b() && !data_queue.is_empty() {
-                // v1.3 #8: Remove 256 KiB flush tail! Even when `any_flush_waiter` is true, wait up to 2 ms
-                // (vs 10 ms otherwise) before padding a partial State B frame so back-to-back bulk chunks
-                // coalesce into full 16,375 B records without CHAFF overhead!
+                // v1.5 P1-5: Tail frame padding ONLY when stream has FIN queued OR upstream waited >= 10 ms!
+                // Never break State B full-frame coalescing on brief 2 ms mid-bulk pauses!
+                let has_fin_in_queue = data_queue.iter().any(|f| f.frame_type == FrameType::StreamFin);
                 let ready_to_pack = data_queue_bytes >= STATE_B_H2_DATA_PAYLOAD
                     || high_wm
                     || drain_deadline.is_some()
+                    || has_fin_in_queue
                     || state_b_flush_deadline.is_some_and(|dl| now >= dl);
 
                 if !ready_to_pack {
-                    let wait = if any_flush_waiter {
-                        Duration::from_millis(2)
-                    } else {
-                        STATE_B_PARTIAL_COALESCE_WAIT
-                    };
-                    let desired = now + wait;
+                    let desired = now + STATE_B_PARTIAL_COALESCE_WAIT;
                     state_b_flush_deadline = Some(match state_b_flush_deadline {
                         Some(cur) => cur.min(desired),
                         None => desired,
@@ -5153,11 +5503,12 @@ async fn run_carrier_writer(
                     state_b_flush_deadline = None;
                     let is_v1_4_tail = use_continuous_v1_4 && data_queue_bytes < STATE_B_H2_DATA_PAYLOAD;
                     if is_v1_4_tail {
-                        // Kite v1.4 §3: State B tail adds ONLY U[0, tail_pad_max] (<= 255 B), NEVER inflating a small tail to 16,375 B!
-                        let target_len = if high_wm {
-                            data_queue_bytes.min(STATE_B_H2_DATA_PAYLOAD)
-                        } else {
+                        // Kite v1.5 P1-5: Tail padding applied ONLY on FIN or >=10ms upstream wait (<= 255 B).
+                        let allow_tail_pad = !high_wm && (has_fin_in_queue || state_b_tail_wait_elapsed);
+                        let target_len = if allow_tail_pad {
                             shape_adv.tail_frame_len(&mut rng, data_queue_bytes)
+                        } else {
+                            data_queue_bytes.min(STATE_B_H2_DATA_PAYLOAD)
                         };
                         let avail = send_stream.capacity();
                         if avail >= target_len && avail > 0 {
@@ -5184,7 +5535,7 @@ async fn run_carrier_writer(
                                     break;
                                 }
                             }
-                            if !high_wm && total_len < budget {
+                            if allow_tail_pad && total_len < budget {
                                 let pad = (budget - total_len).min(shape_adv.tail_pad_max);
                                 if let Some(last) = batch.last_mut() {
                                     if pad > 0 && last.pad_len == 0 && (last.flags & FLAG_EXT_PAD) == 0 {
@@ -5192,6 +5543,9 @@ async fn run_carrier_writer(
                                         total_len += pad;
                                     }
                                 }
+                            }
+                            if let Some(ref wc) = wire_counters {
+                                wc.record_frames(&batch);
                             }
                             encode_buf.clear();
                             encode_buf.reserve(total_len);
@@ -5227,34 +5581,53 @@ async fn run_carrier_writer(
                             want_capacity = Some(target_len.max(1).min(STATE_B_H2_DATA_PAYLOAD));
                         }
                     } else if send_stream.capacity() >= STATE_B_H2_DATA_PAYLOAD {
-                        match pack_state_b_chunk_with_lens(&mut data_queue, high_wm) {
-                            Ok(Some((chunk_16375, meta))) => {
-                                data_queue_bytes = data_queue.iter().map(|f| f.encoded_len()).sum();
-                                if send_stream.send_data(chunk_16375, false).is_err() {
+                        // v1.5 P1-3/P1-4: Multi-frame State B burst (up to 8 full 16,375 B frames per tick)
+                        // using reusable `encode_buf` slab (cuts mutex acquisitions & per-frame allocs by 8x!).
+                        let mut burst_sent = 0usize;
+                        let mut exited_to_c = false;
+                        while burst_sent < 8
+                            && !data_queue.is_empty()
+                            && (burst_sent == 0 || data_queue_bytes >= STATE_B_H2_DATA_PAYLOAD)
+                            && send_stream.capacity() >= STATE_B_H2_DATA_PAYLOAD
+                        {
+                            match pack_state_b_chunk_into(
+                                &mut data_queue,
+                                high_wm,
+                                &mut encode_buf,
+                                wire_counters.as_deref(),
+                            ) {
+                                Ok(Some((chunk_16375, meta))) => {
+                                    data_queue_bytes = data_queue.iter().map(|f| f.encoded_len()).sum();
+                                    if send_stream.send_data(chunk_16375, false).is_err() {
+                                        shared.lock().unwrap().close_all_streams();
+                                        return;
+                                    }
+                                    has_sent_any_frame = true;
+                                    reserved_target = 0;
+                                    burst_sent += 1;
+                                    on_frames_emitted(
+                                        &meta,
+                                        &shared,
+                                        &mut queued_open_sids,
+                                        &mut deferred_after_open,
+                                        &mut control_queue,
+                                        &mut progress,
+                                        Instant::now(),
+                                    );
+                                }
+                                Ok(None) => {
+                                    scheduler.state = ShapingState::StateC;
+                                    exited_to_c = true;
+                                    break;
+                                }
+                                Err(_) => {
                                     shared.lock().unwrap().close_all_streams();
                                     return;
                                 }
-                                has_sent_any_frame = true;
-                                reserved_target = 0;
-                                on_frames_emitted(
-                                    &meta,
-                                    &shared,
-                                    &mut queued_open_sids,
-                                    &mut deferred_after_open,
-                                    &mut control_queue,
-                                    &mut progress,
-                                    Instant::now(),
-                                );
-                                continue;
                             }
-                            Ok(None) => {
-                                scheduler.state = ShapingState::StateC;
-                                continue;
-                            }
-                            Err(_) => {
-                                shared.lock().unwrap().close_all_streams();
-                                return;
-                            }
+                        }
+                        if burst_sent > 0 || exited_to_c {
+                            continue;
                         }
                     } else {
                         want_capacity = Some(STATE_B_H2_DATA_PAYLOAD);
@@ -5288,6 +5661,9 @@ async fn run_carrier_writer(
                         if total_len >= budget {
                             break;
                         }
+                    }
+                    if let Some(ref wc) = wire_counters {
+                        wc.record_frames(&batch);
                     }
                     encode_buf.clear();
                     encode_buf.reserve(total_len);
@@ -5336,8 +5712,8 @@ async fn run_carrier_writer(
             }
         }
 
-        // 7. If draining & all active streams cleared & queues empty -> send H2 END_STREAM and exit (P1-9)!
-        if drain_deadline.is_some()
+        // 7. If draining OR soft-retired & all active streams cleared & queues empty -> send H2 END_STREAM and exit (P1-9, P1-1)!
+        if (drain_deadline.is_some() || soft_retired_now)
             && active_empty
             && in_flight.is_none()
             && control_queue.is_empty()
@@ -5452,7 +5828,7 @@ async fn run_carrier_writer(
             consider(now + Duration::from_millis(fallback_ms));
         }
         if let Some(dl) = state_b_flush_deadline {
-            if scheduler.is_state_b() && !data_queue.is_empty() {
+            if scheduler.is_state_b() && (!data_queue.is_empty() || held_partial_tcp) {
                 consider(dl);
             } else {
                 state_b_flush_deadline = None;
@@ -5623,6 +5999,7 @@ fn on_frames_emitted(
         match ftype {
             FrameType::StreamOpen => {
                 queued_open_sids.remove(&sid);
+                tracing::debug!(stream_id = sid, "kite stream OPEN written to H2");
                 if let Some(deferred) = deferred_after_open.remove(&sid) {
                     if control_queue.is_empty() && !deferred.is_empty() {
                         progress.anchor_control_queued(now);
@@ -5672,6 +6049,8 @@ fn pull_stream_send_buffers(
     shared: &Arc<Mutex<SharedCarrierState>>,
     pull_tcp: bool,
     check_udp_stalls: bool,
+    hold_partial_tcp_for_full_frame: bool,
+    held_partial_tcp: &mut bool,
     data_queue: &mut VecDeque<RawFrame>,
     data_queue_bytes: &mut usize,
     udp_data_queue: &mut VecDeque<RawFrame>,
@@ -5688,6 +6067,17 @@ fn pull_stream_send_buffers(
 
     {
         let mut st = shared.lock().unwrap();
+        let high_wm = st.global_budget.is_high_watermark();
+        let max_carrier_q = if high_wm {
+            MAX_CARRIER_DATA_QUEUE_BYTES_HIGH_WM
+        } else {
+            MAX_CARRIER_DATA_QUEUE_BYTES
+        };
+        let max_stream_buf = if high_wm {
+            MAX_STREAM_SEND_BUF_HIGH_WM
+        } else {
+            MAX_STREAM_SEND_BUF
+        };
 
         // Only inspect UDP stall timers when a UDP stall deadline is actually due (O(0) on TCP-only carriers!)
         if check_udp_stalls && !st.udp_sids.is_empty() {
@@ -5708,8 +6098,8 @@ fn pull_stream_send_buffers(
 
         let mut deferred_ready: Vec<u32> = Vec::new();
         while !st.ready_send_sids.is_empty() {
-            let tcp_full = !pull_tcp || *data_queue_bytes >= MAX_CARRIER_DATA_QUEUE_BYTES;
-            let udp_full = *udp_data_queue_bytes >= MAX_CARRIER_DATA_QUEUE_BYTES;
+            let tcp_full = !pull_tcp || *data_queue_bytes >= max_carrier_q;
+            let udp_full = *udp_data_queue_bytes >= max_carrier_q;
             if tcp_full && udp_full {
                 break;
             }
@@ -5728,12 +6118,25 @@ fn pull_stream_send_buffers(
             let mut sb = sb_arc.lock().unwrap();
             let is_udp = sb.udp_queue.is_some();
 
-            if !is_udp && (!pull_tcp || *data_queue_bytes >= MAX_CARRIER_DATA_QUEUE_BYTES) {
-                // Keep queued for next tick when State A exits or TCP data queue has room
+            if !is_udp && (!pull_tcp || *data_queue_bytes >= max_carrier_q) {
                 deferred_ready.push(sid);
                 continue;
             }
-            if is_udp && *udp_data_queue_bytes >= MAX_CARRIER_DATA_QUEUE_BYTES {
+            if is_udp && *udp_data_queue_bytes >= max_carrier_q {
+                deferred_ready.push(sid);
+                continue;
+            }
+
+            // v1.5 P1-5: In State B bulk shaping, hold partial TCP chunks (< 16,363 B) in `sb.chunks`
+            // until they coalesce into a full 16,363 B frame (0 B CHAFF!), FIN arrives, or 10 ms elapses!
+            if !is_udp
+                && hold_partial_tcp_for_full_frame
+                && !sb.chunks.is_empty()
+                && sb.buffered_bytes < MAX_STREAM_DATA_CHUNK
+                && !sb.fin_requested
+                && active.send_credit.send_credit as usize >= MAX_STREAM_DATA_CHUNK
+            {
+                *held_partial_tcp = true;
                 deferred_ready.push(sid);
                 continue;
             }
@@ -5854,7 +6257,7 @@ fn pull_stream_send_buffers(
                 }
             }
 
-            if woke_writer && sb.buffered_bytes < MAX_STREAM_SEND_BUF {
+            if woke_writer && sb.buffered_bytes < max_stream_buf {
                 if let Some(w) = sb.write_waker.take() {
                     w.wake();
                 }
@@ -6167,6 +6570,7 @@ fn admit_client_open(
 
     match res {
         Ok((sid, frame, ev_rx, send_buf)) => {
+            tracing::debug!(stream_id = sid, is_udp, "kite stream OPEN enqueued");
             *target_queue_bytes += frame.encoded_len();
             target_queue.push_back(frame);
             queued_open_sids.insert(sid);

@@ -184,12 +184,14 @@ impl TierManifest {
         Self::v1_2_low_overhead()
     }
 
-    /// Kite v1.4 continuous-shaping profile (`tier_id: 3`, independent JCS hash):
+    /// Kite v1.5 continuous-shaping profile (`tier_id: 3`, independent JCS hash):
     /// - Preserves full `16,375 B` State B bulk non-tail framing
+    /// - Hysteresis raised to `250 ms` so bulk downloads never drop back into State A mid-stream (P1-5)
     /// - Uses continuous `ShapeAdvConfig` distributions for State A interactive slots & tail padding (D2).
     pub fn v1_4_continuous() -> Self {
         let mut m = Self::v1_2_low_overhead();
         m.tier_id = 3;
+        m.hysteresis_ms = 250;
         m.jcs_hash = v1_4_tier_manifest_hash();
         m
     }

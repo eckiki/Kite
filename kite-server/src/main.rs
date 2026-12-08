@@ -176,6 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     opts.kite_enabled = file_cfg.kite_enabled;
     opts.shaping_enabled = file_cfg.shaping_enabled;
     opts.cover = file_cfg.to_cover_config()?;
+    opts.shape_adv = file_cfg.shape.clone();
     opts.connect_timeout = Duration::from_millis(file_cfg.connect_timeout_ms);
     opts.max_connections = file_cfg.max_connections.max(1);
     opts.preauth_budget.update_limits(
@@ -184,6 +185,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         file_cfg.preauth_budget_bytes,
         file_cfg.preauth_max_conns,
     )?;
+    opts.preauth_budget
+        .set_max_conns_per_ip(file_cfg.preauth_max_conns_per_ip)?;
     opts.udp_limits = UdpNodeLimits::new_with_rates(
         file_cfg.udp_max_global_streams,
         file_cfg.udp_max_user_streams,
@@ -269,7 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shaping_enabled = opts.shaping_enabled,
         high_wm_enter_mb = opts.global_budget.enter_threshold_bytes() / (1024 * 1024),
         high_wm_exit_mb = opts.global_budget.exit_threshold_bytes() / (1024 * 1024),
-        "kite-server v1.2 listening (TLS 1.3 ring, ALPN h2 only, wire versions 0x01 & 0x03)"
+        "kite-server v1.5 listening (TLS 1.3+1.2 ring, ALPN h2+http/1.1, wire versions 0x01 & 0x03)"
     );
     run_server(listener, opts).await?;
     Ok(())

@@ -1,4 +1,4 @@
-name: Kite v1.4 CI
+name: Kite v1.5 CI
 
 on:
   push:
@@ -23,31 +23,35 @@ jobs:
             exit 1
           fi
 
+      - name: Verify locked Cargo.lock build gate (v1.5 P0-3)
+        run: cargo check --locked -p kite-core -p kite-server
+
       - name: Verify production kite-core does NOT export test-only deterministic sealing (D3)
-        run: cargo check -p kite-core --lib
+        run: cargo check --locked -p kite-core --lib
 
-      - name: Run kite-core Appendix A / A-v1.2 KATs and v1.3/v1.4 DPI hardening tests
-        run: cargo test -p kite-core --all-targets
+      - name: Run kite-core Appendix A / A-v1.2 KATs and v1.3/v1.4/v1.5 tests
+        run: cargo test --locked -p kite-core --all-targets
 
-      - name: Run kite-server T1, T7, UDP, 3-RTT, v1.3 security & v1.4 DPI hardening integration tests
-        run: cargo test -p kite-server --all-targets
+      - name: Run kite-server T1, T7, UDP, 3-RTT, v1.3/v1.4/v1.5 integration tests
+        run: cargo test --locked -p kite-server --all-targets
 
-      - name: Verify v1.4 DPI audit and active probe scripts
+      - name: Verify v1.5 DPI audit and active probe scripts
         run: |
           python3 -m py_compile tools/kite_dpi_audit.py
+          python3 tools/kite_dpi_audit.py --self-test
           bash -n tools/kite_probe.sh
 
-      - name: Run clash-lib Kite v1.4 outbound unit tests (ring feature)
-        run: cargo test -p clash-lib --lib --no-default-features --features zero_copy,ring kite
+      - name: Run clash-lib Kite v1.5 outbound unit tests (ring feature)
+        run: cargo test --locked -p clash-lib --lib --no-default-features --features zero_copy,ring kite
 
-      - name: Verify BoringSSL (tls-btls) Chrome JA4, Brotli & cross-stack Exporter KAT (v1.3 #3)
+      - name: Verify BoringSSL (tls-btls) Chrome JA4, Brotli, cross-stack Exporter KAT & v1.5 btls framing (v1.3 #3 / v1.5 P0-2/P0-3)
         run: |
           sudo apt-get update && sudo apt-get install -y cmake clang golang-go perl
-          cargo test -p kite-core --features tls-btls --test v1_3_tests
-          cargo check -p clash-lib --lib --no-default-features --features zero_copy,ring,tls-btls
-          cargo check -p clash-rs --no-default-features --features ring,clash-lib/zero_copy,tls-btls
+          cargo test --locked -p kite-core --features tls-btls --test v1_3_tests --test v1_5_tests
+          cargo check --locked -p clash-lib --lib --no-default-features --features zero_copy,ring,tls-btls
+          cargo check --locked -p clash-rs --no-default-features --features ring,clash-lib/zero_copy,tls-btls
 
-      - name: Verify clean build after cargo update (0 warnings, v1.3 #3)
+      - name: Verify clean build after cargo update (0 warnings, v1.3 #3 / v1.5 P0-3)
         run: |
           cargo update
           cargo check -p kite-core -p kite-server
@@ -58,8 +62,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build kite-server (release)
-        run: cargo build --release -p kite-server
+      - name: Build kite-server (release, locked)
+        run: cargo build --locked --release -p kite-server
       - uses: actions/upload-artifact@v4
         with:
           name: kite-server-linux-x86_64

@@ -162,6 +162,7 @@ impl TryFrom<&OutboundKite> for Handler {
             noise_paths: s.noise_paths.clone().unwrap_or_default(),
             noise_streams_enabled: s.noise_streams.unwrap_or(true),
             conn_lifetime_enabled: s.conn_lifetime.unwrap_or(true),
+            shape_adv: s.shape.clone().unwrap_or_default(),
             root_certs,
             profile_public_keys,
             profile_state_path: s.profile_state_path.as_ref().map(PathBuf::from),
@@ -202,6 +203,7 @@ mod tests {
             credential_carrier: None,
             noise_streams: None,
             conn_lifetime: None,
+            shape: None,
         }
     }
 

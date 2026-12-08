@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kite_core::frame::{PROFILE_PUSH_PAYLOAD_LEN, decode_profile_push_payload};
+use kite_core::shape_adv::ShapeAdvConfig;
 use kite_core::validator::{PROFILE_MAX_FUTURE_SECS, PROFILE_MAX_PAST_SECS};
 use kite_core::{
     EARLY_ENVELOPE_MAX, EARLY_MAX_PENDING_GLOBAL_DEFAULT, EARLY_MAX_PENDING_GLOBAL_HARD_MAX,
@@ -57,6 +58,10 @@ pub struct ServerFileConfig {
     /// Optional explicit high-watermark exit threshold in MiB (overrides cgroup auto-55% / 480 MiB).
     #[serde(default)]
     pub high_watermark_exit_mb: Option<u64>,
+    /// Node-wide UDP permission switch (default `true`, hot-reloadable; v1.5 P0-4).
+    /// When `false`, all UDP `STREAM_OPEN` requests are rejected with `STREAM_RST(Refused)` while TCP stays unaffected.
+    #[serde(default = "default_true")]
+    pub udp_enabled: bool,
     /// Allow forwarding UDP/443 (QUIC) on v1.1 UDP streams (default `false`; v1.1 P1-2).
     #[serde(default)]
     pub allow_udp_443: bool,
@@ -90,6 +95,12 @@ pub struct ServerFileConfig {
     /// Kite v1.2 (`0x03`) max concurrent pre-auth connections (default 4,096, hard max 16,384; C4).
     #[serde(default = "default_preauth_max_conns")]
     pub preauth_max_conns: usize,
+    /// Per-source-IP (IPv4 /32, IPv6 /64) max concurrent pre-auth connections (default 64; v1.5 P2-3).
+    #[serde(default = "default_preauth_max_conns_per_ip")]
+    pub preauth_max_conns_per_ip: usize,
+    /// Advanced traffic-shaping parameters (`ShapeAdvConfig`, exposed for v1.5 P1-5 tuning).
+    #[serde(default)]
+    pub shape: ShapeAdvConfig,
     /// Cover backend mode: `"builtin_html"` (default), `"static_dir"`, or `"reverse_proxy"` (v1.4 D7).
     #[serde(default)]
     pub cover_mode: Option<String>,
@@ -150,6 +161,14 @@ impl ServerFileConfig {
             return Err(format!(
                 "preauth_max_conns {} out of range 1..={PREAUTH_MAX_CONNS_HARD_MAX}",
                 self.preauth_max_conns
+            ));
+        }
+        if self.preauth_max_conns_per_ip == 0
+            || self.preauth_max_conns_per_ip > PREAUTH_MAX_CONNS_HARD_MAX
+        {
+            return Err(format!(
+                "preauth_max_conns_per_ip {} out of range 1..={PREAUTH_MAX_CONNS_HARD_MAX}",
+                self.preauth_max_conns_per_ip
             ));
         }
         if self.udp_user_max_pps == 0 || self.udp_global_max_pps == 0 {
@@ -309,6 +328,9 @@ pub struct UserConfig {
     pub name: Option<String>,
     pub user_id_hex: String,
     pub secret_hex: String,
+    /// Per-user UDP permission switch (default `true`, hot-reloadable; v1.5 P0-4).
+    #[serde(default = "default_true")]
+    pub udp: bool,
 }
 
 fn default_cert_reload_secs() -> u64 {
@@ -356,6 +378,9 @@ fn default_preauth_budget_bytes() -> usize {
 fn default_preauth_max_conns() -> usize {
     PREAUTH_MAX_CONNS_DEFAULT
 }
+fn default_preauth_max_conns_per_ip() -> usize {
+    64
+}
 
 /// Compute SHA-256 fingerprint of a 32-byte user secret for safe equality checks without storing raw secrets.
 pub fn secret_fingerprint(secret: &[u8; 32]) -> [u8; 32] {
@@ -368,15 +393,22 @@ pub struct UserCredential {
     pub name: String,
     pub secret: [u8; 32],
     pub secret_hash: [u8; 32],
+    /// Per-user UDP permission (`true` by default; v1.5 P0-4).
+    pub udp_enabled: bool,
 }
 
 impl UserCredential {
     pub fn new(name: String, secret: [u8; 32]) -> Self {
+        Self::with_udp(name, secret, true)
+    }
+
+    pub fn with_udp(name: String, secret: [u8; 32], udp_enabled: bool) -> Self {
         let secret_hash = secret_fingerprint(&secret);
         Self {
             name,
             secret,
             secret_hash,
+            udp_enabled,
         }
     }
 }
@@ -385,6 +417,7 @@ impl std::fmt::Debug for UserCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UserCredential")
             .field("name", &self.name)
+            .field("udp_enabled", &self.udp_enabled)
             .field("secret", &"<redacted>")
             .finish()
     }
@@ -397,10 +430,22 @@ impl Drop for UserCredential {
 }
 
 /// Parsed in-memory cryptographic credential store (swapped atomically via `ArcSwap`).
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CredentialStore {
     pub key_epochs: HashMap<u8, [u8; 32]>,
     pub users: HashMap<[u8; 8], UserCredential>,
+    /// Node-level UDP permission switch (hot-reloadable; v1.5 P0-4).
+    pub node_udp_enabled: bool,
+}
+
+impl Default for CredentialStore {
+    fn default() -> Self {
+        Self {
+            key_epochs: HashMap::new(),
+            users: HashMap::new(),
+            node_udp_enabled: true,
+        }
+    }
 }
 
 impl Drop for CredentialStore {
@@ -424,7 +469,11 @@ impl CredentialStore {
                 (uid, UserCredential::new(name, secret))
             })
             .collect();
-        Self { key_epochs, users }
+        Self {
+            key_epochs,
+            users,
+            node_udp_enabled: true,
+        }
     }
 
     /// Parse and validate `key_epochs` and `users` from `ServerFileConfig`.
@@ -469,14 +518,28 @@ impl CredentialStore {
                 return Err(format!("duplicate user name `{name}`"));
             }
             if users
-                .insert(uid_arr, UserCredential::new(name, sec_arr))
+                .insert(uid_arr, UserCredential::with_udp(name, sec_arr, u.udp))
                 .is_some()
             {
                 return Err(format!("duplicate user_id {}", hex::encode(uid_arr)));
             }
         }
 
-        Ok(Self { key_epochs, users })
+        Ok(Self {
+            key_epochs,
+            users,
+            node_udp_enabled: cfg.udp_enabled,
+        })
+    }
+
+    /// Check whether UDP forwarding is permitted for `user_id` (both node-level AND user-level; v1.5 P0-4).
+    #[inline]
+    pub fn is_udp_allowed(&self, user_id: &[u8; 8]) -> bool {
+        self.node_udp_enabled
+            && self
+                .users
+                .get(user_id)
+                .is_some_and(|u| u.udp_enabled)
     }
 
     /// Return the set of active user names in this store.
