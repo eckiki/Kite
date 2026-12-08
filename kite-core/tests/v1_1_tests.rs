@@ -493,7 +493,7 @@ fn test_v1_1_udp_codec_queue_and_flag_validation() {
 
     // 4. Bounded 32 KiB / 250 ms head-drop queue + 15s send-stall detection (P0-1, P0-2)
     let t0 = Instant::now();
-    let mut q = UdpBoundedQueue::new();
+    let mut q = UdpBoundedQueue::with_limits(32 * 1024, Duration::from_millis(250));
     let mut total_dropped = 0usize;
     for i in 0..10u8 {
         total_dropped += q.push_record(Bytes::from(vec![i; 8 * 1024]), t0);

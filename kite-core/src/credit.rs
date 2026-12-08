@@ -52,10 +52,10 @@ pub fn sample_trigger_ratio() -> f64 {
     rand::thread_rng().gen_range(0.20..=0.30)
 }
 
-/// Sample a fresh trigger ratio appropriate for `max_credit` (v1.2 16 MiB uses `[0.10, 0.16]`, P1 #9).
+/// Sample a fresh trigger ratio appropriate for `max_credit` (v1.3 16 MiB uses `[0.08, 0.14]` for faster pipelining).
 pub fn sample_trigger_ratio_for_max(max_credit: u32) -> f64 {
     if max_credit > MAX_STREAM_CREDIT {
-        rand::thread_rng().gen_range(0.10..=0.16)
+        rand::thread_rng().gen_range(0.08..=0.14)
     } else {
         sample_trigger_ratio()
     }
@@ -470,11 +470,11 @@ impl RecvCreditLedger {
         self.retry_backoff_ms = 0;
     }
 
-    /// Compute demand-driven target live ceiling (v1.2 R-1 & P1 #9):
-    /// - Initial grant with zero consumed bytes grows gently (`512 KiB`) so 10,000 idle/short streams
-    ///   do not immediately consume `10k * 4 MiB = 40 GiB` of `ΣG`.
-    /// - Active traffic ramps exponentially on demand: `live + max(2 * consumed, 256 KiB)` up to `max_credit`,
-    ///   reaching 16 MiB within a few RTTs for bulk downloads while keeping idle streams lean!
+    /// Compute demand-driven target live ceiling (v1.2 R-1 + v1.3 #1 fast BDP ramp):
+    /// - Initial grant with zero consumed bytes stays lean (`512 KiB`) so 10,000 idle/short streams
+    ///   never exhaust `ΣG`.
+    /// - Active bulk traffic jumps immediately (`>= 2 MiB`, doubling up to `max_credit = 16 MiB` within
+    ///   2–3 RTTs) so single-stream downloads saturate high-BDP links (>= 75 MB/s).
     #[inline]
     pub fn desired_target_window(&self, force_expand: bool) -> u32 {
         let live = self.live_ceiling();
@@ -485,13 +485,11 @@ impl RecvCreditLedger {
                 live.max(INIT_STREAM_CREDIT).min(self.max_credit)
             }
         } else {
-            let growth = self
-                .consumed_unreported
+            let ramp = live
                 .saturating_mul(2)
-                .max(INIT_STREAM_CREDIT);
-            live.saturating_add(growth)
-                .max(INIT_STREAM_CREDIT)
-                .min(self.max_credit)
+                .max(live.saturating_add(self.consumed_unreported.saturating_mul(4)))
+                .max(2 * 1024 * 1024);
+            ramp.max(INIT_STREAM_CREDIT).min(self.max_credit)
         }
     }
 

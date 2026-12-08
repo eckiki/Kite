@@ -126,6 +126,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "alloca"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -968,6 +983,16 @@ name = "bounded-integer"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "102dbef1187b1893e6dfe05a774e79fd52265f49f214f6879c8ff49f52c8188b"
+
+[[package]]
+name = "brotli-decompressor"
+version = "5.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+]
 
 [[package]]
 name = "brutal-core"
@@ -4651,9 +4676,10 @@ dependencies = [
 
 [[package]]
 name = "kite-core"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "base64 0.22.1",
+ "brotli-decompressor",
  "btls",
  "bytes",
  "chacha20poly1305 0.10.1",
@@ -4662,6 +4688,7 @@ dependencies = [
  "hmac 0.12.1",
  "http",
  "http2",
+ "kite-core",
  "libc",
  "rand 0.8.6",
  "rcgen",
@@ -4675,13 +4702,14 @@ dependencies = [
  "tokio-rustls",
  "tokio-test",
  "tracing",
+ "webpki-root-certs",
  "x25519-dalek 2.0.1",
  "zeroize",
 ]
 
 [[package]]
 name = "kite-server"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -4695,7 +4723,6 @@ dependencies = [
  "kite-core",
  "rcgen",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",

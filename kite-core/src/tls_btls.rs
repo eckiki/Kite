@@ -1,41 +1,79 @@
 //! BoringSSL (`btls` + `tokio-btls`, `prefix-symbols`) client TLS connector with
-//! Chrome & Safari ClientHello fingerprint alignment and RFC 8446 §7.5 TLS 1.3 Exporter.
+//! full Chrome 131+ & Safari 18+ ClientHello fingerprint alignment (JA4, 15 cipher suites,
+//! GREASE, extension permutation, X25519MLKEM768, Brotli certificate decompression, OCSP
+//! stapling, SCT, ALPS new codepoint, ECH GREASE) and RFC 8446 §7.5 TLS 1.3 Exporter.
 //!
-//! Enabled via `kite-core/tls-btls` feature flag (for Linux/macOS/Windows release builds where
-//! BoringSSL builds cleanly). `kite-server` ALWAYS remains on `rustls + ring`.
+//! Enabled via `kite-core/tls-btls` feature flag. `kite-server` ALWAYS remains on `rustls + ring`.
 
 use std::io;
 use std::pin::Pin;
 
 use btls::ssl::{
-    CertificateCompressionAlgorithm, CertificateCompressor, SslConnector, SslMethod, SslVersion,
+    CertificateCompressionAlgorithm, CertificateCompressor, SslConnector, SslMethod, SslVerifyMode,
+    SslVersion,
 };
+use btls::x509::X509;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_btls::SslStream;
 
 use crate::EXPORTER_LABEL;
 use crate::tls_profile::{BoringTlsProfileSpec, ResolvedFingerprint};
 
-/// Advertises RFC 8879 Brotli certificate compression (extension 27) in Chrome ClientHello (DPI R4/R9).
+/// Implements RFC 8879 Brotli certificate decompression (extension 27) in Chrome ClientHello (v1.3 #3).
 struct BrotliCertCompressor;
 
 impl CertificateCompressor for BrotliCertCompressor {
     const ALGORITHM: CertificateCompressionAlgorithm = CertificateCompressionAlgorithm::BROTLI;
     const CAN_COMPRESS: bool = false;
     const CAN_DECOMPRESS: bool = true;
+
+    fn decompress<W>(&self, input: &[u8], output: &mut W) -> io::Result<()>
+    where
+        W: io::Write,
+    {
+        let mut reader = input;
+        brotli_decompressor::BrotliDecompress(&mut reader, output)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("brotli cert decompress failed: {e}")))
+    }
 }
 
-/// Build a BoringSSL `SslConnector` configured with Chrome or Safari ClientHello parameters (v1.2 P0 #7):
+/// Build a BoringSSL `SslConnector` configured with full Chrome 131+ or Safari 18+ ClientHello parameters (v1.3 #3):
+/// - Uses `SslMethod::tls()` (verified `btls 0.5.6` API)
 /// - Advertises TLS 1.2 + TLS 1.3 in `supported_versions` (post-handshake strictly enforces TLS 1.3!)
 /// - Advertises ALPN `["h2", "http/1.1"]` (post-handshake strictly enforces `h2`!)
-/// - Browser GREASE, extension permutation, supported groups (incl. X25519MLKEM768 for Chrome),
-///   signature algorithms, and Brotli certificate compression extension.
-pub fn build_btls_connector(profile: ResolvedFingerprint) -> Result<SslConnector, io::Error> {
+/// - Full 15 Chrome cipher suites + GREASE + extension permutation + X25519MLKEM768 + sigalgs
+/// - Real RFC 8879 Brotli certificate decompression, OCSP stapling (`status_request`), and SCT
+/// - Trusted Mozilla root CAs (`webpki-root-certs`) + OS default verify paths + optional custom DER roots
+pub fn build_btls_connector_with_roots(
+    profile: ResolvedFingerprint,
+    extra_root_certs_der: &[Vec<u8>],
+) -> Result<SslConnector, io::Error> {
     let spec = BoringTlsProfileSpec::for_resolved(profile)
         .unwrap_or(BoringTlsProfileSpec::CHROME);
 
-    let mut builder = SslConnector::builder(SslMethod::tls_client())
+    let mut builder = SslConnector::builder(SslMethod::tls())
         .map_err(|e| io::Error::other(format!("btls builder init failed: {e}")))?;
+
+    // Strict peer certificate verification (never disabled)
+    builder.set_verify(SslVerifyMode::PEER);
+
+    // Load OS default CA paths + self-contained Mozilla root CAs + any caller-provided DER roots
+    let _ = builder.set_default_verify_paths();
+    {
+        let store = builder.cert_store_mut();
+        for cert_der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+            if let Ok(x509) = X509::from_der(cert_der.as_ref()) {
+                let _ = store.add_cert(x509);
+            }
+        }
+        for der in extra_root_certs_der {
+            let x509 = X509::from_der(der)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid extra root cert DER: {e}")))?;
+            store
+                .add_cert(x509)
+                .map_err(|e| io::Error::other(format!("btls add_cert failed: {e}")))?;
+        }
+    }
 
     // Advertise TLS 1.2..=1.3 like real Chrome/Safari; connect_btls_and_export_binding rejects non-1.3!
     builder
@@ -51,19 +89,39 @@ pub fn build_btls_connector(profile: ResolvedFingerprint) -> Result<SslConnector
     builder
         .set_cipher_list(spec.cipher_list)
         .map_err(|e| io::Error::other(format!("btls set_cipher_list failed: {e}")))?;
-    let _ = builder.set_curves_list(spec.curves_list);
-    let _ = builder.set_sigalgs_list(spec.sigalgs_list);
+
+    // Prefer X25519MLKEM768 (Chrome 131+); gracefully fall back if BoringSSL build lacks PQ curve name
+    if builder.set_curves_list(spec.curves_list).is_err() {
+        let _ = builder.set_curves_list("X25519:P-256:P-384");
+    }
+    builder
+        .set_sigalgs_list(spec.sigalgs_list)
+        .map_err(|e| io::Error::other(format!("btls set_sigalgs_list failed: {e}")))?;
 
     // Advertise `h2, http/1.1` like real Chrome/Safari; post-handshake strictly requires `h2`!
     builder
         .set_alpn_protos(b"\x02h2\x08http/1.1")
         .map_err(|e| io::Error::other(format!("btls set_alpn_protos failed: {e}")))?;
 
+    if spec.enable_ocsp_stapling {
+        builder.enable_ocsp_stapling();
+    }
+    if spec.enable_sct {
+        builder.enable_signed_cert_timestamps();
+    }
+
     if matches!(profile, ResolvedFingerprint::Chrome) {
-        let _ = builder.add_certificate_compression_algorithm(BrotliCertCompressor);
+        builder
+            .add_certificate_compression_algorithm(BrotliCertCompressor)
+            .map_err(|e| io::Error::other(format!("btls add brotli cert compressor failed: {e}")))?;
     }
 
     Ok(builder.build())
+}
+
+/// Build a BoringSSL `SslConnector` using the default Mozilla + OS root CA bundle.
+pub fn build_btls_connector(profile: ResolvedFingerprint) -> Result<SslConnector, io::Error> {
+    build_btls_connector_with_roots(profile, &[])
 }
 
 /// Perform a BoringSSL TLS handshake over `io` with per-connection Chrome/Safari extensions
@@ -81,9 +139,12 @@ where
     let spec = BoringTlsProfileSpec::for_resolved(profile)
         .unwrap_or(BoringTlsProfileSpec::CHROME);
 
-    let config = connector
+    let mut config = connector
         .configure()
         .map_err(|e| io::Error::other(format!("btls configure failed: {e}")))?;
+    config.set_use_server_name_indication(true);
+    config.set_verify_hostname(true);
+
     let mut ssl = config
         .into_ssl(server_name)
         .map_err(|e| io::Error::other(format!("btls into_ssl failed: {e}")))?;

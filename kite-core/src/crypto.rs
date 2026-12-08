@@ -983,11 +983,9 @@ pub struct SealedEarlyV3 {
     pub aad_common: Vec<u8>,
 }
 
-/// Deterministic Kite v1.2 (`Version = 0x03`) AuthToken + EarlyEnvelope sealing for Appendix A-v1.2 KATs ONLY.
-/// Production code MUST call [`seal_early_once`].
-#[doc(hidden)]
+/// Internal implementation for Kite v1.2/v1.3 (`Version = 0x03`) AuthToken + EarlyEnvelope sealing.
 #[allow(clippy::too_many_arguments)]
-pub fn seal_early_v3_deterministic(
+fn seal_early_v3_inner(
     key_epoch: u8,
     server_static_pub: &[u8; 32],
     ek_priv_bytes: &[u8; 32],
@@ -1127,7 +1125,41 @@ pub fn seal_early_v3_deterministic(
     })
 }
 
-/// Production one-shot client sealing for Kite v1.2 (`Version = 0x03`, `POST /v1/sync/channel`, D3).
+/// Deterministic Kite v1.2/v1.3 (`Version = 0x03`) AuthToken + EarlyEnvelope sealing for
+/// Appendix A-v1.2 KATs ONLY. Gated behind `test` / `test-utils` so production code cannot
+/// supply fixed ephemeral keys or nonces (D3).
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn seal_early_v3_deterministic(
+    key_epoch: u8,
+    server_static_pub: &[u8; 32],
+    ek_priv_bytes: &[u8; 32],
+    user_id: &[u8; 8],
+    user_secret: &[u8; 32],
+    nonce_auth: &[u8; 12],
+    timestamp: u32,
+    authority_norm: &str,
+    path_raw: &str,
+    tls_binding: &[u8; 32],
+    early_plaintext: &[u8],
+) -> Result<SealedEarlyV3, CryptoError> {
+    seal_early_v3_inner(
+        key_epoch,
+        server_static_pub,
+        ek_priv_bytes,
+        user_id,
+        user_secret,
+        nonce_auth,
+        timestamp,
+        authority_norm,
+        path_raw,
+        tls_binding,
+        early_plaintext,
+    )
+}
+
+/// Production one-shot client sealing for Kite v1.2/v1.3 (`Version = 0x03`, `POST /v1/sync/channel`, D3).
 /// Generates fresh CSPRNG `ek_priv` and `nonce_auth`, seals AuthToken + EarlyEnvelope once,
 /// and zeroizes all ephemeral keys immediately.
 #[allow(clippy::too_many_arguments)]
@@ -1146,7 +1178,7 @@ pub fn seal_early_once(
     let mut nonce_auth = Zeroizing::new([0u8; 12]);
     OsRng.fill_bytes(&mut *ek_priv);
     OsRng.fill_bytes(&mut *nonce_auth);
-    seal_early_v3_deterministic(
+    seal_early_v3_inner(
         key_epoch,
         server_static_pub,
         &ek_priv,

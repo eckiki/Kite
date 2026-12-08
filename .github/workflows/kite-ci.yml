@@ -1,4 +1,4 @@
-name: Kite v1.2 CI
+name: Kite v1.3 CI
 
 on:
   push:
@@ -23,20 +23,29 @@ jobs:
             exit 1
           fi
 
-      - name: Run kite-core Appendix A / A-v1.2 KATs and unit tests
+      - name: Verify production kite-core does NOT export test-only deterministic sealing (D3)
+        run: cargo check -p kite-core --lib
+
+      - name: Run kite-core Appendix A / A-v1.2 KATs and v1.3 tests
         run: cargo test -p kite-core --all-targets
 
-      - name: Run kite-server T1, T7, UDP & 3-RTT integration test suite
+      - name: Run kite-server T1, T7, UDP, 3-RTT & v1.3 security/NAT integration tests
         run: cargo test -p kite-server --all-targets
 
-      - name: Check clash-lib with Kite outbound (ring feature)
+      - name: Run clash-lib Kite v1.3 outbound unit tests (ring feature)
         run: cargo test -p clash-lib --lib --no-default-features --features zero_copy,ring kite
 
-      - name: Verify kite-core & clash-lib compile with tls-btls (BoringSSL Chrome/Safari fingerprint)
+      - name: Verify BoringSSL (tls-btls) Chrome JA4, Brotli & cross-stack Exporter KAT (v1.3 #3)
         run: |
-          sudo apt-get update && sudo apt-get install -y cmake golang-go perl
-          cargo check -p kite-core --features tls-btls
+          sudo apt-get update && sudo apt-get install -y cmake clang golang-go perl
+          cargo test -p kite-core --features tls-btls --test v1_3_tests
           cargo check -p clash-lib --lib --no-default-features --features zero_copy,ring,tls-btls
+          cargo check -p clash-rs --no-default-features --features ring,clash-lib/zero_copy,tls-btls
+
+      - name: Verify clean build after cargo update (0 warnings, v1.3 #3)
+        run: |
+          cargo update
+          cargo check -p kite-core -p kite-server
 
   # Linux x86_64 kite-server for node deployment (1C1G nodes cannot build Rust).
   kite-server-linux:

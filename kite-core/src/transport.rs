@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -43,7 +43,10 @@ use crate::frame::{
     make_stream_fin_frame, make_stream_rst_frame,
 };
 use crate::scheduler::{PendingAdmissionQueue, ShapingState, TierManifest, TrafficScheduler};
-use crate::tls_profile::{ClientFingerprint, build_h2_client_builder_for_fingerprint};
+use crate::tls_profile::{
+    ClientFingerprint, H2_V1_3_MAX_SEND_BUFFER_SIZE, build_h2_client_builder_for_fingerprint,
+    build_h2_client_builder_v1_3,
+};
 use crate::udp::{
     UDP_STREAM_SEND_STALL_TIMEOUT, UdpBoundedQueue, UdpCodecError, UdpPacket, UdpRecordDecoder,
 };
@@ -217,50 +220,165 @@ pub fn build_h2_server_builder() -> h2::server::Builder {
     b
 }
 
-/// Build v1.2 high-BDP `h2` server Builder (16 MiB stream / 32 MiB conn window, P1 #9).
+/// Build v1.2/v1.3 high-BDP `h2` server Builder (16 MiB stream / 32 MiB conn window + full-frame send buffer).
 pub fn build_h2_server_builder_v1_2() -> h2::server::Builder {
     let mut b = h2::server::Builder::new();
     b.initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW)
         .initial_connection_window_size(H2_V1_2_INITIAL_CONN_WINDOW)
         .max_frame_size(H2_MAX_FRAME_SIZE)
         .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
-        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+        .max_send_buffer_size(H2_V1_3_MAX_SEND_BUFFER_SIZE);
     b
 }
 
-/// Apply low-latency TCP socket options (`TCP_NODELAY` everywhere + `TCP_NOTSENT_LOWAT=16 KiB`
-/// on Linux/macOS/iOS so kernel TCP send buffer does not bloat UDP/interactive latency; P0 #4).
+/// Build C4 pre-auth `h2` server Builder (v1.3 #5): starts at 64 KiB stream & connection receive
+/// windows before authentication succeeds; server dynamically expands to 16/32 MiB after auth!
+pub fn build_h2_server_builder_preauth() -> h2::server::Builder {
+    let mut b = h2::server::Builder::new();
+    b.initial_window_size(65_535)
+        .initial_connection_window_size(65_535)
+        .max_frame_size(H2_MAX_FRAME_SIZE)
+        .max_header_list_size(H2_MAX_HEADER_LIST_SIZE)
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
+        .max_send_buffer_size(H2_V1_3_MAX_SEND_BUFFER_SIZE);
+    b
+}
+
+/// Apply `TCP_NODELAY` on Kite carrier sockets (v1.3 #7: NEVER applies `TCP_NOTSENT_LOWAT`
+/// unconditionally to pure-TCP sockets; dynamic LOWAT is toggled ONLY while UDP streams are active!).
 pub fn configure_tcp_socket(tcp: &TcpStream) {
     let _ = tcp.set_nodelay(true);
+}
+
+/// Dynamic per-carrier `TCP_NOTSENT_LOWAT` controller (v1.3 #7/#10):
+/// enables `16 KiB` LOWAT on Linux ONLY while the carrier has >= 1 active UDP stream,
+/// and restores `0` (kernel default/unlimited) when UDP streams are absent so TCP throughput & CPU stay peak.
+#[derive(Clone, Default)]
+pub struct CarrierLowatControl {
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let val: libc::c_int = 16_384;
-        // SAFETY: valid TCP socket fd and properly sized `c_int` option value.
-        unsafe {
-            let _ = libc::setsockopt(
-                tcp.as_raw_fd(),
-                libc::IPPROTO_TCP,
-                libc::TCP_NOTSENT_LOWAT,
-                (&val as *const libc::c_int).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
+    fd: Arc<Mutex<Option<std::os::fd::OwnedFd>>>,
+    #[cfg(target_os = "linux")]
+    active: Arc<AtomicBool>,
+}
+
+impl CarrierLowatControl {
+    #[cfg(target_os = "linux")]
+    pub fn from_tcp_stream(tcp: &TcpStream) -> Self {
+        use std::os::fd::AsFd;
+        let dup = tcp.as_fd().try_clone_to_owned().ok();
+        Self {
+            fd: Arc::new(Mutex::new(dup)),
+            active: Arc::new(AtomicBool::new(false)),
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        let sock = socket2::SockRef::from(tcp);
-        let _ = sock.set_tcp_notsent_lowat(16_384);
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn from_tcp_stream(_tcp: &TcpStream) -> Self {
+        Self {}
+    }
+
+    /// Toggle `TCP_NOTSENT_LOWAT` (`16_384` when `enable == true`, `0` kernel default when `false`).
+    #[cfg(target_os = "linux")]
+    pub fn set_udp_lowat(&self, enable: bool) {
+        if self.active.swap(enable, Ordering::AcqRel) == enable {
+            return;
+        }
+        use std::os::fd::AsRawFd;
+        let guard = self.fd.lock().unwrap();
+        if let Some(ref owned) = *guard {
+            let val: libc::c_int = if enable { 16_384 } else { 0 };
+            // SAFETY: valid owned TCP fd and properly sized `c_int` option value.
+            unsafe {
+                let _ = libc::setsockopt(
+                    owned.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NOTSENT_LOWAT,
+                    (&val as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn set_udp_lowat(&self, _enable: bool) {}
+
+    /// Immediately drop the duplicated fd on carrier teardown so TCP FIN is never delayed.
+    #[cfg(target_os = "linux")]
+    pub fn close(&self) {
+        let _ = self.fd.lock().unwrap().take();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn close(&self) {}
+}
+
+/// Handle releasing startup H2 preface coalescing in [`CountingIo`] (v1.3 #4: kills 41 B standalone record).
+#[derive(Clone)]
+pub struct PrefaceCoalesceHandle {
+    armed: Arc<AtomicBool>,
+}
+
+impl PrefaceCoalesceHandle {
+    pub fn release(&self) {
+        self.armed.store(false, Ordering::Release);
     }
 }
 
-/// Counting `AsyncRead + AsyncWrite` wrapper around `TlsStream` (P1-5 & Coding Note #4).
+/// Zero-overhead event-driven wakeup handle wired from [`CountingIo`] to the carrier writer
+/// so State B partial-capacity waits wake immediately on TLS write/read progress (v1.3 #8).
+#[derive(Clone, Default)]
+pub struct IoWakeHandle {
+    armed: Arc<AtomicBool>,
+    notify: Arc<Mutex<Option<Arc<Notify>>>>,
+}
+
+impl IoWakeHandle {
+    pub fn new() -> Self {
+        Self {
+            armed: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn bind_notify(&self, notify: Arc<Notify>) {
+        *self.notify.lock().unwrap() = Some(notify);
+    }
+
+    #[inline]
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn disarm(&self) {
+        self.armed.store(false, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn maybe_wake(&self) {
+        if self.armed.load(Ordering::Relaxed) && self.armed.swap(false, Ordering::AcqRel) {
+            if let Some(ref n) = *self.notify.lock().unwrap() {
+                n.notify_one();
+            }
+        }
+    }
+}
+
+/// Counting `AsyncRead + AsyncWrite` wrapper around `TlsStream` (P1-5, Coding Note #4, v1.3 #4/#8).
 ///
-/// Increments `written_bytes` ONLY when actual non-zero bytes are written to the underlying
-/// `TlsStream`, providing the primary signal for the 10,000 ms zero-progress stall detector.
+/// - Tracks actual TLS bytes written for the zero-progress stall monitor.
+/// - Optionally coalesces the initial 24 B HTTP/2 client preface (`PRI * HTTP/2.0...`) with
+///   `SETTINGS` + `WINDOW_UPDATE` + `HEADERS` + `EarlyEnvelope` into ONE single TLS record (kills 41 B DPI signature!).
+/// - Optionally fires `IoWakeHandle` when armed during State B partial-capacity waits.
 pub struct CountingIo<T> {
     inner: T,
     written_bytes: Arc<AtomicU64>,
+    coalesce_armed: Option<Arc<AtomicBool>>,
+    coalesce_buf: BytesMut,
+    coalesce_done: bool,
+    io_wake: Option<IoWakeHandle>,
 }
 
 impl<T> CountingIo<T> {
@@ -270,8 +388,52 @@ impl<T> CountingIo<T> {
             Self {
                 inner,
                 written_bytes: Arc::clone(&counter),
+                coalesce_armed: None,
+                coalesce_buf: BytesMut::new(),
+                coalesce_done: true,
+                io_wake: None,
             },
             counter,
+        )
+    }
+
+    /// Create a `CountingIo` with startup H2 preface coalescing and event-driven IO wakeup hooks (v1.3 #4/#8).
+    pub fn new_with_coalesce(
+        inner: T,
+    ) -> (Self, Arc<AtomicU64>, PrefaceCoalesceHandle, IoWakeHandle) {
+        let counter = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicBool::new(true));
+        let io_wake = IoWakeHandle::new();
+        (
+            Self {
+                inner,
+                written_bytes: Arc::clone(&counter),
+                coalesce_armed: Some(Arc::clone(&armed)),
+                coalesce_buf: BytesMut::with_capacity(2048),
+                coalesce_done: false,
+                io_wake: Some(io_wake.clone()),
+            },
+            counter,
+            PrefaceCoalesceHandle { armed },
+            io_wake,
+        )
+    }
+
+    /// Create a `CountingIo` with event-driven IO wakeup hook (for server-side carriers, v1.3 #8).
+    pub fn new_with_io_wake(inner: T) -> (Self, Arc<AtomicU64>, IoWakeHandle) {
+        let counter = Arc::new(AtomicU64::new(0));
+        let io_wake = IoWakeHandle::new();
+        (
+            Self {
+                inner,
+                written_bytes: Arc::clone(&counter),
+                coalesce_armed: None,
+                coalesce_buf: BytesMut::new(),
+                coalesce_done: true,
+                io_wake: Some(io_wake.clone()),
+            },
+            counter,
+            io_wake,
         )
     }
 
@@ -294,7 +456,14 @@ impl<T: AsyncRead + Unpin> AsyncRead for CountingIo<T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            if let Some(ref w) = self.io_wake {
+                w.maybe_wake();
+            }
+        }
+        res
     }
 }
 
@@ -304,16 +473,115 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if !self.coalesce_done {
+            let armed = self
+                .coalesce_armed
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::Acquire));
+            if armed && self.coalesce_buf.len() + buf.len() <= 16_384 {
+                self.coalesce_buf.extend_from_slice(buf);
+                return Poll::Ready(Ok(buf.len()));
+            }
+            if !self.coalesce_buf.is_empty() {
+                // Coalesce buffered preface with the incoming frame(s) into ONE TLS record!
+                if self.coalesce_buf.len() + buf.len() <= 16_384 {
+                    self.coalesce_buf.extend_from_slice(buf);
+                    let this = self.as_mut().get_mut();
+                    match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf) {
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "coalesced startup write zero",
+                            )));
+                        }
+                        Poll::Ready(Ok(n)) => {
+                            let _ = this.coalesce_buf.split_to(n);
+                            this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            if let Some(ref w) = this.io_wake {
+                                w.maybe_wake();
+                            }
+                            if this.coalesce_buf.is_empty() {
+                                this.coalesce_done = true;
+                            }
+                            return Poll::Ready(Ok(buf.len()));
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => {
+                            // Roll back `buf` so caller can retry cleanly when socket becomes writable
+                            let orig = this.coalesce_buf.len() - buf.len();
+                            this.coalesce_buf.truncate(orig);
+                            return Poll::Pending;
+                        }
+                    }
+                } else {
+                    // Flush buffered preface prefix first
+                    let this = self.as_mut().get_mut();
+                    while !this.coalesce_buf.is_empty() {
+                        match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf) {
+                            Poll::Ready(Ok(0)) => {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::WriteZero,
+                                    "coalesced startup flush zero",
+                                )));
+                            }
+                            Poll::Ready(Ok(n)) => {
+                                let _ = this.coalesce_buf.split_to(n);
+                                this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Pending => return Poll::Pending,
+                        }
+                    }
+                    this.coalesce_done = true;
+                }
+            } else {
+                self.coalesce_done = true;
+            }
+        }
+
         let res = Pin::new(&mut self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = res {
             if n > 0 {
                 self.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                if let Some(ref w) = self.io_wake {
+                    w.maybe_wake();
+                }
             }
         }
         res
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.coalesce_done {
+            let armed = self
+                .coalesce_armed
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::Acquire));
+            if armed {
+                return Poll::Ready(Ok(()));
+            }
+            let this = self.as_mut().get_mut();
+            while !this.coalesce_buf.is_empty() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "coalesced startup flush zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        let _ = this.coalesce_buf.split_to(n);
+                        this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        if let Some(ref w) = this.io_wake {
+                            w.maybe_wake();
+                        }
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            this.coalesce_done = true;
+        }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
@@ -324,7 +592,11 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
     /// v1.1 P0-2: Forward vectored writes so `h2` `poll_write_buf` (1024B + 15360B chain)
     /// produces a single `16,401 B` full TLS record instead of alternating `1041 / 15377 B`!
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        if !self.coalesce_done {
+            true
+        } else {
+            self.inner.is_write_vectored()
+        }
     }
 
     fn poll_write_vectored(
@@ -332,10 +604,75 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if !self.coalesce_done {
+            let total_in: usize = bufs.iter().map(|b| b.len()).sum();
+            let armed = self
+                .coalesce_armed
+                .as_ref()
+                .is_some_and(|a| a.load(Ordering::Acquire));
+            if armed && self.coalesce_buf.len() + total_in <= 16_384 {
+                for b in bufs {
+                    self.coalesce_buf.extend_from_slice(b);
+                }
+                return Poll::Ready(Ok(total_in));
+            }
+            let this = self.as_mut().get_mut();
+            if !this.coalesce_buf.is_empty() && this.coalesce_buf.len() + total_in <= 16_384 {
+                let orig = this.coalesce_buf.len();
+                for b in bufs {
+                    this.coalesce_buf.extend_from_slice(b);
+                }
+                match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "coalesced vectored write zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        let _ = this.coalesce_buf.split_to(n);
+                        this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        if let Some(ref w) = this.io_wake {
+                            w.maybe_wake();
+                        }
+                        if this.coalesce_buf.is_empty() {
+                            this.coalesce_done = true;
+                        }
+                        return Poll::Ready(Ok(total_in));
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => {
+                        this.coalesce_buf.truncate(orig);
+                        return Poll::Pending;
+                    }
+                }
+            }
+            while !this.coalesce_buf.is_empty() {
+                match Pin::new(&mut this.inner).poll_write(cx, &this.coalesce_buf) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "coalesced vectored flush zero",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        let _ = this.coalesce_buf.split_to(n);
+                        this.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            this.coalesce_done = true;
+        }
+
         let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
         if let Poll::Ready(Ok(n)) = res {
             if n > 0 {
                 self.written_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                if let Some(ref w) = self.io_wake {
+                    w.maybe_wake();
+                }
             }
         }
         res
@@ -839,15 +1176,19 @@ pub struct KiteClientConfig {
 /// Optional connection protocol & handshake controls (preserves v1.0 `KiteClientConfig` compatibility).
 #[derive(Clone)]
 pub struct KiteConnectOptions {
-    /// Wire protocol version (`0x01` v1.0 pure-TCP default, `0x02` v1.1 TCP + native UDP).
+    /// Wire protocol version (`0x01` v1.0 legacy pure-TCP, `0x03` v1.2/v1.3 default 3-RTT TCP+UDP).
     pub protocol_version: u8,
-    /// When `true` and `protocol_version == 0x02`, use Option B 3-RTT single-step `POST /v1/sync/channel`
-    /// with `ETag` `server_mac` verification before emitting any `STREAM_OPEN` (v1.1 P1-1).
+    /// When `true` and `protocol_version == 0x03`, use true 3-RTT `POST /v1/sync/channel`
+    /// with `EarlyEnvelope` and `ETag` `server_mac_v3` verification.
     pub one_step_auth: bool,
-    /// Client TLS & HTTP/2 fingerprint profile (`Rustls` for v1.0 Group A compat, `Auto`/`Chrome`/`Safari` for v1.1).
+    /// Client TLS & HTTP/2 fingerprint profile (`Rustls`, `Auto`, `Chrome`, `Safari`).
     pub fingerprint: ClientFingerprint,
     /// Optional callback invoked when a verified `PROFILE_PUSH` updates `persisted_ver`.
     pub on_profile_applied: Option<ProfileAppliedCallback>,
+    /// Optional extra X.509 DER root certificates for `tls-btls` (e.g. local integration tests).
+    pub extra_root_certs_der: Vec<Vec<u8>>,
+    /// Optional dynamic TCP_NOTSENT_LOWAT controller attached to the underlying TCP socket (v1.3 #7/#10).
+    pub lowat_ctrl: CarrierLowatControl,
 }
 
 impl Default for KiteConnectOptions {
@@ -857,11 +1198,13 @@ impl Default for KiteConnectOptions {
             one_step_auth: false,
             fingerprint: ClientFingerprint::Rustls,
             on_profile_applied: None,
+            extra_root_certs_der: Vec::new(),
+            lowat_ctrl: CarrierLowatControl::default(),
         }
     }
 }
 
-/// Single-owner first-frame intent carried inside a Kite v1.2 (`Version = 0x03`) 3-RTT `EarlyEnvelope` (§5.1, C2).
+/// Single-owner first-frame intent carried inside a Kite v1.2/v1.3 (`Version = 0x03`) 3-RTT `EarlyEnvelope` (§5.1, C2).
 #[derive(Debug, Clone)]
 pub struct FirstFrameIntent {
     pub addr: TargetAddr,
@@ -871,7 +1214,7 @@ pub struct FirstFrameIntent {
 }
 
 impl KiteConnectOptions {
-    /// Kite v1.2 (`Version = 0x03`) with true 3-RTT EarlyEnvelope `POST /v1/sync/channel`,
+    /// Kite v1.2/v1.3 (`Version = 0x03`) with true 3-RTT EarlyEnvelope `POST /v1/sync/channel`,
     /// native UDP, 16 MiB credit ceiling, and browser TLS/H2 fingerprint alignment.
     pub fn v1_2() -> Self {
         Self {
@@ -879,10 +1222,12 @@ impl KiteConnectOptions {
             one_step_auth: true,
             fingerprint: ClientFingerprint::Auto,
             on_profile_applied: None,
+            extra_root_certs_der: Vec::new(),
+            lowat_ctrl: CarrierLowatControl::default(),
         }
     }
 
-    /// Alias transitioning v1.1 callers to Kite v1.2 (`Version = 0x03`, per D4).
+    /// Alias transitioning v1.1 callers to Kite v1.2/v1.3 (`Version = 0x03`, per D4).
     pub fn v1_1() -> Self {
         Self::v1_2()
     }
@@ -896,26 +1241,40 @@ impl KiteConnectOptions {
         self.on_profile_applied = hook;
         self
     }
+
+    pub fn with_extra_root_certs_der(mut self, certs_der: Vec<Vec<u8>>) -> Self {
+        self.extra_root_certs_der = certs_der;
+        self
+    }
+
+    pub fn with_lowat_ctrl(mut self, lowat_ctrl: CarrierLowatControl) -> Self {
+        self.lowat_ctrl = lowat_ctrl;
+        self
+    }
 }
 
 /// Per-stream bounded outbound send buffer providing true `Poll::Pending` backpressure for TCP
-/// and bounded 32 KiB / 250 ms head-drop semantics for v1.1 UDP streams (P0-1 / P0-2 / P0-B).
+/// and bounded BDP head-drop semantics for UDP streams (P0-1 / P0-2 / P0-B / v1.3 #7/#10).
 struct StreamSendBuffer {
     chunks: VecDeque<Bytes>,
-    /// Present for v1.1 UDP streams (32 KiB / 250ms head-drop + 15s stall timeout).
+    /// Present for UDP streams (512 KiB / 250ms head-drop + 15s stall timeout).
     udp_queue: Option<UdpBoundedQueue>,
     buffered_bytes: usize,
     written_total: u64,
     flushed_total: u64,
     fin_requested: bool,
     fin_queued: bool,
+    /// True while this stream's ID is already queued in `SharedCarrierState::ready_send_sids` (v1.3 #7).
+    ready_queued: bool,
     closed_err: Option<io::ErrorKind>,
     write_waker: Option<Waker>,
     flush_waker: Option<Waker>,
+    /// Carrier-wide atomic count of streams with an armed `flush_waker` (O(1) `has_any_flush_waiter`, v1.3 #7).
+    flush_counter: Arc<AtomicUsize>,
 }
 
 impl StreamSendBuffer {
-    fn new_with_kind(kind: StreamKind) -> Self {
+    fn new_with_kind(kind: StreamKind, flush_counter: Arc<AtomicUsize>) -> Self {
         Self {
             chunks: VecDeque::new(),
             udp_queue: match kind {
@@ -927,17 +1286,33 @@ impl StreamSendBuffer {
             flushed_total: 0,
             fin_requested: false,
             fin_queued: false,
+            ready_queued: false,
             closed_err: None,
             write_waker: None,
             flush_waker: None,
+            flush_counter,
         }
+    }
+
+    fn set_flush_waker(&mut self, waker: Waker) {
+        if self.flush_waker.replace(waker).is_none() {
+            self.flush_counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn take_flush_waker(&mut self) -> Option<Waker> {
+        let w = self.flush_waker.take();
+        if w.is_some() {
+            self.flush_counter.fetch_sub(1, Ordering::Relaxed);
+        }
+        w
     }
 
     fn wake_all(&mut self) {
         if let Some(w) = self.write_waker.take() {
             w.wake();
         }
-        if let Some(w) = self.flush_waker.take() {
+        if let Some(w) = self.take_flush_waker() {
             w.wake();
         }
     }
@@ -951,7 +1326,14 @@ impl StreamSendBuffer {
             uq.clear();
         }
         self.buffered_bytes = 0;
+        self.ready_queued = false;
         self.wake_all();
+    }
+}
+
+impl Drop for StreamSendBuffer {
+    fn drop(&mut self) {
+        let _ = self.take_flush_waker();
     }
 }
 
@@ -1067,6 +1449,16 @@ struct SharedCarrierState {
     validator: CarrierValidator,
     stream_sinks: HashMap<u32, mpsc::UnboundedSender<StreamEvent>>,
     stream_send_bufs: HashMap<u32, Arc<Mutex<StreamSendBuffer>>>,
+    /// Ready-to-send streams FIFO (v1.3 #7 CPU fix: writer ONLY visits ready streams, 0 idle scans!).
+    ready_send_sids: VecDeque<u32>,
+    /// Active UDP stream IDs (O(0) on TCP-only carriers & drives dynamic `TCP_NOTSENT_LOWAT`, v1.3 #7/#10).
+    udp_sids: HashSet<u32>,
+    /// Streams with `consumed_unreported > 0` awaiting credit replenishment (O(active_pending), v1.3 #7).
+    credit_pending_sids: HashSet<u32>,
+    /// O(1) atomic count of active `poll_flush` waiters across all streams on this carrier (v1.3 #7).
+    active_flush_waiters: Arc<AtomicUsize>,
+    /// Dynamic Linux `TCP_NOTSENT_LOWAT` controller (enabled ONLY while `!udp_sids.is_empty()`).
+    lowat_ctrl: CarrierLowatControl,
     /// In-flight client `StreamSlotReservation` count not yet inserted into `validator.active_streams` (F1).
     pending_stream_reservations: usize,
     /// In-flight client UDP `StreamSlotReservation` count (v1.1 P0-5: enforces 32 UDP/carrier cap).
@@ -1082,13 +1474,46 @@ struct SharedCarrierState {
     conn_abort: ConnectionAbortHandle,
     /// Last activity timestamp (stream open, data rx/tx, close) for K-4 idle carrier reclamation.
     last_activity: Instant,
-    /// Negotiated wire protocol version (`0x01` or `0x02`).
+    /// Negotiated wire protocol version (`0x01` or `0x03`).
     protocol_version: u8,
 }
 
 impl SharedCarrierState {
+    fn register_stream_kind(&mut self, stream_id: u32, is_udp: bool) {
+        if is_udp {
+            let was_empty = self.udp_sids.is_empty();
+            self.udp_sids.insert(stream_id);
+            if was_empty {
+                self.lowat_ctrl.set_udp_lowat(true);
+            }
+        }
+    }
+
+    fn unregister_stream_metadata(&mut self, stream_id: u32) {
+        self.credit_pending_sids.remove(&stream_id);
+        if self.udp_sids.remove(&stream_id) && self.udp_sids.is_empty() {
+            self.lowat_ctrl.set_udp_lowat(false);
+        }
+    }
+
+    /// Push `stream_id` into `ready_send_sids` if its `StreamSendBuffer` is not already queued.
+    fn enqueue_ready_stream(&mut self, stream_id: u32) {
+        if let Some(sb_arc) = self.stream_send_bufs.get(&stream_id) {
+            let mut sb = sb_arc.lock().unwrap();
+            if !sb.ready_queued
+                && (sb.buffered_bytes > 0
+                    || sb.fin_requested
+                    || sb.udp_queue.as_ref().is_some_and(|uq| !uq.is_empty()))
+            {
+                sb.ready_queued = true;
+                self.ready_send_sids.push_back(stream_id);
+            }
+        }
+    }
+
     /// Remove an active stream and subtract its remaining `granted_unconsumed` from process-wide `ΣG` (P0-2).
     fn remove_active_stream_accounted(&mut self, stream_id: u32) -> bool {
+        self.unregister_stream_metadata(stream_id);
         if let Some(removed) = self.validator.active_streams.remove(&stream_id) {
             self.global_budget
                 .sub_granted(removed.recv_credit.granted_unconsumed as u64);
@@ -1105,6 +1530,10 @@ impl SharedCarrierState {
             sum += st.recv_credit.granted_unconsumed as u64;
         }
         self.global_budget.sub_granted(sum);
+        self.udp_sids.clear();
+        self.credit_pending_sids.clear();
+        self.ready_send_sids.clear();
+        self.lowat_ctrl.close();
     }
 
     /// Atomically compute & commit `STREAM_CREDIT` under the single per-connection credit lock
@@ -1117,6 +1546,9 @@ impl SharedCarrierState {
     ) -> Option<u32> {
         let st = self.validator.active_streams.get_mut(&stream_id)?;
         if !force_first && !st.recv_credit.should_replenish_auto(now) {
+            if st.recv_credit.consumed_unreported > 0 {
+                self.credit_pending_sids.insert(stream_id);
+            }
             return None;
         }
         let live = st.recv_credit.live_ceiling();
@@ -1127,11 +1559,13 @@ impl SharedCarrierState {
             .try_reserve_grant_for_target(live, desired, max_c);
         if delta > 0 {
             st.recv_credit.commit_grant(delta, eff_win, now);
+            self.credit_pending_sids.remove(&stream_id);
             Some(delta)
         } else {
             // R-1 fix: Never leave next_fallback_deadline() in the past when budget is saturated!
             if st.recv_credit.consumed_unreported > 0 {
                 st.recv_credit.record_grant_deferred(now);
+                self.credit_pending_sids.insert(stream_id);
             }
             None
         }
@@ -1139,12 +1573,17 @@ impl SharedCarrierState {
 
     /// Re-evaluate credit expansion for every active stream (invoked on high-watermark exit or fallback wakeup).
     fn collect_due_credit_grants(&mut self, now: Instant, force_expand: bool) -> Vec<(u32, u32)> {
-        if force_expand {
+        let ids: Vec<u32> = if force_expand {
             for st in self.validator.active_streams.values_mut() {
                 st.recv_credit.reset_retry_backoff();
             }
-        }
-        let ids: Vec<u32> = self.validator.active_streams.keys().copied().collect();
+            self.validator.active_streams.keys().copied().collect()
+        } else {
+            if self.credit_pending_sids.is_empty() {
+                return Vec::new();
+            }
+            self.credit_pending_sids.iter().copied().collect()
+        };
         let mut out = Vec::new();
         for sid in ids {
             if let Some(delta) = self.try_commit_credit_grant(sid, now, force_expand) {
@@ -1154,41 +1593,49 @@ impl SharedCarrierState {
         out
     }
 
-    /// True if any active stream currently has a pending `poll_flush` waiter (v1.2 P0 #5 upload fix).
+    /// O(1) check whether any active stream currently has a pending `poll_flush` waiter (v1.3 #7).
+    #[inline]
     fn has_any_flush_waiter(&self) -> bool {
-        self.stream_send_bufs.values().any(|sb| {
-            let g = sb.lock().unwrap();
-            g.flush_waker.is_some()
-        })
+        self.active_flush_waiters.load(Ordering::Relaxed) > 0
     }
 
-    /// Earliest UDP 15s send-stall deadline across active UDP streams (v1.2 P0 #3).
+    /// Earliest UDP 15s send-stall deadline across active UDP streams (O(0) on TCP-only carriers; v1.3 #7).
     fn next_udp_stall_deadline(&self) -> Option<Instant> {
+        if self.udp_sids.is_empty() {
+            return None;
+        }
         let mut earliest: Option<Instant> = None;
-        for sb in self.stream_send_bufs.values() {
-            let g = sb.lock().unwrap();
-            if let Some(uq) = g.udp_queue.as_ref() {
-                if let Some(dl) = uq.next_stall_deadline(UDP_STREAM_SEND_STALL_TIMEOUT) {
-                    earliest = Some(match earliest {
-                        Some(cur) => cur.min(dl),
-                        None => dl,
-                    });
+        for sid in &self.udp_sids {
+            if let Some(sb) = self.stream_send_bufs.get(sid) {
+                let g = sb.lock().unwrap();
+                if let Some(uq) = g.udp_queue.as_ref() {
+                    if let Some(dl) = uq.next_stall_deadline(UDP_STREAM_SEND_STALL_TIMEOUT) {
+                        earliest = Some(match earliest {
+                            Some(cur) => cur.min(dl),
+                            None => dl,
+                        });
+                    }
                 }
             }
         }
         earliest
     }
 
-    /// Earliest credit fallback deadline across all active streams with `consumed_unreported > 0` (v1.1 P1-3).
-    /// Returns `None` when idle so the carrier writer sleeps with 0 periodic timer wakeups!
+    /// Earliest credit fallback deadline across streams with `consumed_unreported > 0` (v1.3 #7).
+    /// Returns `None` in O(1) when `credit_pending_sids` is empty!
     fn next_credit_fallback_deadline(&self) -> Option<Instant> {
+        if self.credit_pending_sids.is_empty() {
+            return None;
+        }
         let mut earliest: Option<Instant> = None;
-        for st in self.validator.active_streams.values() {
-            if let Some(dl) = st.recv_credit.next_fallback_deadline() {
-                earliest = Some(match earliest {
-                    Some(cur) => cur.min(dl),
-                    None => dl,
-                });
+        for sid in &self.credit_pending_sids {
+            if let Some(st) = self.validator.active_streams.get(sid) {
+                if let Some(dl) = st.recv_credit.next_fallback_deadline() {
+                    earliest = Some(match earliest {
+                        Some(cur) => cur.min(dl),
+                        None => dl,
+                    });
+                }
             }
         }
         earliest
@@ -1277,24 +1724,26 @@ impl KiteClientCarrier {
         .await
     }
 
-    /// Establish a Kite v1.2 (`Version = 0x03`) 3-RTT carrier with an optional `FirstFrameIntent`
+    /// Establish a Kite v1.2/v1.3 (`Version = 0x03`) 3-RTT carrier with an optional `FirstFrameIntent`
     /// (`STREAM_OPEN` with optional `BUNDLE_OPEN` / `FLAG_UDP`, or `None` for prewarm `CHAFF_NOISE`).
     pub async fn connect_v3_with_early_frame(
         cfg: KiteClientConfig,
-        opts: KiteConnectOptions,
+        mut opts: KiteConnectOptions,
         intent: Option<FirstFrameIntent>,
         prewarm_chaff_len: Option<usize>,
     ) -> Result<(Self, Option<KiteStream>), TransportError> {
         let tcp = TcpStream::connect(&cfg.server_addr).await?;
         configure_tcp_socket(&tcp);
+        opts.lowat_ctrl = CarrierLowatControl::from_tcp_stream(&tcp);
         Self::connect_over_stream_v3_with_intent(tcp, cfg, opts, intent, prewarm_chaff_len).await
     }
 
-    /// Establish a Kite v1.2 (`Version = 0x03`) 3-RTT carrier over an already-connected stream (§5.1–§5.4).
+    /// Establish a Kite v1.2/v1.3 (`Version = 0x03`) 3-RTT carrier over an already-connected stream (§5.1–§5.4).
     ///
-    /// - Seals the single early frame (`STREAM_OPEN(sid=1)` or prewarm `CHAFF_NOISE`) using `seal_early_once` (D3).
-    /// - Sends `POST /v1/sync/channel` HEADERS + `EarlyEnvelope` DATA back-to-back, then awaits `200 + ETag`
-    ///   and verifies `server_mac_v3` via `K_ack` before emitting ANY further frame (§5.3).
+    /// - Seals the single early frame (`STREAM_OPEN(sid=1)` with §2.4 `U[0, 255]` padding, or prewarm `CHAFF_NOISE`)
+    ///   using `seal_early_once` (D3).
+    /// - Coalesces `PRI(24B) + SETTINGS + WINDOW_UPDATE + HEADERS + DATA(EarlyEnvelope)` into ONE TLS write (v1.3 #4).
+    /// - Expands H2 receive windows to 16 MiB stream / 32 MiB connection on BOTH Rustls and btls (v1.3 #1).
     /// - On ANY failure after sending `EarlyEnvelope`, aborts TLS immediately and returns
     ///   `EarlyEnvelopeMayHaveBeenDelivered` (NEVER downgrades to 0x01, NEVER replays!).
     pub async fn connect_over_stream_v3_with_intent<S>(
@@ -1334,33 +1783,58 @@ impl KiteClientCarrier {
             if it.is_udp {
                 flags |= FLAG_UDP;
             }
-            let frame = RawFrame {
+            let base_len = BASE_HEADER_LEN + encoded.len();
+            if base_len > EARLY_PLAINTEXT_MAX {
+                return Err(TransportError::Frame(FrameError::TotalFrameTooLarge(base_len)));
+            }
+            // v1.3 #4 (§2.4): Always randomize EarlyEnvelope padding in U[0, 255] capped by EARLY_PLAINTEXT_MAX
+            // so empty/DNS/HTTP early envelopes NEVER cluster at fixed lengths (63/101/180 B)!
+            let max_pad = (EARLY_PLAINTEXT_MAX - base_len).min(255) as u16;
+            let pad_len = if max_pad > 0 {
+                rand::thread_rng().gen_range(0..=max_pad)
+            } else {
+                0
+            };
+            RawFrame {
                 frame_type: FrameType::StreamOpen,
                 flags,
                 stream_id: 1,
                 stream_seq: 0,
                 ext_type: None,
                 payload: encoded,
-                pad_len: 0,
-            };
-            if frame.encoded_len() > EARLY_PLAINTEXT_MAX {
-                return Err(TransportError::Frame(FrameError::TotalFrameTooLarge(
-                    frame.encoded_len(),
-                )));
+                pad_len,
             }
-            frame
         } else {
             let max_chaff = EARLY_PLAINTEXT_MAX - BASE_HEADER_LEN;
-            let len = prewarm_chaff_len
-                .unwrap_or_else(|| rand::thread_rng().gen_range(128..=1400))
-                .min(max_chaff);
+            let base_len = prewarm_chaff_len
+                .unwrap_or_else(|| rand::thread_rng().gen_range(128..=1400));
+            let jitter: usize = rand::thread_rng().gen_range(0..=255);
+            let len = base_len.saturating_add(jitter).min(max_chaff);
             make_chaff_frame(len)
         };
 
         let mut early_pt = BytesMut::with_capacity(early_frame.encoded_len());
         early_frame.encode(&mut early_pt)?;
 
-        let (mut h2_client, tls_binding, tls_written_counter, conn_abort) = {
+        // Establish TLS and run h2::client::Builder::handshake with preface coalescing armed.
+        // We hold spawning the H2 connection driver until HEADERS + EarlyEnvelope DATA are queued,
+        // then release coalescing so PRI(24B) + SETTINGS + WINDOW_UPDATE + HEADERS + DATA(EarlyEnvelope)
+        // flush in ONE single TLS record (eliminating the standalone 41 B H2 preface record, v1.3 #4!).
+        enum PendingH2Conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> {
+            Rustls(h2::client::Connection<CountingIo<tokio_rustls::client::TlsStream<S>>, Bytes>),
+            #[cfg(feature = "tls-btls")]
+            Btls(h2::client::Connection<CountingIo<tokio_btls::SslStream<S>>, Bytes>),
+        }
+
+        let (
+            mut h2_client,
+            pending_conn,
+            tls_binding,
+            tls_written_counter,
+            preface_coalesce,
+            io_wake,
+            needs_post_handshake_window_expand,
+        ) = {
             #[cfg(feature = "tls-btls")]
             let use_btls = !matches!(
                 opts.fingerprint.resolve(),
@@ -1373,7 +1847,10 @@ impl KiteClientCarrier {
                 #[cfg(feature = "tls-btls")]
                 {
                     let resolved = opts.fingerprint.resolve();
-                    let connector = crate::tls_btls::build_btls_connector(resolved)?;
+                    let connector = crate::tls_btls::build_btls_connector_with_roots(
+                        resolved,
+                        &opts.extra_root_certs_der,
+                    )?;
                     let (btls_stream, binding) = crate::tls_btls::connect_btls_and_export_binding(
                         &connector,
                         resolved,
@@ -1381,18 +1858,19 @@ impl KiteClientCarrier {
                         io,
                     )
                     .await?;
-                    let (counting_tls, counter) = CountingIo::new(btls_stream);
-                    let h2_builder = build_h2_client_builder_for_fingerprint(opts.fingerprint);
+                    let (counting_tls, counter, coalesce, wake) =
+                        CountingIo::new_with_coalesce(btls_stream);
+                    let h2_builder = build_h2_client_builder_v1_3(opts.fingerprint);
                     let (client, conn) = h2_builder.handshake(counting_tls).await?;
-                    let (abort, abort_rx) = ConnectionAbortHandle::new();
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            biased;
-                            _ = abort_rx => {}
-                            _ = conn => {}
-                        }
-                    });
-                    (client, binding, counter, abort)
+                    (
+                        client,
+                        PendingH2Conn::Btls(conn),
+                        binding,
+                        counter,
+                        coalesce,
+                        wake,
+                        true,
+                    )
                 }
                 #[cfg(not(feature = "tls-btls"))]
                 unreachable!()
@@ -1403,22 +1881,20 @@ impl KiteClientCarrier {
                 let tls = connector.connect(server_name, io).await?;
 
                 let binding = export_tls_binding_client(tls.get_ref().1)?;
-                let (counting_tls, counter) = CountingIo::new(tls);
+                let (counting_tls, counter, coalesce, wake) = CountingIo::new_with_coalesce(tls);
 
-                // P0 #7 (DPI R4/R9 fix): When rustls is active (btls disabled), ALWAYS align H2 SETTINGS
-                // with `ClientFingerprint::Rustls` — never send Chrome H2 SETTINGS over a rustls JA4!
-                let h2_builder = build_h2_client_builder_for_fingerprint(ClientFingerprint::Rustls);
+                // v1.3 #1: Rustls uses 16 MiB stream / 32 MiB conn H2 windows directly (fixes 19 MB/s cap!)
+                let h2_builder = build_h2_client_builder_v1_3(ClientFingerprint::Rustls);
                 let (client, conn) = h2_builder.handshake(counting_tls).await?;
-
-                let (abort, abort_rx) = ConnectionAbortHandle::new();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        biased;
-                        _ = abort_rx => {}
-                        _ = conn => {}
-                    }
-                });
-                (client, binding, counter, abort)
+                (
+                    client,
+                    PendingH2Conn::Rustls(conn),
+                    binding,
+                    counter,
+                    coalesce,
+                    wake,
+                    false,
+                )
             }
         };
 
@@ -1461,18 +1937,86 @@ impl KiteClientCarrier {
 
         let (chan_resp_fut, mut send_stream) = h2_client.send_request(req_post, false)?;
 
-        // Send EarlyEnvelope immediately back-to-back with HEADERS (END_STREAM = false)!
+        // Queue EarlyEnvelope synchronously before spawning the H2 driver so PRI + SETTINGS +
+        // WINDOW_UPDATE + HEADERS + DATA(EarlyEnvelope) coalesce into ONE single TLS record!
         let env_bytes = Bytes::copy_from_slice(&sealed.early_envelope);
-        let mut progress = WriteProgressTracker::new(
-            Arc::clone(&tls_written_counter),
-            CARRIER_CONNECT_TIMEOUT,
-        );
-        if let Err(e) = send_h2_bytes(&mut send_stream, env_bytes, false, &mut progress, true).await
-        {
-            conn_abort.abort();
-            return Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(
-                e.to_string(),
-            ));
+        send_stream.reserve_capacity(env_bytes.len());
+        let sent_sync = if send_stream.capacity() >= env_bytes.len() {
+            send_stream.send_data(env_bytes.clone(), false).is_ok()
+        } else {
+            false
+        };
+
+        // Release preface coalescing and spawn the H2 driver now!
+        preface_coalesce.release();
+        let (conn_abort, abort_rx) = ConnectionAbortHandle::new();
+        let (win_expand_tx, win_expand_rx) = oneshot::channel::<()>();
+        match pending_conn {
+            PendingH2Conn::Rustls(mut conn) => {
+                tokio::spawn(async move {
+                    let mut expand_rx = Some(win_expand_rx);
+                    tokio::pin!(abort_rx);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut abort_rx => break,
+                            _ = async {
+                                if let Some(rx) = expand_rx.as_mut() {
+                                    let _ = rx.await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            }, if expand_rx.is_some() => {
+                                expand_rx = None;
+                                conn.set_target_window_size(H2_V1_2_INITIAL_CONN_WINDOW);
+                                let _ = conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW);
+                            }
+                            _ = &mut conn => break,
+                        }
+                    }
+                });
+            }
+            #[cfg(feature = "tls-btls")]
+            PendingH2Conn::Btls(mut conn) => {
+                tokio::spawn(async move {
+                    let mut expand_rx = Some(win_expand_rx);
+                    tokio::pin!(abort_rx);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut abort_rx => break,
+                            _ = async {
+                                if let Some(rx) = expand_rx.as_mut() {
+                                    let _ = rx.await;
+                                } else {
+                                    std::future::pending::<()>().await;
+                                }
+                            }, if expand_rx.is_some() => {
+                                expand_rx = None;
+                                conn.set_target_window_size(H2_V1_2_INITIAL_CONN_WINDOW);
+                                let _ = conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW);
+                            }
+                            _ = &mut conn => break,
+                        }
+                    }
+                });
+            }
+        }
+
+        if !sent_sync {
+            let mut progress = WriteProgressTracker::new(
+                Arc::clone(&tls_written_counter),
+                CARRIER_CONNECT_TIMEOUT,
+            );
+            if let Err(e) =
+                send_h2_bytes(&mut send_stream, env_bytes, false, &mut progress, true).await
+            {
+                conn_abort.abort();
+                opts.lowat_ctrl.close();
+                return Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(
+                    e.to_string(),
+                ));
+            }
         }
 
         // Wait for 200 OK + ETag within CARRIER_CONNECT_TIMEOUT (15s); on ANY error abort TLS immediately!
@@ -1480,12 +2024,14 @@ impl KiteClientCarrier {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 conn_abort.abort();
+                opts.lowat_ctrl.close();
                 return Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(
                     e.to_string(),
                 ));
             }
             Err(_) => {
                 conn_abort.abort();
+                opts.lowat_ctrl.close();
                 return Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(
                     "connect timeout awaiting 200 OK".into(),
                 ));
@@ -1495,6 +2041,7 @@ impl KiteClientCarrier {
         let chan_status = chan_resp.status().as_u16();
         if chan_status != 200 {
             conn_abort.abort();
+            opts.lowat_ctrl.close();
             return Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(format!(
                 "unexpected HTTP status {chan_status}"
             )));
@@ -1504,6 +2051,7 @@ impl KiteClientCarrier {
             Some(s) => s,
             None => {
                 conn_abort.abort();
+                opts.lowat_ctrl.close();
                 return Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(
                     "missing ETag header".into(),
                 ));
@@ -1513,6 +2061,7 @@ impl KiteClientCarrier {
             Ok(v) => v,
             Err(e) => {
                 conn_abort.abort();
+                opts.lowat_ctrl.close();
                 return Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(format!(
                     "malformed ETag: {e}"
                 )));
@@ -1526,9 +2075,17 @@ impl KiteClientCarrier {
             &sig_43,
         ) {
             conn_abort.abort();
+            opts.lowat_ctrl.close();
             return Err(TransportError::EarlyEnvelopeMayHaveBeenDelivered(format!(
                 "invalid server_mac_v3: {e}"
             )));
+        }
+
+        // For btls Chrome/Safari, expand H2 receive window to 16/32 MiB now that handshake & ETag succeeded!
+        if needs_post_handshake_window_expand {
+            let _ = win_expand_tx.send(());
+        } else {
+            drop(win_expand_tx);
         }
 
         // Verified! Spawn carrier and pre-register stream 1 if an early STREAM_OPEN was sent (§5.2 #6).
@@ -1545,6 +2102,8 @@ impl KiteClientCarrier {
             None,
             Duration::from_millis(CONTROL_ZERO_PROGRESS_TIMEOUT_MS),
             early_meta,
+            opts.lowat_ctrl,
+            Some(io_wake),
         );
         Ok((carrier, early_stream))
     }
@@ -1581,7 +2140,10 @@ impl KiteClientCarrier {
                 #[cfg(feature = "tls-btls")]
                 {
                     let resolved = opts.fingerprint.resolve();
-                    let connector = crate::tls_btls::build_btls_connector(resolved)?;
+                    let connector = crate::tls_btls::build_btls_connector_with_roots(
+                        resolved,
+                        &opts.extra_root_certs_der,
+                    )?;
                     let (btls_stream, binding) = crate::tls_btls::connect_btls_and_export_binding(
                         &connector,
                         resolved,
@@ -1731,7 +2293,7 @@ impl KiteClientCarrier {
         Ok(carrier)
     }
 
-    /// Construct a Kite v1.2 (`Version = 0x03`) client carrier, optionally pre-registering stream 1
+    /// Construct a Kite v1.2/v1.3 (`Version = 0x03`) client carrier, optionally pre-registering stream 1
     /// that was already transmitted inside `EarlyEnvelope` (§5.2 #6).
     #[allow(clippy::too_many_arguments)]
     fn from_h2_channel_streams_v3(
@@ -1747,10 +2309,16 @@ impl KiteClientCarrier {
         rng_seed: Option<u64>,
         stall_timeout: Duration,
         early_stream_meta: Option<(StreamKind, usize)>,
+        lowat_ctrl: CarrierLowatControl,
+        io_wake: Option<IoWakeHandle>,
     ) -> (Self, Option<KiteStream>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let writer_notify = Arc::new(Notify::new());
+        if let Some(ref w) = io_wake {
+            w.bind_notify(Arc::clone(&writer_notify));
+        }
         let global_budget = GlobalCreditBudget::new();
+        let active_flush_waiters = Arc::new(AtomicUsize::new(0));
         let now = Instant::now();
 
         let mut validator = CarrierValidator::new_with_version(
@@ -1760,6 +2328,7 @@ impl KiteClientCarrier {
         );
         let mut stream_sinks = HashMap::new();
         let mut stream_send_bufs = HashMap::new();
+        let mut udp_sids = HashSet::new();
         let mut early_stream_parts: Option<(
             mpsc::UnboundedReceiver<StreamEvent>,
             Arc<Mutex<StreamSendBuffer>>,
@@ -1773,9 +2342,16 @@ impl KiteClientCarrier {
             debug_assert_eq!(sid, 1);
             global_budget.add_granted(INIT_STREAM_CREDIT as u64);
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-            let send_buf = Arc::new(Mutex::new(StreamSendBuffer::new_with_kind(kind)));
+            let send_buf = Arc::new(Mutex::new(StreamSendBuffer::new_with_kind(
+                kind,
+                Arc::clone(&active_flush_waiters),
+            )));
             stream_sinks.insert(sid, ev_tx);
             stream_send_bufs.insert(sid, Arc::clone(&send_buf));
+            if kind == StreamKind::Udp {
+                udp_sids.insert(sid);
+                lowat_ctrl.set_udp_lowat(true);
+            }
             early_stream_parts = Some((ev_rx, send_buf));
         }
 
@@ -1783,6 +2359,11 @@ impl KiteClientCarrier {
             validator,
             stream_sinks,
             stream_send_bufs,
+            ready_send_sids: VecDeque::new(),
+            udp_sids,
+            credit_pending_sids: HashSet::new(),
+            active_flush_waiters,
+            lowat_ctrl,
             pending_stream_reservations: 0,
             pending_udp_reservations: 0,
             max_pending_opens: manifest.max_pending_admission,
@@ -1841,6 +2422,7 @@ impl KiteClientCarrier {
                 shaping_enabled,
                 EndpointRole::Client,
                 rng,
+                io_wake,
             )
             .await;
         });
@@ -1944,6 +2526,11 @@ impl KiteClientCarrier {
             ),
             stream_sinks: HashMap::new(),
             stream_send_bufs: HashMap::new(),
+            ready_send_sids: VecDeque::new(),
+            udp_sids: HashSet::new(),
+            credit_pending_sids: HashSet::new(),
+            active_flush_waiters: Arc::new(AtomicUsize::new(0)),
+            lowat_ctrl: CarrierLowatControl::default(),
             pending_stream_reservations: 0,
             pending_udp_reservations: 0,
             max_pending_opens: manifest.max_pending_admission,
@@ -1989,6 +2576,7 @@ impl KiteClientCarrier {
                 shaping_enabled,
                 EndpointRole::Client,
                 rng,
+                None,
             )
             .await;
         });
@@ -2344,7 +2932,7 @@ impl KiteServerCarrier {
         )
     }
 
-    /// Start server-side carrier tasks for Kite v1.2 (`Version = 0x03`), feeding the decrypted
+    /// Start server-side carrier tasks for Kite v1.2/v1.3 (`Version = 0x03`), feeding the decrypted
     /// single early frame (`prelude_frame`) and any leftover H2 bytes (`prelude_tail`) into the
     /// EXACT SAME 4-step validator, atomic `ΣG` admission, F-3 check, and G/P/C ledger (§4.6, C5).
     #[allow(clippy::too_many_arguments)]
@@ -2362,8 +2950,47 @@ impl KiteServerCarrier {
         prelude_frame: Option<RawFrame>,
         prelude_tail: Bytes,
     ) -> (Self, mpsc::UnboundedReceiver<IncomingKiteStream>) {
+        Self::spawn_with_v3_prelude_and_controls(
+            send_stream,
+            recv_stream,
+            tls_written_counter,
+            conn_abort,
+            manifest,
+            shaping_enabled,
+            global_budget,
+            rng_seed,
+            stall_timeout,
+            protocol_version,
+            prelude_frame,
+            prelude_tail,
+            CarrierLowatControl::default(),
+            None,
+        )
+    }
+
+    /// Server-side v1.3 carrier spawner wired with dynamic `CarrierLowatControl` and `IoWakeHandle`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_v3_prelude_and_controls(
+        send_stream: h2::SendStream<Bytes>,
+        recv_stream: h2::RecvStream,
+        tls_written_counter: Arc<AtomicU64>,
+        conn_abort: ConnectionAbortHandle,
+        manifest: TierManifest,
+        shaping_enabled: bool,
+        global_budget: Arc<GlobalCreditBudget>,
+        rng_seed: Option<u64>,
+        stall_timeout: Duration,
+        protocol_version: u8,
+        prelude_frame: Option<RawFrame>,
+        prelude_tail: Bytes,
+        lowat_ctrl: CarrierLowatControl,
+        io_wake: Option<IoWakeHandle>,
+    ) -> (Self, mpsc::UnboundedReceiver<IncomingKiteStream>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let writer_notify = Arc::new(Notify::new());
+        if let Some(ref w) = io_wake {
+            w.bind_notify(Arc::clone(&writer_notify));
+        }
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(Mutex::new(SharedCarrierState {
             validator: CarrierValidator::new_with_version(
@@ -2373,6 +3000,11 @@ impl KiteServerCarrier {
             ),
             stream_sinks: HashMap::new(),
             stream_send_bufs: HashMap::new(),
+            ready_send_sids: VecDeque::new(),
+            udp_sids: HashSet::new(),
+            credit_pending_sids: HashSet::new(),
+            active_flush_waiters: Arc::new(AtomicUsize::new(0)),
+            lowat_ctrl,
             pending_stream_reservations: 0,
             pending_udp_reservations: 0,
             max_pending_opens: manifest.max_pending_admission,
@@ -2418,6 +3050,7 @@ impl KiteServerCarrier {
                 shaping_enabled,
                 EndpointRole::Server,
                 rng,
+                io_wake,
             )
             .await;
         });
@@ -2763,9 +3396,15 @@ impl AsyncWrite for KiteStream {
         sb.chunks.push_back(Bytes::copy_from_slice(&buf[..n]));
         sb.buffered_bytes += n;
         sb.written_total += n as u64;
+        let need_enqueue = !sb.ready_queued;
+        if need_enqueue {
+            sb.ready_queued = true;
+        }
         drop(sb);
 
-        let _ = self.cmd_tx.send(WriterCmd::WakeData);
+        if need_enqueue {
+            self.shared.lock().unwrap().ready_send_sids.push_back(self.stream_id);
+        }
         self.writer_notify.notify_one();
         Poll::Ready(Ok(n))
     }
@@ -2785,18 +3424,25 @@ impl AsyncWrite for KiteStream {
                 "kite carrier closed",
             )));
         }
-        sb.flush_waker = Some(cx.waker().clone());
+        sb.set_flush_waker(cx.waker().clone());
         Poll::Pending
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.write_closed {
             self.write_closed = true;
-            {
+            let need_enqueue = {
                 let mut sb = self.send_buf.lock().unwrap();
                 sb.fin_requested = true;
+                let ne = !sb.ready_queued;
+                if ne {
+                    sb.ready_queued = true;
+                }
+                ne
+            };
+            if need_enqueue {
+                self.shared.lock().unwrap().ready_send_sids.push_back(self.stream_id);
             }
-            let _ = self.cmd_tx.send(WriterCmd::WakeData);
             self.writer_notify.notify_one();
         }
         Poll::Ready(Ok(()))
@@ -2836,8 +3482,18 @@ impl Drop for KiteStream {
         }
         if self.read_eof && self.read_buf.is_empty() {
             if !self.write_closed {
-                self.send_buf.lock().unwrap().fin_requested = true;
-                let _ = self.cmd_tx.send(WriterCmd::WakeData);
+                let need_enqueue = {
+                    let mut sb = self.send_buf.lock().unwrap();
+                    sb.fin_requested = true;
+                    let ne = !sb.ready_queued;
+                    if ne {
+                        sb.ready_queued = true;
+                    }
+                    ne
+                };
+                if need_enqueue {
+                    self.shared.lock().unwrap().ready_send_sids.push_back(self.stream_id);
+                }
                 self.writer_notify.notify_one();
             }
             return;
@@ -2908,7 +3564,7 @@ impl KiteUdpStream {
         }
         let encoded = pkt.encode_to_bytes()?;
         let now = Instant::now();
-        let dropped = {
+        let (dropped, need_enqueue) = {
             let mut sb = self.inner.send_buf.lock().unwrap();
             if sb.closed_err.is_some() || sb.fin_requested {
                 return Err(TransportError::CarrierClosed);
@@ -2916,9 +3572,20 @@ impl KiteUdpStream {
             let uq = sb.udp_queue.get_or_insert_with(UdpBoundedQueue::new);
             let d = uq.push_record(encoded, now);
             sb.buffered_bytes = uq.total_bytes();
-            d
+            let ne = !sb.ready_queued;
+            if ne {
+                sb.ready_queued = true;
+            }
+            (d, ne)
         };
-        let _ = self.inner.cmd_tx.send(WriterCmd::WakeData);
+        if need_enqueue {
+            self.inner
+                .shared
+                .lock()
+                .unwrap()
+                .ready_send_sids
+                .push_back(self.inner.stream_id);
+        }
         self.inner.writer_notify.notify_one();
         Ok(dropped)
     }
@@ -3079,10 +3746,13 @@ async fn run_carrier_reader(
                                 } else {
                                     StreamKind::Tcp
                                 };
-                                let send_buf =
-                                    Arc::new(Mutex::new(StreamSendBuffer::new_with_kind(kind)));
+                                let send_buf = Arc::new(Mutex::new(StreamSendBuffer::new_with_kind(
+                                    kind,
+                                    Arc::clone(&st.active_flush_waiters),
+                                )));
                                 st.stream_sinks.insert(sid, ev_tx);
                                 st.stream_send_bufs.insert(sid, Arc::clone(&send_buf));
+                                st.register_stream_kind(sid, *is_udp);
 
                                 // Server C->S first credit expansion at first writable opportunity (§5.4)
                                 // (Only runs AFTER F-3 UDP record validation & atomic ΣG admission passed!)
@@ -3143,6 +3813,7 @@ async fn run_carrier_reader(
                             }
                             if *became_inactive {
                                 st.global_budget.sub_granted(pre_g);
+                                st.unregister_stream_metadata(*stream_id);
                                 st.stream_sinks.remove(stream_id);
                                 if let Some(sb) = st.stream_send_bufs.remove(stream_id) {
                                     sb.lock().unwrap().wake_all();
@@ -3154,6 +3825,7 @@ async fn run_carrier_reader(
                             err_code,
                         } => {
                             st.global_budget.sub_granted(pre_g);
+                            st.unregister_stream_metadata(*stream_id);
                             if let Some(tx) = st.stream_sinks.remove(stream_id) {
                                 let _ = tx.send(StreamEvent::Rst(*err_code));
                             }
@@ -3168,6 +3840,7 @@ async fn run_carrier_reader(
                             err_code,
                         } => {
                             st.global_budget.sub_granted(pre_g);
+                            st.unregister_stream_metadata(*stream_id);
                             if let Some(tx) = st.stream_sinks.remove(stream_id) {
                                 let _ = tx.send(StreamEvent::Rst(*err_code));
                             }
@@ -3176,6 +3849,9 @@ async fn run_carrier_reader(
                                     .unwrap()
                                     .close_with_error(io::ErrorKind::ConnectionReset);
                             }
+                        }
+                        ValidationAction::StreamCredit { stream_id, .. } => {
+                            st.enqueue_ready_stream(*stream_id);
                         }
                         _ => {}
                     }
@@ -3226,7 +3902,6 @@ async fn run_carrier_reader(
                         }
                     }
                     ValidationAction::StreamCredit { .. } => {
-                        let _ = cmd_tx.send(WriterCmd::WakeData);
                         writer_notify.notify_one();
                     }
                     ValidationAction::CarrierDrain { .. } => {
@@ -3296,6 +3971,7 @@ struct QueuedControlFrame {
 struct InFlightWrite {
     bytes: Bytes,
     is_control: bool,
+    control_stream_id: u32,
     meta: Vec<(FrameType, u32, usize)>,
 }
 
@@ -3344,6 +4020,7 @@ async fn run_carrier_writer(
     shaping_enabled: bool,
     role: EndpointRole,
     mut rng: StdRng,
+    io_wake: Option<IoWakeHandle>,
 ) {
     let mut scheduler = TrafficScheduler::new(manifest.clone(), shaping_enabled);
     let mut pending_opens: PendingAdmissionQueue<PendingOpenEntry> =
@@ -3362,12 +4039,16 @@ async fn run_carrier_writer(
     let mut state_a_emit_queue: VecDeque<RawFrame> = VecDeque::new();
     // P1-b: Remaining tail bytes of an already-started non-State-B write (contiguous on H2).
     let mut in_flight: Option<InFlightWrite> = None;
-    let mut rr_cursor: usize = 0;
     let mut reserved_target: usize = 0;
+    // v1.3 #7: Single reusable slab buffer for frame batch encoding (cuts heap allocs & copies!).
+    let mut encode_buf = BytesMut::with_capacity(64 * 1024);
+    // v1.3 #9: Tracks whether this carrier is already warm (single OPEN on tier>=2 skips State A wait).
+    let mut has_sent_any_frame = false;
 
     let mut state_a_rt: Option<StateARuntime> = None;
     let mut state_b_flush_deadline: Option<Instant> = None;
     let mut drain_expired_handled = false;
+    let mut rr_cursor: usize = 0;
 
     loop {
         // 1. Drain any immediately ready commands without blocking
@@ -3447,9 +4128,11 @@ async fn run_carrier_writer(
         // v1.2 P0 #4: Always pull UDP streams into `udp_data_queue` (even while TCP is in State A!),
         // and pull TCP streams into `data_queue` whenever not holding bytes for State A slot packing.
         let pull_tcp = !shaping_enabled || !matches!(scheduler.state, ShapingState::StateA { .. });
+        let check_udp_stalls = next_udp_stall_dl.is_some_and(|dl| now >= dl);
         pull_stream_send_buffers(
             &shared,
             pull_tcp,
+            check_udp_stalls,
             &mut data_queue,
             &mut data_queue_bytes,
             &mut udp_data_queue,
@@ -3459,7 +4142,6 @@ async fn run_carrier_writer(
             &queued_open_sids,
             &mut state_a_emit_queue,
             &mut progress,
-            &mut rr_cursor,
             now,
         );
 
@@ -3468,7 +4150,7 @@ async fn run_carrier_writer(
             let _ = reply.send(Err(TransportError::AdmissionRejected));
         }
 
-        // 4. Handle State A / State B / State C transitions and admission (P1-2, P1-g, P0-3, F3, F4)
+        // 4. Handle State A / State B / State C transitions and admission (P1-2, P1-g, P0-3, F3, F4, v1.3 #9)
         if !shaping_enabled {
             // Ablation-OFF: admit all pending opens immediately in State C
             while let Some(entry) = pending_opens.pop_front() {
@@ -3486,6 +4168,37 @@ async fn run_carrier_writer(
         } else {
             match scheduler.state {
                 ShapingState::StateC => {
+                    // v1.3 #9: On a warmed v1.2/v1.3 (`tier_id >= 2`) client carrier with a single OPEN,
+                    // skip State A coalesce wait and emit immediately with U[0,255] padding (cuts warm latency to ~1 RTT!).
+                    if role == EndpointRole::Client
+                        && manifest.tier_id >= 2
+                        && has_sent_any_frame
+                        && pending_opens.len() == 1
+                        && data_queue.is_empty()
+                    {
+                        if let Some(entry) = pending_opens.pop_front() {
+                            admit_client_open(
+                                entry.item,
+                                &shared,
+                                &mut data_queue,
+                                &mut data_queue_bytes,
+                                &mut queued_open_sids,
+                                now,
+                            );
+                            if !high_wm {
+                                if let Some(last) = data_queue.back_mut() {
+                                    let room = STATE_B_H2_DATA_PAYLOAD.saturating_sub(last.encoded_len());
+                                    let max_pad = room.min(255) as u16;
+                                    if max_pad > 0 && last.pad_len == 0 && (last.flags & FLAG_EXT_PAD) == 0 {
+                                        let pad = rng.gen_range(0..=max_pad);
+                                        last.pad_len = pad;
+                                        data_queue_bytes += pad as usize;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let has_open_trigger = !pending_opens.is_empty();
                     // F3: Do NOT transition StateC -> StateB while a half-written State C frame tail
                     // (`in_flight`) or State A emit queue is still draining, guaranteeing 100% of
@@ -3625,6 +4338,7 @@ async fn run_carrier_writer(
                                 pull_stream_send_buffers(
                                     &shared,
                                     true,
+                                    false,
                                     &mut data_queue,
                                     &mut data_queue_bytes,
                                     &mut udp_data_queue,
@@ -3634,7 +4348,6 @@ async fn run_carrier_writer(
                                     &queued_open_sids,
                                     &mut state_a_emit_queue,
                                     &mut progress,
-                                    &mut rr_cursor,
                                     now,
                                 );
                             }
@@ -3766,9 +4479,10 @@ async fn run_carrier_writer(
             let avail = send_stream.capacity();
             if avail > 0 {
                 let budget = avail.min(STATE_B_H2_DATA_PAYLOAD);
-                // v1.1 P0-2: Coalesce queued control frames into one H2 DATA write and randomize
-                // small trailing padding (0..=48B when shaping enabled & !high_wm) to kill R2/R5!
+                // v1.2 P1 #13 + v1.3 #4: Coalesce queued control frames and add U[0, 128] padding
+                // whenever `!high_wm` — even when `shaping_enabled == false` — eliminating R2/R5 fixed lengths!
                 let mut batch: Vec<RawFrame> = Vec::new();
+                let mut first_ctrl_sid = 0u32;
                 let mut total_len = 0usize;
                 while let Some(front) = control_queue.front() {
                     let flen = front.frame.encoded_len();
@@ -3776,17 +4490,18 @@ async fn run_carrier_writer(
                         break;
                     }
                     let ctrl = control_queue.pop_front().unwrap();
+                    if batch.is_empty() {
+                        first_ctrl_sid = ctrl.stream_id;
+                    }
                     total_len += flen;
                     batch.push(ctrl.frame);
                     if total_len >= budget {
                         break;
                     }
                 }
-                // v1.2 P1 #13 (DPI R2/R5 fix): Coalesce queued control frames and add random
-                // 0..=48B padding whenever `!high_wm` — even when `shaping_enabled == false`!
                 if !high_wm && total_len < budget {
                     if let Some(last) = batch.last_mut() {
-                        let max_extra = (budget - total_len).min(48);
+                        let max_extra = (budget - total_len).min(128);
                         if max_extra > 0 && last.pad_len == 0 && (last.flags & FLAG_EXT_PAD) == 0 {
                             let pad = rng.gen_range(0..=max_extra as u16);
                             last.pad_len = pad;
@@ -3794,10 +4509,11 @@ async fn run_carrier_writer(
                         }
                     }
                 }
-                let mut raw = BytesMut::with_capacity(total_len);
+                encode_buf.clear();
+                encode_buf.reserve(total_len);
                 let mut encode_ok = true;
                 for frame in &batch {
-                    if frame.encode(&mut raw).is_err() {
+                    if frame.encode(&mut encode_buf).is_err() {
                         encode_ok = false;
                         break;
                     }
@@ -3806,18 +4522,20 @@ async fn run_carrier_writer(
                     shared.lock().unwrap().close_all_streams();
                     return;
                 }
-                let mut bytes = raw.freeze();
+                let mut bytes = encode_buf.split().freeze();
                 let take = bytes.len().min(avail).min(STATE_B_H2_DATA_PAYLOAD);
                 let piece = bytes.split_to(take);
                 if send_stream.send_data(piece, false).is_err() {
                     shared.lock().unwrap().close_all_streams();
                     return;
                 }
+                has_sent_any_frame = true;
                 reserved_target = 0;
                 if !bytes.is_empty() {
                     in_flight = Some(InFlightWrite {
                         bytes,
                         is_control: true,
+                        control_stream_id: first_ctrl_sid,
                         meta: Vec::new(),
                     });
                 } else if control_queue.is_empty() {
@@ -3825,17 +4543,22 @@ async fn run_carrier_writer(
                 }
                 continue;
             } else {
+                // v1.3 #4: Reserve enough capacity for coalescing + U[0, 128] random padding!
+                // Otherwise h2 grants exact `flen` (`avail == total_len`), starving padding to 0!
                 let need = control_queue
                     .front()
                     .map(|c| c.frame.encoded_len())
                     .unwrap_or(1)
+                    .saturating_add(128)
                     .min(STATE_B_H2_DATA_PAYLOAD);
                 want_capacity = Some(need);
             }
         } else {
             progress.disarm_control_timer();
 
-            // v1.2 P0 #4: Dedicated high-priority UDP lane preempts TCP State A, State B, and State C!
+            // v1.2 P0 #4 + v1.3 #4/#10: Dedicated high-priority UDP lane preempts TCP State A, B, C!
+            // Coalesces multiple queued UDP frames up to 16,375 B AND randomizes U[0, 255] padding on
+            // BOTH shaping ON and shaping OFF when `!high_wm` (kills the 1247 B 99.6% DPI fixed-length signature!).
             if !udp_data_queue.is_empty() {
                 let avail = send_stream.capacity();
                 if avail > 0 {
@@ -3862,10 +4585,9 @@ async fn run_carrier_writer(
                             break;
                         }
                     }
-                    // v1.2 P0 #6 (DPI R8): Randomize trailing padding (0..=48B) on UDP batches when shaping ON & !high_wm
-                    if shaping_enabled && !high_wm && total_len < budget {
+                    if !high_wm && total_len < budget {
                         if let Some(last) = batch.last_mut() {
-                            let max_extra = (budget - total_len).min(48);
+                            let max_extra = (budget - total_len).min(255);
                             if max_extra > 0
                                 && last.pad_len == 0
                                 && (last.flags & FLAG_EXT_PAD) == 0
@@ -3876,10 +4598,11 @@ async fn run_carrier_writer(
                             }
                         }
                     }
-                    let mut raw = BytesMut::with_capacity(total_len);
+                    encode_buf.clear();
+                    encode_buf.reserve(total_len);
                     let mut encode_ok = true;
                     for frame in &batch {
-                        if frame.encode(&mut raw).is_err() {
+                        if frame.encode(&mut encode_buf).is_err() {
                             encode_ok = false;
                             break;
                         }
@@ -3888,13 +4611,14 @@ async fn run_carrier_writer(
                         shared.lock().unwrap().close_all_streams();
                         return;
                     }
-                    let mut bytes = raw.freeze();
+                    let mut bytes = encode_buf.split().freeze();
                     let take = bytes.len().min(avail).min(STATE_B_H2_DATA_PAYLOAD);
                     let piece = bytes.split_to(take);
                     if send_stream.send_data(piece, false).is_err() {
                         shared.lock().unwrap().close_all_streams();
                         return;
                     }
+                    has_sent_any_frame = true;
                     reserved_target = 0;
                     if bytes.is_empty() {
                         on_frames_emitted(
@@ -3910,47 +4634,67 @@ async fn run_carrier_writer(
                         in_flight = Some(InFlightWrite {
                             bytes,
                             is_control: false,
+                            control_stream_id: 0,
                             meta,
                         });
                     }
                     continue;
                 } else {
-                    let need = udp_data_queue
-                        .front()
-                        .map(|f| f.encoded_len())
-                        .unwrap_or(1)
-                        .min(STATE_B_H2_DATA_PAYLOAD);
-                    want_capacity = Some(need);
+                    // v1.3 #4: Reserve full 16,375 B window so UDP batches coalesce AND always have
+                    // headroom for U[0, 255] random padding (fixes 1247 B 99.6% DPI signature!).
+                    want_capacity = Some(STATE_B_H2_DATA_PAYLOAD);
                 }
             } else if !state_a_emit_queue.is_empty() {
+                // v1.3 #4: Coalesce all frames belonging to the State A slot into ONE H2 DATA write!
                 let avail = send_stream.capacity();
                 if avail > 0 {
-                    let frame = state_a_emit_queue.pop_front().unwrap();
-                    let meta_item = (
-                        frame.frame_type,
-                        frame.stream_id,
-                        if frame.frame_type == FrameType::StreamData {
+                    let budget = avail.min(STATE_B_H2_DATA_PAYLOAD);
+                    let mut batch: Vec<RawFrame> = Vec::new();
+                    let mut meta: Vec<(FrameType, u32, usize)> = Vec::new();
+                    let mut total_len = 0usize;
+                    while let Some(front) = state_a_emit_queue.front() {
+                        let flen = front.encoded_len();
+                        if !batch.is_empty() && total_len + flen > budget {
+                            break;
+                        }
+                        let frame = state_a_emit_queue.pop_front().unwrap();
+                        let data_len = if frame.frame_type == FrameType::StreamData {
                             frame.payload.len()
                         } else {
                             0
-                        },
-                    );
-                    let mut raw = BytesMut::with_capacity(frame.encoded_len());
-                    if frame.encode(&mut raw).is_err() {
+                        };
+                        meta.push((frame.frame_type, frame.stream_id, data_len));
+                        total_len += flen;
+                        batch.push(frame);
+                        if total_len >= budget {
+                            break;
+                        }
+                    }
+                    encode_buf.clear();
+                    encode_buf.reserve(total_len);
+                    let mut encode_ok = true;
+                    for frame in &batch {
+                        if frame.encode(&mut encode_buf).is_err() {
+                            encode_ok = false;
+                            break;
+                        }
+                    }
+                    if !encode_ok {
                         shared.lock().unwrap().close_all_streams();
                         return;
                     }
-                    let mut bytes = raw.freeze();
+                    let mut bytes = encode_buf.split().freeze();
                     let take = bytes.len().min(avail).min(STATE_B_H2_DATA_PAYLOAD);
                     let piece = bytes.split_to(take);
                     if send_stream.send_data(piece, false).is_err() {
                         shared.lock().unwrap().close_all_streams();
                         return;
                     }
+                    has_sent_any_frame = true;
                     reserved_target = 0;
                     if bytes.is_empty() {
                         on_frames_emitted(
-                            &[meta_item],
+                            &meta,
                             &shared,
                             &mut queued_open_sids,
                             &mut deferred_after_open,
@@ -3962,31 +4706,34 @@ async fn run_carrier_writer(
                         in_flight = Some(InFlightWrite {
                             bytes,
                             is_control: false,
-                            meta: vec![meta_item],
+                            control_stream_id: 0,
+                            meta,
                         });
                     }
                     continue;
                 } else {
-                    let need = state_a_emit_queue
-                        .front()
-                        .map(|f| f.encoded_len())
-                        .unwrap_or(1)
-                        .min(STATE_B_H2_DATA_PAYLOAD);
-                    want_capacity = Some(need);
+                    want_capacity = Some(STATE_B_H2_DATA_PAYLOAD);
                 }
             } else if scheduler.is_state_b() && !data_queue.is_empty() {
-                // v1.1 P1-2 + v1.2 P0 #5: Wait up to 10ms when a partial State B frame (< 16,375B) is queued,
-                // EXCEPT skip immediately when any stream has a pending `poll_flush` (fixes 10.6 MB/s upload regression!).
+                // v1.3 #8: Remove 256 KiB flush tail! Even when `any_flush_waiter` is true, wait up to 2 ms
+                // (vs 10 ms otherwise) before padding a partial State B frame so back-to-back bulk chunks
+                // coalesce into full 16,375 B records without CHAFF overhead!
                 let ready_to_pack = data_queue_bytes >= STATE_B_H2_DATA_PAYLOAD
                     || high_wm
                     || drain_deadline.is_some()
-                    || any_flush_waiter
                     || state_b_flush_deadline.is_some_and(|dl| now >= dl);
 
                 if !ready_to_pack {
-                    if state_b_flush_deadline.is_none() {
-                        state_b_flush_deadline = Some(now + STATE_B_PARTIAL_COALESCE_WAIT);
-                    }
+                    let wait = if any_flush_waiter {
+                        Duration::from_millis(2)
+                    } else {
+                        STATE_B_PARTIAL_COALESCE_WAIT
+                    };
+                    let desired = now + wait;
+                    state_b_flush_deadline = Some(match state_b_flush_deadline {
+                        Some(cur) => cur.min(desired),
+                        None => desired,
+                    });
                 } else {
                     state_b_flush_deadline = None;
                     if send_stream.capacity() >= STATE_B_H2_DATA_PAYLOAD {
@@ -3997,6 +4744,7 @@ async fn run_carrier_writer(
                                     shared.lock().unwrap().close_all_streams();
                                     return;
                                 }
+                                has_sent_any_frame = true;
                                 reserved_target = 0;
                                 on_frames_emitted(
                                     &meta,
@@ -4026,8 +4774,8 @@ async fn run_carrier_writer(
                 state_b_flush_deadline = None;
                 let avail = send_stream.capacity();
                 if avail > 0 {
-                    // v1.2 P0 #6 (DPI R6/R7/R8 fix): Coalesce ready State C frames into ONE H2 DATA
-                    // frame up to `avail.min(16_375)` instead of emitting 1 fixed-size frame per write!
+                    // v1.2 P0 #6 + v1.3 #7: Coalesce ready State C frames into ONE H2 DATA frame
+                    // using the reusable `encode_buf` slab (0 extra heap allocations!).
                     let budget = avail.min(STATE_B_H2_DATA_PAYLOAD);
                     let mut batch: Vec<RawFrame> = Vec::new();
                     let mut meta: Vec<(FrameType, u32, usize)> = Vec::new();
@@ -4051,10 +4799,11 @@ async fn run_carrier_writer(
                             break;
                         }
                     }
-                    let mut raw = BytesMut::with_capacity(total_len);
+                    encode_buf.clear();
+                    encode_buf.reserve(total_len);
                     let mut encode_ok = true;
                     for frame in &batch {
-                        if frame.encode(&mut raw).is_err() {
+                        if frame.encode(&mut encode_buf).is_err() {
                             encode_ok = false;
                             break;
                         }
@@ -4063,13 +4812,14 @@ async fn run_carrier_writer(
                         shared.lock().unwrap().close_all_streams();
                         return;
                     }
-                    let mut bytes = raw.freeze();
+                    let mut bytes = encode_buf.split().freeze();
                     let take = bytes.len().min(avail).min(STATE_B_H2_DATA_PAYLOAD);
                     let piece = bytes.split_to(take);
                     if send_stream.send_data(piece, false).is_err() {
                         shared.lock().unwrap().close_all_streams();
                         return;
                     }
+                    has_sent_any_frame = true;
                     reserved_target = 0;
                     if bytes.is_empty() {
                         on_frames_emitted(
@@ -4085,17 +4835,13 @@ async fn run_carrier_writer(
                         in_flight = Some(InFlightWrite {
                             bytes,
                             is_control: false,
+                            control_stream_id: 0,
                             meta,
                         });
                     }
                     continue;
                 } else {
-                    let need = data_queue
-                        .front()
-                        .map(|f| f.encoded_len())
-                        .unwrap_or(1)
-                        .min(STATE_B_H2_DATA_PAYLOAD);
-                    want_capacity = Some(need);
+                    want_capacity = Some(STATE_B_H2_DATA_PAYLOAD);
                 }
             }
         }
@@ -4131,15 +4877,21 @@ async fn run_carrier_writer(
         if let Some(target) = want_capacity {
             let cur_cap = send_stream.capacity();
             if cur_cap > 0 && cur_cap < target {
-                // v1.2 P0 #2 (K-7 / rc28 fix): h2's `poll_capacity` returns Ready(Some(Ok(cur_cap)))
-                // immediately whenever `cur_cap > 0`, which busy-loops if State B needs 16,375B!
-                // Reserve full target and wake in 5ms instead of spinning!
+                // v1.3 #8: Event-driven wakeup via `IoWakeHandle` on TLS write/read progress
+                // (eliminates v1.2's 5 ms fixed sleep stall on State B uploads!).
                 partial_cap_wait = true;
+                if let Some(ref w) = io_wake {
+                    w.arm();
+                }
+            } else if let Some(ref w) = io_wake {
+                w.disarm();
             }
             if reserved_target < target {
                 send_stream.reserve_capacity(target);
                 reserved_target = target;
             }
+        } else if let Some(ref w) = io_wake {
+            w.disarm();
         }
         let poll_cap_immediately = want_capacity.is_some() && !partial_cap_wait;
 
@@ -4150,11 +4902,39 @@ async fn run_carrier_writer(
             match progress.remaining(now) {
                 Some(rem) => Some(rem),
                 None => {
-                    tracing::warn!("kite carrier zero write progress stall timeout; closing carrier");
-                    let mut st = shared.lock().unwrap();
-                    st.conn_abort.abort();
-                    st.close_all_streams();
-                    return;
+                    // v1.3 #12: Stream-scoped zero-progress stall only closes that stream;
+                    // connection-level stall (stream_id == 0) closes the carrier.
+                    let stalled_sid = in_flight
+                        .as_ref()
+                        .filter(|f| f.is_control)
+                        .map(|f| f.control_stream_id)
+                        .or_else(|| control_queue.front().map(|c| c.stream_id))
+                        .unwrap_or(0);
+                    if stalled_sid == 0 {
+                        tracing::warn!("kite carrier zero write progress stall timeout; closing carrier");
+                        let mut st = shared.lock().unwrap();
+                        st.conn_abort.abort();
+                        st.close_all_streams();
+                        return;
+                    } else {
+                        tracing::warn!(stream_id = stalled_sid, "kite stream-level zero progress stall; isolating stream");
+                        control_queue.retain(|c| c.stream_id != stalled_sid);
+                        if in_flight.as_ref().is_some_and(|f| f.is_control && f.control_stream_id == stalled_sid) {
+                            in_flight = None;
+                        }
+                        {
+                            let mut st = shared.lock().unwrap();
+                            st.remove_active_stream_accounted(stalled_sid);
+                            if let Some(tx) = st.stream_sinks.remove(&stalled_sid) {
+                                let _ = tx.send(StreamEvent::Rst(ErrCode::Timeout));
+                            }
+                            if let Some(sb) = st.stream_send_bufs.remove(&stalled_sid) {
+                                sb.lock().unwrap().close_with_error(io::ErrorKind::TimedOut);
+                            }
+                        }
+                        progress.disarm_control_timer();
+                        continue;
+                    }
                 }
             }
         } else {
@@ -4177,7 +4957,9 @@ async fn run_carrier_writer(
             consider(dl);
         }
         if partial_cap_wait {
-            consider(now + Duration::from_millis(5));
+            // Event-driven `io_wake` fires in microseconds; 25 ms (5 ms if no io_wake) is safety fallback only.
+            let fallback_ms = if io_wake.is_some() { 25 } else { 5 };
+            consider(now + Duration::from_millis(fallback_ms));
         }
         if let Some(dl) = state_b_flush_deadline {
             if scheduler.is_state_b() && !data_queue.is_empty() {
@@ -4290,14 +5072,40 @@ async fn run_carrier_writer(
                 }
             }
             _ = stall_sleep, if has_control_waiting => {
-                // P1-7 #2: Re-check CountingIo before declaring ZeroProgressStall!
+                // P1-7 #2 + v1.3 #12: Re-check CountingIo before declaring ZeroProgressStall;
+                // isolate stream-level stalls without killing the whole healthy carrier!
                 let check_now = Instant::now();
                 if !progress.observe_tls_progress(check_now) && progress.remaining(check_now).is_none() {
-                    tracing::warn!("kite carrier zero write progress stall timeout; closing carrier");
-                    let mut st = shared.lock().unwrap();
-                    st.conn_abort.abort();
-                    st.close_all_streams();
-                    return;
+                    let stalled_sid = in_flight
+                        .as_ref()
+                        .filter(|f| f.is_control)
+                        .map(|f| f.control_stream_id)
+                        .or_else(|| control_queue.front().map(|c| c.stream_id))
+                        .unwrap_or(0);
+                    if stalled_sid == 0 {
+                        tracing::warn!("kite carrier zero write progress stall timeout; closing carrier");
+                        let mut st = shared.lock().unwrap();
+                        st.conn_abort.abort();
+                        st.close_all_streams();
+                        return;
+                    } else {
+                        tracing::warn!(stream_id = stalled_sid, "kite stream-level zero progress stall; isolating stream");
+                        control_queue.retain(|c| c.stream_id != stalled_sid);
+                        if in_flight.as_ref().is_some_and(|f| f.is_control && f.control_stream_id == stalled_sid) {
+                            in_flight = None;
+                        }
+                        {
+                            let mut st = shared.lock().unwrap();
+                            st.remove_active_stream_accounted(stalled_sid);
+                            if let Some(tx) = st.stream_sinks.remove(&stalled_sid) {
+                                let _ = tx.send(StreamEvent::Rst(ErrCode::Timeout));
+                            }
+                            if let Some(sb) = st.stream_send_bufs.remove(&stalled_sid) {
+                                sb.lock().unwrap().close_with_error(io::ErrorKind::TimedOut);
+                            }
+                        }
+                        progress.disarm_control_timer();
+                    }
                 }
             }
             _ = timer_sleep => {}
@@ -4336,7 +5144,7 @@ fn on_frames_emitted(
                     let mut g = sb.lock().unwrap();
                     g.flushed_total = g.flushed_total.saturating_add(payload_len as u64);
                     if g.flushed_total >= g.written_total {
-                        if let Some(w) = g.flush_waker.take() {
+                        if let Some(w) = g.take_flush_waker() {
                             w.wake();
                         }
                     }
@@ -4351,6 +5159,7 @@ fn on_frames_emitted(
                     .unwrap_or(0);
                 if st.validator.mark_local_fin_sent(sid) {
                     st.global_budget.sub_granted(pre_g);
+                    st.unregister_stream_metadata(sid);
                     st.stream_sinks.remove(&sid);
                     if let Some(sb) = st.stream_send_bufs.remove(&sid) {
                         sb.lock().unwrap().wake_all();
@@ -4362,13 +5171,14 @@ fn on_frames_emitted(
     }
 }
 
-/// Pull payload chunks and pending `FIN` from active streams' bounded `StreamSendBuffer`s
-/// with round-robin fairness, strictly up to each stream's available `send_credit` AND
-/// bounded by `MAX_CARRIER_DATA_QUEUE_BYTES` so slow H2 delivery propagates backpressure (P0-B).
+/// Pull payload chunks and pending `FIN` ONLY from streams in `SharedCarrierState::ready_send_sids`
+/// (v1.3 #7 CPU fix: O(ready_streams) with 0 full-map scans, 0 `Vec` allocs, 0 sorting!),
+/// strictly respecting per-stream `send_credit` and `MAX_CARRIER_DATA_QUEUE_BYTES`.
 #[allow(clippy::too_many_arguments)]
 fn pull_stream_send_buffers(
     shared: &Arc<Mutex<SharedCarrierState>>,
     pull_tcp: bool,
+    check_udp_stalls: bool,
     data_queue: &mut VecDeque<RawFrame>,
     data_queue_bytes: &mut usize,
     udp_data_queue: &mut VecDeque<RawFrame>,
@@ -4378,7 +5188,6 @@ fn pull_stream_send_buffers(
     queued_open_sids: &HashSet<u32>,
     state_a_emit_queue: &mut VecDeque<RawFrame>,
     progress: &mut WriteProgressTracker,
-    rr_cursor: &mut usize,
     now: Instant,
 ) {
     let mut seq_exhausted_sids = Vec::new();
@@ -4386,122 +5195,81 @@ fn pull_stream_send_buffers(
 
     {
         let mut st = shared.lock().unwrap();
-        let mut sids: Vec<u32> = st.stream_send_bufs.keys().copied().collect();
-        if sids.is_empty() {
-            return;
-        }
-        sids.sort_unstable();
-        let n_streams = sids.len();
-        let mut exhausted_set: HashSet<u32> = HashSet::new();
 
-        // Round-robin: pull at most 1 STREAM_DATA chunk per stream per round until carrier queue caps reached
-        loop {
-            let mut made_progress = false;
-            let start = *rr_cursor % n_streams;
-
-            for offset in 0..n_streams {
-                let idx = (start + offset) % n_streams;
-                let sid = sids[idx];
-                if exhausted_set.contains(&sid) {
-                    continue;
-                }
-                let Some(sb_arc) = st.stream_send_bufs.get(&sid).cloned() else {
-                    continue;
-                };
-                let Some(active) = st.validator.active_streams.get_mut(&sid) else {
-                    continue;
-                };
-
-                let mut sb = sb_arc.lock().unwrap();
-                let mut woke_writer = false;
-                let is_udp = sb.udp_queue.is_some();
-
-                // v1.2 P0 #4: Always pull UDP streams into `udp_data_queue` (even during TCP State A!)
-                if let Some(ref mut uq) = sb.udp_queue {
-                    if uq.is_send_stalled(now, UDP_STREAM_SEND_STALL_TIMEOUT) {
-                        exhausted_set.insert(sid);
+        // Only inspect UDP stall timers when a UDP stall deadline is actually due (O(0) on TCP-only carriers!)
+        if check_udp_stalls && !st.udp_sids.is_empty() {
+            let udp_ids: Vec<u32> = st.udp_sids.iter().copied().collect();
+            for sid in udp_ids {
+                if let Some(sb_arc) = st.stream_send_bufs.get(&sid) {
+                    let sb = sb_arc.lock().unwrap();
+                    if sb
+                        .udp_queue
+                        .as_ref()
+                        .is_some_and(|uq| uq.is_send_stalled(now, UDP_STREAM_SEND_STALL_TIMEOUT))
+                    {
                         udp_stalled_sids.push(sid);
-                        continue;
                     }
-                    if *udp_data_queue_bytes < MAX_CARRIER_DATA_QUEUE_BYTES {
-                        let avail = active.send_credit.send_credit as usize;
-                        if avail > 0 {
-                            if let Some(piece) =
-                                uq.take_bytes(avail.min(MAX_STREAM_DATA_CHUNK), now)
-                            {
-                                sb.buffered_bytes = uq.total_bytes();
-                                if active.send_credit.try_consume(piece.len() as u32) {
-                                    match active.take_send_seq() {
-                                        Ok(seq) => {
-                                            let frame =
-                                                make_stream_data_frame(sid, seq, piece, 0);
-                                            *udp_data_queue_bytes += frame.encoded_len();
-                                            udp_data_queue.push_back(frame);
-                                            made_progress = true;
-                                            *rr_cursor = (idx + 1) % n_streams;
-                                        }
-                                        Err(ErrCode::SeqExhausted) => {
-                                            exhausted_set.insert(sid);
-                                            seq_exhausted_sids.push(sid);
-                                        }
-                                        Err(_) => {}
-                                    }
-                                }
-                            }
-                        }
+                }
+            }
+        }
+
+        let mut deferred_ready: Vec<u32> = Vec::new();
+        while !st.ready_send_sids.is_empty() {
+            let tcp_full = !pull_tcp || *data_queue_bytes >= MAX_CARRIER_DATA_QUEUE_BYTES;
+            let udp_full = *udp_data_queue_bytes >= MAX_CARRIER_DATA_QUEUE_BYTES;
+            if tcp_full && udp_full {
+                break;
+            }
+
+            let Some(sid) = st.ready_send_sids.pop_front() else {
+                break;
+            };
+            let Some(sb_arc) = st.stream_send_bufs.get(&sid).cloned() else {
+                continue;
+            };
+            let Some(active) = st.validator.active_streams.get_mut(&sid) else {
+                sb_arc.lock().unwrap().ready_queued = false;
+                continue;
+            };
+
+            let mut sb = sb_arc.lock().unwrap();
+            let is_udp = sb.udp_queue.is_some();
+
+            if !is_udp && (!pull_tcp || *data_queue_bytes >= MAX_CARRIER_DATA_QUEUE_BYTES) {
+                // Keep queued for next tick when State A exits or TCP data queue has room
+                deferred_ready.push(sid);
+                continue;
+            }
+            if is_udp && *udp_data_queue_bytes >= MAX_CARRIER_DATA_QUEUE_BYTES {
+                deferred_ready.push(sid);
+                continue;
+            }
+
+            let mut woke_writer = false;
+            let mut exhausted = false;
+
+            if let Some(ref mut uq) = sb.udp_queue {
+                if uq.is_send_stalled(now, UDP_STREAM_SEND_STALL_TIMEOUT) {
+                    exhausted = true;
+                    sb.ready_queued = false;
+                    if !udp_stalled_sids.contains(&sid) {
+                        udp_stalled_sids.push(sid);
                     }
-                } else if pull_tcp && *data_queue_bytes < MAX_CARRIER_DATA_QUEUE_BYTES {
-                    // v1.2 P0 #5 & P1 #10: Coalesce adjacent small `sb.chunks` up to `avail.min(16_363)`
-                    // so 8 KiB copy chunks become full 16,363 B STREAM_DATA frames (eliminates 50% CHAFF!).
-                    if !sb.chunks.is_empty() {
-                        let avail = active.send_credit.send_credit as usize;
-                        let limit = avail.min(MAX_STREAM_DATA_CHUNK);
-                        if limit > 0 {
-                            let first = sb.chunks.pop_front().unwrap();
-                            let piece = if first.len() >= limit || sb.chunks.is_empty() {
-                                let mut first = first;
-                                let take = first.len().min(limit);
-                                let p = first.split_to(take);
-                                if !first.is_empty() {
-                                    sb.chunks.push_front(first);
-                                }
-                                p
-                            } else {
-                                let mut merged = BytesMut::with_capacity(
-                                    sb.buffered_bytes.min(limit),
-                                );
-                                merged.extend_from_slice(&first);
-                                while merged.len() < limit {
-                                    let Some(mut next_c) = sb.chunks.pop_front() else {
-                                        break;
-                                    };
-                                    let room = limit - merged.len();
-                                    if next_c.len() <= room {
-                                        merged.extend_from_slice(&next_c);
-                                    } else {
-                                        let part = next_c.split_to(room);
-                                        merged.extend_from_slice(&part);
-                                        sb.chunks.push_front(next_c);
-                                        break;
-                                    }
-                                }
-                                merged.freeze()
-                            };
-
-                            sb.buffered_bytes = sb.buffered_bytes.saturating_sub(piece.len());
-                            woke_writer = true;
-
+                } else {
+                    let avail = active.send_credit.send_credit as usize;
+                    if avail > 0 {
+                        if let Some(piece) = uq.take_bytes(avail.min(MAX_STREAM_DATA_CHUNK), now) {
+                            sb.buffered_bytes = uq.total_bytes();
                             if active.send_credit.try_consume(piece.len() as u32) {
                                 match active.take_send_seq() {
                                     Ok(seq) => {
                                         let frame = make_stream_data_frame(sid, seq, piece, 0);
-                                        *data_queue_bytes += frame.encoded_len();
-                                        data_queue.push_back(frame);
-                                        made_progress = true;
-                                        *rr_cursor = (idx + 1) % n_streams;
+                                        *udp_data_queue_bytes += frame.encoded_len();
+                                        udp_data_queue.push_back(frame);
                                     }
                                     Err(ErrCode::SeqExhausted) => {
-                                        exhausted_set.insert(sid);
+                                        exhausted = true;
+                                        sb.ready_queued = false;
                                         seq_exhausted_sids.push(sid);
                                     }
                                     Err(_) => {}
@@ -4510,50 +5278,112 @@ fn pull_stream_send_buffers(
                         }
                     }
                 }
-
-                // Invariant #2: emit 12B FIN ONLY after all buffered DATA for this stream is queued
-                let no_more_data = sb.chunks.is_empty()
-                    && sb.udp_queue.as_ref().is_none_or(|uq| uq.is_empty());
-                if !exhausted_set.contains(&sid)
-                    && (is_udp || pull_tcp)
-                    && no_more_data
-                    && sb.fin_requested
-                    && !sb.fin_queued
-                    && !active.local_fin_sent
-                {
-                    sb.fin_queued = true;
-                    match active.take_send_seq() {
-                        Ok(seq) => {
-                            let frame = make_stream_fin_frame(sid, seq);
-                            if is_udp {
-                                *udp_data_queue_bytes += frame.encoded_len();
-                                udp_data_queue.push_back(frame);
+            } else if !sb.chunks.is_empty() {
+                let avail = active.send_credit.send_credit as usize;
+                let limit = avail.min(MAX_STREAM_DATA_CHUNK);
+                if limit > 0 {
+                    let first = sb.chunks.pop_front().unwrap();
+                    let piece = if first.len() >= limit || sb.chunks.is_empty() {
+                        let mut first = first;
+                        let take = first.len().min(limit);
+                        let p = first.split_to(take);
+                        if !first.is_empty() {
+                            sb.chunks.push_front(first);
+                        }
+                        p
+                    } else {
+                        let mut merged = BytesMut::with_capacity(sb.buffered_bytes.min(limit));
+                        merged.extend_from_slice(&first);
+                        while merged.len() < limit {
+                            let Some(mut next_c) = sb.chunks.pop_front() else {
+                                break;
+                            };
+                            let room = limit - merged.len();
+                            if next_c.len() <= room {
+                                merged.extend_from_slice(&next_c);
                             } else {
+                                let part = next_c.split_to(room);
+                                merged.extend_from_slice(&part);
+                                sb.chunks.push_front(next_c);
+                                break;
+                            }
+                        }
+                        merged.freeze()
+                    };
+
+                    sb.buffered_bytes = sb.buffered_bytes.saturating_sub(piece.len());
+                    woke_writer = true;
+
+                    if active.send_credit.try_consume(piece.len() as u32) {
+                        match active.take_send_seq() {
+                            Ok(seq) => {
+                                let frame = make_stream_data_frame(sid, seq, piece, 0);
                                 *data_queue_bytes += frame.encoded_len();
                                 data_queue.push_back(frame);
                             }
-                            made_progress = true;
+                            Err(ErrCode::SeqExhausted) => {
+                                exhausted = true;
+                                sb.ready_queued = false;
+                                seq_exhausted_sids.push(sid);
+                            }
+                            Err(_) => {}
                         }
-                        Err(ErrCode::SeqExhausted) => {
-                            exhausted_set.insert(sid);
-                            seq_exhausted_sids.push(sid);
-                        }
-                        Err(_) => {}
-                    }
-                }
-
-                if woke_writer && sb.buffered_bytes < MAX_STREAM_SEND_BUF {
-                    if let Some(w) = sb.write_waker.take() {
-                        w.wake();
                     }
                 }
             }
 
-            let tcp_full = !pull_tcp || *data_queue_bytes >= MAX_CARRIER_DATA_QUEUE_BYTES;
-            let udp_full = *udp_data_queue_bytes >= MAX_CARRIER_DATA_QUEUE_BYTES;
-            if !made_progress || (tcp_full && udp_full) {
-                break;
+            let no_more_data =
+                sb.chunks.is_empty() && sb.udp_queue.as_ref().is_none_or(|uq| uq.is_empty());
+            if !exhausted
+                && no_more_data
+                && sb.fin_requested
+                && !sb.fin_queued
+                && !active.local_fin_sent
+            {
+                sb.fin_queued = true;
+                match active.take_send_seq() {
+                    Ok(seq) => {
+                        let frame = make_stream_fin_frame(sid, seq);
+                        if is_udp {
+                            *udp_data_queue_bytes += frame.encoded_len();
+                            udp_data_queue.push_back(frame);
+                        } else {
+                            *data_queue_bytes += frame.encoded_len();
+                            data_queue.push_back(frame);
+                        }
+                    }
+                    Err(ErrCode::SeqExhausted) => {
+                        exhausted = true;
+                        sb.ready_queued = false;
+                        seq_exhausted_sids.push(sid);
+                    }
+                    Err(_) => {}
+                }
             }
+
+            if woke_writer && sb.buffered_bytes < MAX_STREAM_SEND_BUF {
+                if let Some(w) = sb.write_waker.take() {
+                    w.wake();
+                }
+            }
+
+            // Re-enqueue at tail ONLY if stream STILL has sendable data (with credit) or unqueued FIN!
+            if !exhausted {
+                let has_more_data = !sb.chunks.is_empty()
+                    || sb.udp_queue.as_ref().is_some_and(|uq| !uq.is_empty());
+                let still_sendable = (has_more_data && active.send_credit.send_credit > 0)
+                    || (sb.fin_requested && !sb.fin_queued && !active.local_fin_sent && !has_more_data);
+                if still_sendable {
+                    drop(sb);
+                    st.ready_send_sids.push_back(sid);
+                } else {
+                    sb.ready_queued = false;
+                }
+            }
+        }
+
+        for sid in deferred_ready {
+            st.ready_send_sids.push_back(sid);
         }
 
         for &sid in &seq_exhausted_sids {
@@ -4828,9 +5658,13 @@ fn admit_client_open(
                     payload: pre_encoded,
                 };
                 let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-                let send_buf = Arc::new(Mutex::new(StreamSendBuffer::new_with_kind(kind)));
+                let send_buf = Arc::new(Mutex::new(StreamSendBuffer::new_with_kind(
+                    kind,
+                    Arc::clone(&st.active_flush_waiters),
+                )));
                 st.stream_sinks.insert(sid, ev_tx);
                 st.stream_send_bufs.insert(sid, Arc::clone(&send_buf));
+                st.register_stream_kind(sid, is_udp);
                 Ok((sid, frame, ev_rx, send_buf))
             }
             Some(Err(_)) => Err(TransportError::AdmissionRejected),

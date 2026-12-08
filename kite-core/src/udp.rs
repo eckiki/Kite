@@ -27,8 +27,9 @@ pub const MAX_UDP_DGRAM_LEN: usize = 16_000;
 /// Maximum wire size of one encoded `UdpRecord` (`1 + 1 + 255 + 2 + 2 + 16_000 = 16_261 B`).
 pub const MAX_UDP_RECORD_WIRE_LEN: usize = 261 + MAX_UDP_DGRAM_LEN;
 
-/// Per-UDP-stream bounded outbound send queue cap (`32 KiB`, head-drop on overflow; P0-2).
-pub const UDP_STREAM_SEND_QUEUE_BYTES: usize = 32 * 1024;
+/// Per-UDP-stream bounded outbound send queue cap (`512 KiB`, BDP-sized for 40 Mbps × 85 ms RTT = 425 KiB; v1.3 #10).
+/// Head-drops oldest whole unstarted records on overflow while preserving `in_flight_record`.
+pub const UDP_STREAM_SEND_QUEUE_BYTES: usize = 512 * 1024;
 
 /// Maximum age a queued UDP datagram may wait before head-drop expiry (`250 ms`; P0-2).
 pub const UDP_STREAM_MAX_QUEUE_AGE: Duration = Duration::from_millis(250);

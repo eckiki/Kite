@@ -7,7 +7,7 @@ homepage = { workspace = true }
 authors = { workspace = true }
 
 [features]
-default = ["standard", "aws-lc-rs", "dashboard"]
+default = ["standard", "aws-lc-rs", "dashboard", "tls-btls"]
 standard = ["shadowsocks", "tuic", "ssh", "shadowquic", "wireguard", "tailscale", "clash-lib/zero_copy", "tproxy", "tun", "redir"]
 
 plus = ["standard", "onion"]

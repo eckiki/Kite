@@ -27,9 +27,11 @@ use crate::STATE_B_H2_DATA_PAYLOAD;
 /// `a9650318d07179e0504d30ff0a9aa4473f059750b58fbbec7b2cf7a5e60fc3d6`.
 pub const TIER_MANIFEST_V1_JCS: &str = r#"{"batch_coalesce_ms":20,"downlink_slots":[{"bytes":1024,"dt_ms":25,"w":2000},{"bytes":2048,"dt_ms":55,"w":3000},{"bytes":4096,"dt_ms":95,"w":2500},{"bytes":5120,"dt_ms":150,"w":1500},{"bytes":6144,"dt_ms":210,"w":1000}],"high_thresh_bytes":32768,"hysteresis_ms":200,"low_thresh_bytes":4096,"max_admission_wait_ms":1500,"max_batch_bytes":65568,"max_batch_streams":32,"max_pending_admission":64,"record_size_bytes":16384,"t_rtcd_max_ms":1200,"t_slot_max_ms":220,"tail_dist":[{"cnt":1,"dt_ms":45,"w":3000},{"cnt":2,"dt_ms":70,"w":3500},{"cnt":3,"dt_ms":95,"w":2500},{"cnt":4,"dt_ms":130,"w":1000}],"tier_id":1,"uplink_slots":[{"bytes":160,"dt_ms":18,"w":2500},{"bytes":288,"dt_ms":35,"w":3500},{"bytes":448,"dt_ms":65,"w":2500},{"bytes":608,"dt_ms":105,"w":1500}]}"#;
 
-/// Frozen RFC 8785 JCS canonical `TierManifest v1.2` low-overhead profile (`tier_id: 2`).
-/// Has its OWN independent JCS hash so `PROFILE_PUSH` binds cleanly without colliding with `tier_id: 1`.
-pub const TIER_MANIFEST_V1_2_JCS: &str = r#"{"batch_coalesce_ms":5,"downlink_slots":[{"bytes":2048,"dt_ms":6,"w":2500},{"bytes":4096,"dt_ms":12,"w":3500},{"bytes":6144,"dt_ms":18,"w":2500},{"bytes":8192,"dt_ms":22,"w":1500}],"high_thresh_bytes":32768,"hysteresis_ms":80,"low_thresh_bytes":4096,"max_admission_wait_ms":1500,"max_batch_bytes":65568,"max_batch_streams":32,"max_pending_admission":64,"record_size_bytes":16384,"t_rtcd_max_ms":200,"t_slot_max_ms":30,"tail_dist":[{"cnt":0,"dt_ms":10,"w":6000},{"cnt":1,"dt_ms":15,"w":4000}],"tier_id":2,"uplink_slots":[{"bytes":512,"dt_ms":5,"w":3000},{"bytes":1024,"dt_ms":10,"w":3500},{"bytes":2048,"dt_ms":15,"w":2500},{"bytes":4096,"dt_ms":20,"w":1000}]}"#;
+/// Frozen RFC 8785 JCS canonical `TierManifest v1.3` low-overhead profile (`tier_id: 2`).
+/// - `batch_coalesce_ms = 2` (v1.3 #9: cuts 30-concurrent & warm-request added latency)
+/// - `uplink_slots` start at `>= 4096 B` so interactive requests fit in the first uplink slot
+/// - Independent JCS hash so `PROFILE_PUSH` binds cleanly without colliding with `tier_id: 1`.
+pub const TIER_MANIFEST_V1_2_JCS: &str = r#"{"batch_coalesce_ms":2,"downlink_slots":[{"bytes":4096,"dt_ms":3,"w":2500},{"bytes":6144,"dt_ms":6,"w":3500},{"bytes":8192,"dt_ms":10,"w":2500},{"bytes":12288,"dt_ms":14,"w":1500}],"high_thresh_bytes":32768,"hysteresis_ms":80,"low_thresh_bytes":4096,"max_admission_wait_ms":1500,"max_batch_bytes":65568,"max_batch_streams":32,"max_pending_admission":64,"record_size_bytes":16384,"t_rtcd_max_ms":120,"t_slot_max_ms":20,"tail_dist":[{"cnt":0,"dt_ms":5,"w":7000},{"cnt":1,"dt_ms":8,"w":3000}],"tier_id":2,"uplink_slots":[{"bytes":4096,"dt_ms":2,"w":3000},{"bytes":6144,"dt_ms":4,"w":3500},{"bytes":8192,"dt_ms":6,"w":2500},{"bytes":12288,"dt_ms":8,"w":1000}]}"#;
 
 /// Compute SHA-256 of the frozen v1.2 low-overhead `TIER_MANIFEST_V1_2_JCS`.
 pub fn v1_2_tier_manifest_hash() -> [u8; 32] {
@@ -127,38 +129,38 @@ impl TierManifest {
         m
     }
 
-    /// Low-overhead Kite v1.2 traffic shaping profile (`tier_id: 2`, independent JCS hash):
-    /// - Keeps `wire_bytes / payload <= 1.25x` and State A added latency `<= 25ms`
+    /// Low-overhead Kite v1.3 traffic shaping profile (`tier_id: 2`, independent JCS hash):
+    /// - `batch_coalesce_ms = 2`, first uplink slot `>= 4096 B` (v1.3 #9)
     /// - Preserves exact `16,375 B` State B framing with its own `TIER_MANIFEST_V1_2_JCS` hash.
     pub fn v1_2_low_overhead() -> Self {
         let m = Self {
             tier_id: 2,
-            batch_coalesce_ms: 5,
+            batch_coalesce_ms: 2,
             max_batch_streams: 32,
             max_batch_bytes: 65_568,
             max_pending_admission: 64,
             max_admission_wait_ms: 1_500,
-            t_rtcd_max_ms: 200,
-            t_slot_max_ms: 30,
+            t_rtcd_max_ms: 120,
+            t_slot_max_ms: 20,
             high_thresh_bytes: 32_768,
             low_thresh_bytes: 4_096,
             hysteresis_ms: 80,
             record_size_bytes: 16_384,
             uplink_slots: vec![
-                SlotEntry { bytes: 512, dt_ms: 5, w: 3000 },
-                SlotEntry { bytes: 1024, dt_ms: 10, w: 3500 },
-                SlotEntry { bytes: 2048, dt_ms: 15, w: 2500 },
-                SlotEntry { bytes: 4096, dt_ms: 20, w: 1000 },
+                SlotEntry { bytes: 4096, dt_ms: 2, w: 3000 },
+                SlotEntry { bytes: 6144, dt_ms: 4, w: 3500 },
+                SlotEntry { bytes: 8192, dt_ms: 6, w: 2500 },
+                SlotEntry { bytes: 12288, dt_ms: 8, w: 1000 },
             ],
             downlink_slots: vec![
-                SlotEntry { bytes: 2048, dt_ms: 6, w: 2500 },
-                SlotEntry { bytes: 4096, dt_ms: 12, w: 3500 },
-                SlotEntry { bytes: 6144, dt_ms: 18, w: 2500 },
-                SlotEntry { bytes: 8192, dt_ms: 22, w: 1500 },
+                SlotEntry { bytes: 4096, dt_ms: 3, w: 2500 },
+                SlotEntry { bytes: 6144, dt_ms: 6, w: 3500 },
+                SlotEntry { bytes: 8192, dt_ms: 10, w: 2500 },
+                SlotEntry { bytes: 12288, dt_ms: 14, w: 1500 },
             ],
             tail_dist: vec![
-                TailEntry { cnt: 0, dt_ms: 10, w: 6000 },
-                TailEntry { cnt: 1, dt_ms: 15, w: 4000 },
+                TailEntry { cnt: 0, dt_ms: 5, w: 7000 },
+                TailEntry { cnt: 1, dt_ms: 8, w: 3000 },
             ],
             jcs_hash: v1_2_tier_manifest_hash(),
         };

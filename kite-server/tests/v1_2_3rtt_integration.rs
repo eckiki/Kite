@@ -102,6 +102,24 @@ async fn start_v1_2_test_server(
     (addr, srv_pub, user_id, user_secret, cli_tls, budget, udp_limits)
 }
 
+async fn open_raw_h2(
+    srv_addr: SocketAddr,
+    cli_tls: &Arc<rustls::ClientConfig>,
+) -> (h2::client::SendRequest<Bytes>, [u8; 32]) {
+    let tcp = TcpStream::connect(srv_addr).await.unwrap();
+    let sn = ServerName::try_from("sync.example.com".to_string()).unwrap();
+    let tls = TlsConnector::from(Arc::clone(cli_tls))
+        .connect(sn, tcp)
+        .await
+        .unwrap();
+    let binding = export_tls_binding_client(tls.get_ref().1).unwrap();
+    let (h2_cli, conn) = build_h2_client_builder().handshake(tls).await.unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    (h2_cli, binding)
+}
+
 /// K-4 / K-5: Full end-to-end 3-RTT TCP `EarlyEnvelope(STREAM_OPEN + BUNDLE_OPEN)` + empty OPEN +
 /// prewarm `CHAFF_NOISE` + UDP `EarlyEnvelope(FLAG_UDP + BUNDLE_OPEN)`!
 #[tokio::test]
@@ -495,4 +513,213 @@ async fn test_v1_2_dns_saturation_does_not_poison_negative_cache() {
         .await
         .expect("localhost must resolve immediately after DNS saturation clears (no negative cache poison!)");
     assert!(!ips.is_empty());
+}
+
+/// v1.3 #5:
+/// 1. Standalone empty DATA frame carrying `END_STREAM = 1` right after a complete `EarlyEnvelope`
+///    MUST be rejected with Cover 401 (C1).
+/// 2. Missing / malformed-length `Authorization` on `POST /v1/sync/channel` fails Stage 3 and
+///    NEVER increments `auth_failures` (5 consecutive probes all return 401, NOT 429 — unified with GET!).
+#[tokio::test]
+async fn test_v1_3_c1_empty_data_end_stream_401_and_unified_post_get_stage3() {
+    let (srv_addr, srv_pub, user_id, user_secret, cli_tls, _budget, _udp_limits) =
+        start_v1_2_test_server(None).await;
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+
+    // 1. Unified POST/GET Stage 3: 5 missing/short Authorization POSTs MUST ALL return 401 (never 429!)
+    {
+        let (mut h2_cli, _binding) = open_raw_h2(srv_addr, &cli_tls).await;
+        for auth in [
+            None,
+            Some("Bearer short"),
+            Some("Bearer invalid-not-base64-length"),
+            Some("Basic dXNlcjpwYXNz"),
+            None,
+        ] {
+            let mut b = Request::builder()
+                .method(Method::POST)
+                .uri(format!("https://sync.example.com{PATH_SYNC_CHANNEL}"));
+            if let Some(a) = auth {
+                b = b.header("authorization", a);
+            }
+            let (rf, _s) = h2_cli.send_request(b.body(()).unwrap(), true).unwrap();
+            let resp = rf.await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "Stage 3 POST failure MUST return 401 and NEVER increment auth_failures into 429"
+            );
+        }
+    }
+
+    // 2. C1: Complete EarlyEnvelope (END_STREAM=0) immediately followed by empty DATA(END_STREAM=1) -> 401!
+    {
+        let (mut h2_cli, binding) = open_raw_h2(srv_addr, &cli_tls).await;
+        let chaff = make_chaff_frame(32);
+        let mut pt = BytesMut::new();
+        chaff.encode(&mut pt).unwrap();
+        let sealed = seal_early_once(
+            1,
+            &srv_pub,
+            &user_id,
+            &user_secret,
+            now_unix,
+            "sync.example.com",
+            PATH_SYNC_CHANNEL,
+            &binding,
+            &pt,
+        )
+        .unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("https://sync.example.com{PATH_SYNC_CHANNEL}"))
+            .header("authorization", format!("Bearer {}", sealed.auth_token_123))
+            .body(())
+            .unwrap();
+        let (rf, mut send_s) = h2_cli.send_request(req, false).unwrap();
+        send_s
+            .send_data(Bytes::copy_from_slice(&sealed.early_envelope), false)
+            .unwrap();
+        // Standalone empty DATA frame carrying END_STREAM = 1!
+        send_s.send_data(Bytes::new(), true).unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(3), rf)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "standalone empty DATA with END_STREAM=1 after EarlyEnvelope MUST return 401"
+        );
+    }
+}
+
+/// v1.3 #5:
+/// 1. Bare TLS connections (no H2 preface sent) MUST consume `preauth_max_conns` immediately upon
+///    TLS completion, closing over-budget TLS connections directly!
+/// 2. Server UDP NAT is strictly Port-Restricted: a spoofed reply from the SAME IP (`127.0.0.1`)
+///    but a DIFFERENT port MUST be 100% dropped (`reflection_dropped_packets >= 1`).
+#[tokio::test]
+async fn test_v1_3_c4_bare_tls_preauth_budget_and_port_restricted_udp() {
+    let custom_budget = PreAuthBudget::with_limits(2_000, 16, 4 * 1024 * 1024, 2).unwrap();
+    let (srv_addr, srv_pub, user_id, user_secret, cli_tls, _budget, udp_limits) =
+        start_v1_2_test_server(Some(custom_budget)).await;
+
+    // 1. Bare TLS pre-auth cap (`preauth_max_conns = 2`): hold 2 bare TLS streams with NO H2 preface!
+    {
+        let connector = TlsConnector::from(Arc::clone(&cli_tls));
+        let sn = ServerName::try_from("sync.example.com".to_string()).unwrap();
+        let tcp1 = TcpStream::connect(srv_addr).await.unwrap();
+        let _tls1 = connector.connect(sn.clone(), tcp1).await.unwrap();
+        let tcp2 = TcpStream::connect(srv_addr).await.unwrap();
+        let _tls2 = connector.connect(sn.clone(), tcp2).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // 3rd bare TLS connection exceeds `preauth_max_conns = 2` -> server closes immediately!
+        let tcp3 = TcpStream::connect(srv_addr).await.unwrap();
+        let mut tls3 = connector.connect(sn, tcp3).await.unwrap();
+        let mut buf = [0u8; 32];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), tls3.read(&mut buf))
+            .await
+            .expect("over-budget 3rd bare TLS connection must close promptly");
+        assert!(
+            matches!(read_res, Ok(0) | Err(_)),
+            "over-budget bare TLS connection must be closed by server, got {:?}",
+            read_res
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 2. Port-Restricted UDP NAT: reply from SAME IP (127.0.0.1) but DIFFERENT port MUST be dropped!
+    let echo = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let echo_addr = echo.local_addr().unwrap();
+    let spoof_same_ip_diff_port = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (srv_src_tx, srv_src_rx) = tokio::sync::oneshot::channel::<SocketAddr>();
+    let echo_task = Arc::clone(&echo);
+    tokio::spawn(async move {
+        let mut tx = Some(srv_src_tx);
+        let mut buf = [0u8; 2048];
+        loop {
+            if let Ok((n, src)) = echo_task.recv_from(&mut buf).await {
+                if let Some(ch) = tx.take() {
+                    let _ = ch.send(src);
+                }
+                let mut reply = b"OK:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                let _ = echo_task.send_to(&reply, src).await;
+            }
+        }
+    });
+
+    let first_pkt = UdpPacket {
+        addr: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST),
+        port: echo_addr.port(),
+        payload: Bytes::from_static(b"probe1"),
+    };
+    let (_, stream_opt) = KiteClientCarrier::connect_v3_with_early_frame(
+        KiteClientConfig {
+            server_addr: srv_addr.to_string(),
+            server_name: "sync.example.com".to_string(),
+            authority: "sync.example.com".to_string(),
+            key_epoch: 1,
+            server_static_pub: srv_pub,
+            user_id,
+            user_secret,
+            tls_config: cli_tls,
+            manifest: TierManifest::v1_2_low_overhead(),
+            shaping_enabled: false,
+            profile_ctx: None,
+        },
+        KiteConnectOptions::v1_2().with_fingerprint(ClientFingerprint::Rustls),
+        Some(FirstFrameIntent {
+            addr: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST),
+            port: echo_addr.port(),
+            is_udp: true,
+            initial: first_pkt.encode_to_bytes().unwrap(),
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut udp_stream = stream_opt.unwrap().into_udp();
+    let (r1, _) = tokio::time::timeout(Duration::from_secs(3), udp_stream.recv_packet())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(r1.payload, Bytes::from_static(b"OK:probe1"));
+
+    // Send spoofed reply from SAME IP (127.0.0.1) but DIFFERENT port -> MUST be dropped!
+    let srv_udp_addr = srv_src_rx.await.unwrap();
+    spoof_same_ip_diff_port
+        .send_to(b"SPOOFED-SAME-IP-DIFF-PORT", srv_udp_addr)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        udp_limits
+            .reflection_dropped_packets
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 1,
+        "Port-Restricted NAT MUST drop packet from same IP with different source port!"
+    );
+
+    // Real echo port still works cleanly!
+    udp_stream
+        .try_send_packet(&UdpPacket {
+            addr: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST),
+            port: echo_addr.port(),
+            payload: Bytes::from_static(b"probe2"),
+        })
+        .unwrap();
+    let (r2, _) = tokio::time::timeout(Duration::from_secs(3), udp_stream.recv_packet())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(r2.payload, Bytes::from_static(b"OK:probe2"));
 }

@@ -10,9 +10,11 @@
 //! - Zero-output-byte connection-fatal teardown aborting H2 driver BEFORE dropping streams (P1-8)
 //! - Outbound `CountingTcpStream` per-user payload accounting (K2) with `InitialPayload` via `poll_read` (P1-6)
 
+use std::future::poll_fn;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -37,16 +39,18 @@ use kite_core::frame::{ErrCode, PROFILE_PUSH_PAYLOAD_LEN, RawFrame};
 use kite_core::scheduler::TierManifest;
 use kite_core::ssrf::{SsrfError, connect_validated};
 use kite_core::transport::{
-    ConnectionAbortHandle, CountingIo, IncomingKiteStream, KiteServerCarrier,
-    build_h2_server_builder_v1_2, configure_tcp_socket, export_tls_binding_server,
+    CarrierLowatControl, ConnectionAbortHandle, CountingIo, IncomingKiteStream, IoWakeHandle,
+    KiteServerCarrier, build_h2_server_builder_preauth, configure_tcp_socket,
+    export_tls_binding_server,
 };
 use kite_core::{
     AUTH_TOKEN_B64_LEN, CONTROL_ZERO_PROGRESS_TIMEOUT_MS, EARLY_ENVELOPE_MAX, EARLY_LEN_MAX,
     EARLY_LEN_MIN, EARLY_MAX_PENDING_GLOBAL_DEFAULT, EARLY_MAX_PENDING_GLOBAL_HARD_MAX,
     EARLY_READ_TIMEOUT_DEFAULT_MS, EARLY_READ_TIMEOUT_HARD_MAX_MS, H2_MAX_HEADER_LIST_SIZE,
-    PATH_SYNC_CHANNEL, PATH_SYNC_SESSION, PREAUTH_BUDGET_BYTES_DEFAULT,
-    PREAUTH_BUDGET_BYTES_HARD_MAX, PREAUTH_MAX_CONNS_DEFAULT, PREAUTH_MAX_CONNS_HARD_MAX,
-    PROTOCOL_VERSION_V1_2, RAW_TOKEN_LEN, SESSION_TOKEN_B64_LEN,
+    H2_V1_2_INITIAL_CONN_WINDOW, H2_V1_2_INITIAL_STREAM_WINDOW, PATH_SYNC_CHANNEL,
+    PATH_SYNC_SESSION, PREAUTH_BUDGET_BYTES_DEFAULT, PREAUTH_BUDGET_BYTES_HARD_MAX,
+    PREAUTH_MAX_CONNS_DEFAULT, PREAUTH_MAX_CONNS_HARD_MAX, PROTOCOL_VERSION_V1_2, RAW_TOKEN_LEN,
+    SESSION_TOKEN_B64_LEN,
 };
 
 use crate::config::CredentialStore;
@@ -491,29 +495,56 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
             continue;
         };
         configure_tcp_socket(&tcp);
+        let lowat_ctrl = CarrierLowatControl::from_tcp_stream(&tcp);
         let acceptor = acceptor.clone();
         let opts = opts.clone();
         tokio::spawn(async move {
             let _conn_permit = permit;
             match timeout(opts.tls_handshake_timeout, acceptor.accept(tcp)).await {
                 Ok(Ok(tls_stream)) => {
+                    // C4 (v1.3 #5): Bare TLS connections count against `preauth_max_conns` IMMEDIATELY
+                    // upon TLS handshake completion — BEFORE H2 preface/handshake — closing on exhaustion!
+                    let Some(preauth_slot) = opts.preauth_budget.try_acquire_preauth_conn() else {
+                        tracing::warn!(
+                            peer = %peer_addr,
+                            "preauth_max_conns reached on bare TLS; closing connection"
+                        );
+                        lowat_ctrl.close();
+                        return;
+                    };
                     // Explicitly verify negotiated ALPN is strictly `h2` (v1.1 TLS alignment)
                     if tls_stream.get_ref().1.alpn_protocol() != Some(b"h2") {
                         tracing::debug!(peer = %peer_addr, "non-h2 ALPN rejected before H2 handshake");
+                        lowat_ctrl.close();
                         return;
                     }
                     let tls_binding = match export_tls_binding_server(tls_stream.get_ref().1) {
                         Ok(b) => b,
-                        Err(_) => return,
+                        Err(_) => {
+                            lowat_ctrl.close();
+                            return;
+                        }
                     };
-                    let (counting_tls, written_counter) = CountingIo::new(tls_stream);
-                    handle_h2_connection(counting_tls, peer_addr, tls_binding, written_counter, opts)
-                        .await;
+                    let (counting_tls, written_counter, io_wake) =
+                        CountingIo::new_with_io_wake(tls_stream);
+                    handle_h2_connection_with_controls(
+                        counting_tls,
+                        peer_addr,
+                        tls_binding,
+                        written_counter,
+                        opts,
+                        Some(preauth_slot),
+                        lowat_ctrl,
+                        Some(io_wake),
+                    )
+                    .await;
                 }
                 Ok(Err(e)) => {
+                    lowat_ctrl.close();
                     tracing::debug!(peer = %peer_addr, error = %e, "tls handshake failed");
                 }
                 Err(_) => {
+                    lowat_ctrl.close();
                     tracing::debug!(peer = %peer_addr, "tls handshake timed out");
                 }
             }
@@ -535,30 +566,60 @@ pub async fn handle_h2_connection<IO>(
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let Some(preauth_slot) = opts.preauth_budget.try_acquire_preauth_conn() else {
+        tracing::warn!(peer = %peer_addr, "preauth_max_conns reached; dropping connection");
+        return;
+    };
+    handle_h2_connection_with_controls(
+        io,
+        peer_addr,
+        tls_binding,
+        written_counter,
+        opts,
+        Some(preauth_slot),
+        CarrierLowatControl::default(),
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_h2_connection_with_controls<IO>(
+    io: IO,
+    peer_addr: SocketAddr,
+    tls_binding: [u8; 32],
+    written_counter: Arc<AtomicU64>,
+    opts: KiteServerOptions,
+    preauth_slot: Option<PreAuthConnGuard>,
+    lowat_ctrl: CarrierLowatControl,
+    io_wake: Option<IoWakeHandle>,
+) where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // C4 (v1.3 #5): Pre-auth slot is ALREADY held during H2 handshake!
+    let preauth_conn_slot: Arc<Mutex<Option<PreAuthConnGuard>>> =
+        Arc::new(Mutex::new(preauth_slot));
+
+    // C4 (v1.3 #5): Start H2 server at 64 KiB stream & connection window before authentication;
+    // expand dynamically to 16 MiB / 32 MiB immediately once promoted to ChannelActive!
     let mut h2_conn = match timeout(
         opts.h2_handshake_timeout,
-        build_h2_server_builder_v1_2().handshake(io),
+        build_h2_server_builder_preauth().handshake(io),
     )
     .await
     {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
+            lowat_ctrl.close();
             tracing::debug!(peer = %peer_addr, error = %e, "h2 server handshake failed");
             return;
         }
         Err(_) => {
+            lowat_ctrl.close();
             tracing::debug!(peer = %peer_addr, "h2 server handshake timed out");
             return;
         }
     };
-
-    // C4: Pre-auth connection slot held until connection promotes to ChannelActive or closes.
-    let preauth_conn_slot: Arc<Mutex<Option<PreAuthConnGuard>>> =
-        Arc::new(Mutex::new(opts.preauth_budget.try_acquire_preauth_conn()));
-    if preauth_conn_slot.lock().unwrap().is_none() {
-        tracing::warn!(peer = %peer_addr, "preauth_max_conns reached; dropping unauthenticated H2 connection");
-        return;
-    }
 
     let conn_ctx = Arc::new(Mutex::new(ConnContext::new()));
     let conn_cancel = CancellationToken::new();
@@ -566,8 +627,13 @@ pub async fn handle_h2_connection<IO>(
     let active_carrier: Arc<Mutex<Option<Arc<KiteServerCarrier>>>> = Arc::new(Mutex::new(None));
     let in_flight_requests = Arc::new(AtomicUsize::new(0));
     let carrier_state_notify = Arc::new(Notify::new());
+    let expand_h2_window_pending = Arc::new(AtomicBool::new(false));
 
     loop {
+        if expand_h2_window_pending.swap(false, Ordering::AcqRel) {
+            h2_conn.set_target_window_size(H2_V1_2_INITIAL_CONN_WINDOW);
+            let _ = h2_conn.set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW);
+        }
         let is_busy = active_carrier.lock().unwrap().is_some()
             || in_flight_requests.load(Ordering::Acquire) > 0;
         let idle_sleep = async {
@@ -598,7 +664,7 @@ pub async fn handle_h2_connection<IO>(
                 break;
             }
             _ = carrier_state_notify.notified() => {
-                // P0-A: Carrier or in-flight request state changed; re-evaluate idle timer immediately.
+                // P0-A + C4: Carrier/auth state changed; expand H2 window if pending and re-evaluate idle timer.
                 continue;
             }
             _ = idle_sleep => {
@@ -635,6 +701,9 @@ pub async fn handle_h2_connection<IO>(
                 let active_carrier = Arc::clone(&active_carrier);
                 let carrier_notify = Arc::clone(&carrier_state_notify);
                 let preauth_conn_slot = Arc::clone(&preauth_conn_slot);
+                let expand_win = Arc::clone(&expand_h2_window_pending);
+                let req_lowat = lowat_ctrl.clone();
+                let req_io_wake = io_wake.clone();
                 tokio::spawn(async move {
                     let _in_flight_guard = in_flight_guard;
                     handle_http_request(
@@ -649,6 +718,9 @@ pub async fn handle_h2_connection<IO>(
                         active_carrier,
                         carrier_notify,
                         preauth_conn_slot,
+                        expand_win,
+                        req_lowat,
+                        req_io_wake,
                         opts,
                     )
                     .await;
@@ -657,6 +729,7 @@ pub async fn handle_h2_connection<IO>(
         }
     }
 
+    lowat_ctrl.close();
     conn_cancel.cancel();
     let mut ctx = conn_ctx.lock().unwrap();
     ctx.state = ConnAuthState::Closed;
@@ -761,6 +834,9 @@ async fn handle_http_request(
     active_carrier: Arc<Mutex<Option<Arc<KiteServerCarrier>>>>,
     carrier_state_notify: Arc<Notify>,
     preauth_conn_slot: Arc<Mutex<Option<PreAuthConnGuard>>>,
+    expand_h2_window_pending: Arc<AtomicBool>,
+    lowat_ctrl: CarrierLowatControl,
+    io_wake: Option<IoWakeHandle>,
     opts: KiteServerOptions,
 ) {
     let method = req.method().clone();
@@ -1145,8 +1221,42 @@ async fn handle_http_request(
             }
 
             let need = expected_total.unwrap();
-            // §4.2: Complete envelope with END_STREAM = 1 MUST be rejected (POST channel must stay open!)
-            if recv_stream.is_end_stream() {
+            // C1 (v1.3 #5): Reject BOTH `END_STREAM = 1` on the EarlyEnvelope DATA frame AND
+            // a standalone empty DATA frame carrying `END_STREAM = 1` immediately following it!
+            let mut saw_end_stream = recv_stream.is_end_stream();
+            if !saw_end_stream {
+                loop {
+                    let poll_res = poll_fn(|cx| match recv_stream.poll_data(cx) {
+                        Poll::Ready(item) => Poll::Ready(Some(item)),
+                        Poll::Pending => Poll::Ready(None),
+                    })
+                    .await;
+                    match poll_res {
+                        None => break,
+                        Some(None) => {
+                            // Standalone empty DATA frame with END_STREAM=1 -> MUST reject 401!
+                            saw_end_stream = true;
+                            break;
+                        }
+                        Some(Some(Ok(chunk))) => {
+                            let n = chunk.len();
+                            if n > 0 {
+                                early_buf.extend_from_slice(&chunk);
+                                let _ = recv_stream.flow_control().release_capacity(n);
+                            }
+                            if recv_stream.is_end_stream() {
+                                saw_end_stream = true;
+                                break;
+                            }
+                        }
+                        Some(Some(Err(_))) => {
+                            saw_end_stream = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if saw_end_stream {
                 let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                     too_many_requests_response(&method, &path_raw, &headers)
                 } else {
@@ -1248,6 +1358,19 @@ async fn handle_http_request(
             )
         } else {
             // Standard v1.0 (0x01) 2-step flow (43-char SessionToken from GET /v1/sync/session)
+            // v1.3 #5 (unified POST/GET Stage 3 failure counting):
+            // Missing Authorization or non-43-char / non-canonical-Base64URL tokens fail Stage 3
+            // and return Cover 401 WITHOUT incrementing `conn_ctx.auth_failures` (matching GET!).
+            let valid_stage3_session_tok = presented.filter(|tok| {
+                tok.len() == SESSION_TOKEN_B64_LEN
+                    && decode_strict_b64url(tok).is_ok_and(|v| v.len() == 32)
+            });
+            let Some(tok) = valid_stage3_session_tok else {
+                let (r, b) = handle_cover_request(&method, &path_raw, &headers);
+                send_simple_response(respond, r, b);
+                return;
+            };
+
             if !opts.kite_enabled {
                 let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
                     too_many_requests_response(&method, &path_raw, &headers)
@@ -1258,38 +1381,35 @@ async fn handle_http_request(
                 return;
             }
 
-            let authed_identity = match presented {
-                Some(tok) if tok.len() == SESSION_TOKEN_B64_LEN => {
-                    let live_creds = opts.credentials.load();
-                    let mut ctx = conn_ctx.lock().unwrap();
-                    match &ctx.state {
-                        ConnAuthState::Authed {
-                            version,
-                            user_id,
-                            user_name,
-                            secret_hash,
-                            session_token,
-                        } if session_token.ct_eq_bytes(tok.as_bytes()) => {
-                            let still_valid = live_creds
-                                .users
-                                .get(user_id)
-                                .map(|u| u.secret_hash == *secret_hash && u.name == *user_name)
-                                .unwrap_or(false);
-                            if still_valid {
-                                let ver = *version;
-                                let uid = *user_id;
-                                let name = user_name.clone();
-                                let sh = *secret_hash;
-                                ctx.state = ConnAuthState::ChannelActive;
-                                Some((ver, uid, name, sh))
-                            } else {
-                                None
-                            }
+            let authed_identity = {
+                let live_creds = opts.credentials.load();
+                let mut ctx = conn_ctx.lock().unwrap();
+                match &ctx.state {
+                    ConnAuthState::Authed {
+                        version,
+                        user_id,
+                        user_name,
+                        secret_hash,
+                        session_token,
+                    } if session_token.ct_eq_bytes(tok.as_bytes()) => {
+                        let still_valid = live_creds
+                            .users
+                            .get(user_id)
+                            .map(|u| u.secret_hash == *secret_hash && u.name == *user_name)
+                            .unwrap_or(false);
+                        if still_valid {
+                            let ver = *version;
+                            let uid = *user_id;
+                            let name = user_name.clone();
+                            let sh = *secret_hash;
+                            ctx.state = ConnAuthState::ChannelActive;
+                            Some((ver, uid, name, sh))
+                        } else {
+                            None
                         }
-                        _ => None,
                     }
+                    _ => None,
                 }
-                _ => None,
             };
 
             let Some((ver, uid, uname, shash)) = authed_identity else {
@@ -1335,14 +1455,19 @@ async fn handle_http_request(
             }
         };
 
-        // P0 #5: Select low-overhead v1.2 manifest (`tier_id: 2`) for 0x03, frozen baseline_v1 for 0x01!
+        // C4 (v1.3 #5): Connection is now authenticated ChannelActive -> expand H2 server receive windows
+        // dynamically from 64 KiB pre-auth cap up to 16 MiB stream / 32 MiB connection!
+        expand_h2_window_pending.store(true, Ordering::Release);
+        carrier_state_notify.notify_one();
+
+        // P0 #5: Select low-overhead v1.3 manifest (`tier_id: 2`) for 0x03, frozen baseline_v1 for 0x01!
         let carrier_manifest = if authed_version == PROTOCOL_VERSION_V1_2 {
             opts.manifest_v1_2.clone()
         } else {
             opts.manifest.clone()
         };
 
-        let (carrier, mut incoming_rx) = KiteServerCarrier::spawn_with_v3_prelude(
+        let (carrier, mut incoming_rx) = KiteServerCarrier::spawn_with_v3_prelude_and_controls(
             send_stream,
             recv_stream,
             written_counter,
@@ -1355,6 +1480,8 @@ async fn handle_http_request(
             authed_version,
             prelude_frame,
             prelude_tail,
+            lowat_ctrl,
+            io_wake,
         );
         let carrier = Arc::new(carrier);
 
@@ -1500,7 +1627,7 @@ async fn proxy_incoming_stream(
     tokio::select! {
         biased;
         _ = conn_cancel.cancelled() => {}
-        // v1.2 P0 #5 & P1 #10: 64 KiB copy buffers prevent 8 KiB fragmentation & cut CPU s/GB!
-        _ = tokio::io::copy_bidirectional_with_sizes(&mut inc.stream, &mut outbound, 64 * 1024, 64 * 1024) => {}
+        // v1.3 #1/#7: 65,452 B (= 4 × 16,363 B MAX_STREAM_DATA_CHUNK) eliminates remainder fragmentation & extra copies!
+        _ = tokio::io::copy_bidirectional_with_sizes(&mut inc.stream, &mut outbound, 65_452, 65_452) => {}
     }
 }

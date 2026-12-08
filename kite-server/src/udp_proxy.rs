@@ -15,7 +15,7 @@
 //! - P1-6: Lazy-bound IPv4 (`0.0.0.0:0`) + IPv6 (`[::]:0`, `IPV6_V6ONLY = true`) sockets & family selection.
 //! - K2: Counts ONLY net `DgramLen` (`payload.len()`) on per-user & per-connection upload/download stats.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -120,9 +120,10 @@ struct UserUdpQuota {
     active_streams: usize,
     uplink_rate: TokenBucketRate,
     downlink_rate: TokenBucketRate,
-    /// Exact 60-second sliding window of distinct target IPs (max 256; P1 #11).
-    recent_targets: HashMap<IpAddr, Instant>,
-    recent_target_order: VecDeque<(IpAddr, Instant)>,
+    /// Exact 60-second sliding window of distinct target IPs (max 256, O(1)-memory deduplicated LRU; v1.3 #5).
+    recent_targets: HashMap<IpAddr, (Instant, u64)>,
+    recent_target_by_seq: BTreeMap<u64, IpAddr>,
+    next_target_seq: u64,
     last_used: Instant,
 }
 
@@ -133,36 +134,45 @@ impl UserUdpQuota {
             uplink_rate: TokenBucketRate::new(now, max_pps, Some(max_bps)),
             downlink_rate: TokenBucketRate::new(now, max_pps, Some(max_bps)),
             recent_targets: HashMap::new(),
-            recent_target_order: VecDeque::new(),
+            recent_target_by_seq: BTreeMap::new(),
+            next_target_seq: 0,
             last_used: now,
         }
     }
 
     fn evict_expired_targets(&mut self, now: Instant) {
-        while let Some(&(ip, ts)) = self.recent_target_order.front() {
-            if now.saturating_duration_since(ts) >= USER_TARGET_WINDOW {
-                self.recent_target_order.pop_front();
-                if self.recent_targets.get(&ip).copied() == Some(ts) {
+        while let Some((&oldest_seq, &ip)) = self.recent_target_by_seq.first_key_value() {
+            if let Some(&(ts, _)) = self.recent_targets.get(&ip) {
+                if now.saturating_duration_since(ts) >= USER_TARGET_WINDOW {
+                    self.recent_target_by_seq.remove(&oldest_seq);
                     self.recent_targets.remove(&ip);
+                    continue;
                 }
             } else {
-                break;
+                self.recent_target_by_seq.remove(&oldest_seq);
+                continue;
             }
+            break;
         }
     }
 
     fn check_and_record_target(&mut self, ip: IpAddr, now: Instant) -> bool {
         self.evict_expired_targets(now);
-        if self.recent_targets.contains_key(&ip) {
-            self.recent_targets.insert(ip, now);
-            self.recent_target_order.push_back((ip, now));
+        if let Some(&(_, old_seq)) = self.recent_targets.get(&ip) {
+            self.recent_target_by_seq.remove(&old_seq);
+            self.next_target_seq = self.next_target_seq.wrapping_add(1);
+            let seq = self.next_target_seq;
+            self.recent_targets.insert(ip, (now, seq));
+            self.recent_target_by_seq.insert(seq, ip);
             return true;
         }
         if self.recent_targets.len() >= USER_MAX_TARGETS_PER_60S {
             return false;
         }
-        self.recent_targets.insert(ip, now);
-        self.recent_target_order.push_back((ip, now));
+        self.next_target_seq = self.next_target_seq.wrapping_add(1);
+        let seq = self.next_target_seq;
+        self.recent_targets.insert(ip, (now, seq));
+        self.recent_target_by_seq.insert(seq, ip);
         true
     }
 }
@@ -192,39 +202,46 @@ struct DnsCacheState {
     inflight: HashMap<String, watch::Receiver<Option<Result<Vec<IpAddr>, DnsFailure>>>>,
 }
 
-/// Per-stream bounded LRU cache (`<= 64` entries, `<= 30s` TTL; v1.2 P1 #12).
+/// Per-stream bounded deduplicated LRU cache (`<= 64` entries, `<= 30s` TTL; v1.2 P1 #12 + v1.3 #5).
 struct StreamDnsLru {
-    entries: HashMap<String, (Vec<IpAddr>, Instant)>,
-    order: VecDeque<(String, Instant)>,
+    entries: HashMap<String, (Vec<IpAddr>, Instant, u64)>,
+    by_seq: BTreeMap<u64, String>,
+    next_seq: u64,
 }
 
 impl StreamDnsLru {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            by_seq: BTreeMap::new(),
+            next_seq: 0,
         }
     }
 
     fn get(&mut self, key: &str, now: Instant) -> Option<Vec<IpAddr>> {
-        if let Some((ips, exp)) = self.entries.get(key) {
-            if now < *exp {
-                return Some(ips.clone());
+        if let Some((ips, exp, old_seq)) = self.entries.get(key).cloned() {
+            if now < exp {
+                return Some(ips);
             }
             self.entries.remove(key);
+            self.by_seq.remove(&old_seq);
         }
         None
     }
 
     fn insert(&mut self, key: String, ips: Vec<IpAddr>, now: Instant) {
         let exp = now + DNS_POSITIVE_TTL;
-        self.entries.insert(key.clone(), (ips, exp));
-        self.order.push_back((key, exp));
+        if let Some((_, _, old_seq)) = self.entries.remove(&key) {
+            self.by_seq.remove(&old_seq);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(key.clone(), (ips, exp, seq));
+        self.by_seq.insert(seq, key);
         while self.entries.len() > STREAM_DNS_LRU_MAX_ENTRIES {
-            if let Some((old_k, old_exp)) = self.order.pop_front() {
-                if self.entries.get(&old_k).is_some_and(|(_, e)| *e == old_exp) {
-                    self.entries.remove(&old_k);
-                }
+            if let Some((oldest_seq, old_k)) = self.by_seq.pop_first() {
+                let _ = oldest_seq;
+                self.entries.remove(&old_k);
             } else {
                 break;
             }
@@ -635,58 +652,70 @@ impl PermittedUdpSocket {
     }
 }
 
-/// Bounded Address-Restricted Cone NAT table (`256` entries, `60 s` TTL; P0-6).
-/// Stores canonicalized remote `IpAddr`s to which this stream has sent outbound datagrams.
-struct ConeAllowTable {
-    entries: HashMap<IpAddr, Instant>,
-    order: VecDeque<(IpAddr, Instant)>,
+/// Bounded Port-Restricted NAT table (`256` entries, `60 s` TTL, O(1)-memory deduplicated LRU; v1.3 #5).
+///
+/// Keyed by `(canonical_ip, remote_port)` so spoofed packets from another port on the SAME remote IP
+/// are 100% dropped (strict Port-Restricted NAT). Updating an existing target replaces its sequence key
+/// in place so memory NEVER grows under high-pps traffic (8,000 pps × 60 s = 0 B growth!).
+struct PortRestrictedAllowTable {
+    entries: HashMap<(IpAddr, u16), (Instant, u64)>,
+    by_seq: BTreeMap<u64, (IpAddr, u16)>,
+    next_seq: u64,
 }
 
-impl ConeAllowTable {
+impl PortRestrictedAllowTable {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            by_seq: BTreeMap::new(),
+            next_seq: 0,
         }
     }
 
-    fn record_outbound(&mut self, ip: IpAddr, now: Instant) {
-        let ip = canonicalize_ip(ip);
+    fn record_outbound(&mut self, ip: IpAddr, port: u16, now: Instant) {
+        let key = (canonicalize_ip(ip), port);
         self.evict_expired(now);
-        self.entries.insert(ip, now);
-        self.order.push_back((ip, now));
+        if let Some(&(_, old_seq)) = self.entries.get(&key) {
+            self.by_seq.remove(&old_seq);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.entries.insert(key, (now, seq));
+        self.by_seq.insert(seq, key);
         while self.entries.len() > CONE_TABLE_MAX_ENTRIES {
-            if let Some((old_ip, ts)) = self.order.pop_front() {
-                if self.entries.get(&old_ip).copied() == Some(ts) {
-                    self.entries.remove(&old_ip);
-                }
+            if let Some((_, old_key)) = self.by_seq.pop_first() {
+                self.entries.remove(&old_key);
             } else {
                 break;
             }
         }
     }
 
-    fn is_allowed(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let ip = canonicalize_ip(ip);
-        if let Some(&ts) = self.entries.get(&ip) {
+    fn is_allowed(&mut self, ip: IpAddr, port: u16, now: Instant) -> bool {
+        let key = (canonicalize_ip(ip), port);
+        if let Some(&(ts, old_seq)) = self.entries.get(&key) {
             if now.saturating_duration_since(ts) <= CONE_TABLE_TTL {
                 return true;
             }
-            self.entries.remove(&ip);
+            self.entries.remove(&key);
+            self.by_seq.remove(&old_seq);
         }
         false
     }
 
     fn evict_expired(&mut self, now: Instant) {
-        while let Some(&(ip, ts)) = self.order.front() {
-            if now.saturating_duration_since(ts) > CONE_TABLE_TTL {
-                self.order.pop_front();
-                if self.entries.get(&ip).copied() == Some(ts) {
-                    self.entries.remove(&ip);
+        while let Some((&oldest_seq, &key)) = self.by_seq.first_key_value() {
+            if let Some(&(ts, _)) = self.entries.get(&key) {
+                if now.saturating_duration_since(ts) > CONE_TABLE_TTL {
+                    self.by_seq.remove(&oldest_seq);
+                    self.entries.remove(&key);
+                    continue;
                 }
             } else {
-                break;
+                self.by_seq.remove(&oldest_seq);
+                continue;
             }
+            break;
         }
     }
 }
@@ -809,7 +838,7 @@ pub async fn proxy_incoming_udp_stream(
     let mut v4_bind_failed = false;
     let mut v6_bind_failed = false;
 
-    let mut cone = ConeAllowTable::new();
+    let mut allow_table = PortRestrictedAllowTable::new();
     let mut dns_pending = StreamDnsPending::new();
     let mut stream_dns_lru = StreamDnsLru::new();
     let (dns_tx, mut dns_rx) = mpsc::unbounded_channel::<(String, Result<Vec<IpAddr>, ()>)>();
@@ -853,7 +882,7 @@ pub async fn proxy_incoming_udp_stream(
                     }
                 };
                 if let Some(ps) = sock_opt {
-                    cone.record_outbound(ip, $now);
+                    allow_table.record_outbound(ip, $port, $now);
                     if ps.socket.send_to(&$payload, target_sa).await.is_ok() {
                         // K2: Count ONLY net DgramLen (`payload.len()`) on upload stats!
                         let n = $payload.len() as u64;
@@ -973,7 +1002,7 @@ pub async fn proxy_incoming_udp_stream(
                         continue;
                     }
                     let src_ip = canonicalize_ip(src.ip());
-                    if !cone.is_allowed(src_ip, now) {
+                    if !allow_table.is_allowed(src_ip, src.port(), now) {
                         limits.reflection_dropped_packets.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
@@ -1013,7 +1042,7 @@ pub async fn proxy_incoming_udp_stream(
                         continue;
                     }
                     let src_ip = canonicalize_ip(src.ip());
-                    if !cone.is_allowed(src_ip, now) {
+                    if !allow_table.is_allowed(src_ip, src.port(), now) {
                         limits.reflection_dropped_packets.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
