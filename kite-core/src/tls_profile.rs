@@ -12,9 +12,9 @@ use crate::{
     H2_V1_2_INITIAL_CONN_WINDOW, H2_V1_2_INITIAL_STREAM_WINDOW, STATE_B_H2_DATA_PAYLOAD,
 };
 
-/// Exact full-frame multiple for `h2` `max_send_buffer_size` (`64 * 16,375 = 1,048,000 B`, ~1 MiB).
-/// Eliminates the default 400 KiB non-multiple remainder that previously caused State B partial-cap waits (v1.3 #1/#8).
-pub const H2_V1_3_MAX_SEND_BUFFER_SIZE: usize = 64 * STATE_B_H2_DATA_PAYLOAD;
+/// Exact full-frame multiple for `h2` `max_send_buffer_size` (`128 * 16,375 = 2,096,000 B`, ~2 MiB).
+/// Eliminates non-multiple remainder waits while doubling high-BDP send pipelining safely on 1C1G nodes.
+pub const H2_V1_3_MAX_SEND_BUFFER_SIZE: usize = 128 * STATE_B_H2_DATA_PAYLOAD;
 
 /// User-configurable client TLS/H2 fingerprint selection (`client-fingerprint` in clash-rs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

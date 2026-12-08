@@ -722,20 +722,33 @@ impl KiteCarrierPool {
             return None;
         }
 
-        // Select least-loaded carrier first for even throughput across parallel carriers
-        let mut indices: Vec<(usize, usize)> = list
+        // Select least-loaded carrier first for even throughput across parallel carriers.
+        // Smart bulk-aware scaling:
+        // - Small interactive requests (< 64 KiB) keep reusing 1–2 warm Chrome-like carriers (1 RTT!).
+        // - Once a carrier has an active bulk flow (>= 64 KiB transferred) OR >= 2 streams, overflow
+        //   concurrent streams onto fresh carriers (up to 4) so 8-concurrent bulk downloads/uploads
+        //   spread across 4 TCP connections instead of bottlenecking on 1 prewarmed carrier!
+        let mut indices: Vec<(usize, usize, bool)> = list
             .iter()
             .enumerate()
-            .map(|(i, e)| (i, e.carrier.active_and_reserved_streams()))
+            .map(|(i, e)| {
+                (
+                    i,
+                    e.carrier.active_and_reserved_streams(),
+                    e.carrier.is_bulk_active(),
+                )
+            })
             .collect();
-        indices.sort_by_key(|&(_, load)| load);
+        indices.sort_by_key(|&(_, load, bulk)| (bulk, load));
 
-        let min_load = indices[0].1;
-        if min_load >= PARALLEL_CARRIER_SOFT_TARGET && list.len() < MAX_SOFT_PARALLEL_CARRIERS {
+        let (_, min_load, min_bulk) = indices[0];
+        let should_scale_out = list.len() < MAX_SOFT_PARALLEL_CARRIERS
+            && (min_load >= PARALLEL_CARRIER_SOFT_TARGET || (min_load >= 1 && min_bulk));
+        if should_scale_out {
             return None;
         }
 
-        for (idx, _) in indices {
+        for (idx, _, _) in indices {
             let entry = &list[idx];
             if let Some(res) = entry.carrier.try_reserve_stream_slot(max_per_carrier) {
                 return Some((entry.clone(), res));
@@ -1100,12 +1113,14 @@ impl KiteCarrierPool {
                             dial_id,
                             tx: Some(tx),
                         })
-                    } else if let Some(rx) = in_flight
-                        .get(key)
-                        .and_then(|v| v.first())
-                        .map(|(_, r)| r)
+                    } else if let Some(list) = in_flight.get(key)
+                        && !list.is_empty()
                     {
-                        Role::Waiter(rx.clone())
+                        // Spread waking waiters round-robin across parallel in-flight leaders
+                        // instead of all piling onto the first finishing carrier!
+                        let rr = (self.next_dial_id.fetch_add(1, Ordering::Relaxed) as usize)
+                            % list.len();
+                        Role::Waiter(list[rr].1.clone())
                     } else {
                         return Err(io::Error::new(
                             io::ErrorKind::ConnectionAborted,

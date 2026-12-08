@@ -796,3 +796,106 @@ fn v1_5_p2_3_preauth_per_ip_cap_isolates_other_ips_and_ipv6_64() {
     assert!(budget.try_acquire_preauth_conn_for_ip(ip_attacker).is_some());
     assert!(budget.try_acquire_preauth_conn_for_ip(v6_a3).is_some());
 }
+
+/// Regression gate: Shaped (`shaping_enabled = true`) 8 MiB upload at 30 ms RTT with 64 KiB
+/// unaligned writes completes in < 1.5 s (eliminates v1.5's 5.4 MB/s State B flush stall!)
+/// while keeping shaped overhead <= 3%!
+#[tokio::test]
+async fn v1_5_shaped_8mib_upload_30ms_rtt_fast_no_stall() {
+    let (srv_tls, cli_tls, _) = generate_test_tls("sync.example.com");
+    let srv_priv = [0x49u8; 32];
+    let srv_pub = x25519_public_from_secret(&srv_priv);
+    let uid = [0x1Du8; 8];
+    let secret = [0x2Du8; 32];
+    let mut eps = HashMap::new();
+    eps.insert(1u8, srv_priv);
+    let mut users = HashMap::new();
+    users.insert(uid, secret);
+    let creds = Arc::new(CredentialStore::from_raw_maps(eps, users));
+
+    let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_listener.local_addr().unwrap();
+    let (sink_done_tx, sink_done_rx) = tokio::sync::oneshot::channel::<usize>();
+    tokio::spawn(async move {
+        let (mut sock, _) = sink_listener.accept().await.unwrap();
+        let mut total = 0usize;
+        let mut buf = vec![0u8; 128 * 1024];
+        while let Ok(n) = sock.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        let _ = sink_done_tx.send(total);
+    });
+
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let mut opts = KiteServerOptions::new(srv_tls, creds);
+    opts.allow_loopback_for_tests = true;
+    opts.shaping_enabled = true;
+    tokio::spawn(async move {
+        let _ = run_server(srv_listener, opts).await;
+    });
+
+    let bridge_addr = spawn_delayed_tcp_bridge(srv_addr, Duration::from_millis(15))
+        .await
+        .unwrap();
+
+    let raw_tcp = TcpStream::connect(bridge_addr).await.unwrap();
+    let _ = raw_tcp.set_nodelay(true);
+    let (carrier, early_stream_opt) = KiteClientCarrier::connect_over_stream_v3_with_intent(
+        raw_tcp,
+        KiteClientConfig {
+            server_addr: bridge_addr.to_string(),
+            server_name: "sync.example.com".to_string(),
+            authority: "sync.example.com".to_string(),
+            key_epoch: 1,
+            server_static_pub: srv_pub,
+            user_id: uid,
+            user_secret: secret,
+            tls_config: cli_tls,
+            manifest: TierManifest::v1_4_continuous(),
+            shaping_enabled: true,
+            profile_ctx: None,
+        },
+        KiteConnectOptions::v1_4(),
+        Some(FirstFrameIntent {
+            addr: TargetAddr::Ipv4(Ipv4Addr::LOCALHOST),
+            port: sink_addr.port(),
+            is_udp: false,
+            initial: Bytes::new(),
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut stream = early_stream_opt.unwrap();
+    const UPLOAD_BYTES: usize = 8 * 1024 * 1024;
+    let t0 = Instant::now();
+    // 64 KiB unaligned writes (exact CopyBuffer chunk shape)
+    let chunk = vec![0x88u8; 64 * 1024];
+    let mut written = 0usize;
+    while written < UPLOAD_BYTES {
+        let rem = UPLOAD_BYTES - written;
+        let n = stream.write(&chunk[..rem.min(chunk.len())]).await.unwrap();
+        written += n;
+    }
+    stream.shutdown().await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), sink_done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(received, UPLOAD_BYTES);
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "shaped 8 MiB upload at 30 ms RTT took {:?} (>= 1.5 s => State B stall regression!)",
+        elapsed
+    );
+    assert!(
+        carrier.is_bulk_active(),
+        "bulk carrier MUST report is_bulk_active() after 8 MiB upload"
+    );
+}

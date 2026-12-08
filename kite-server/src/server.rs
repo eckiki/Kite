@@ -49,8 +49,8 @@ use kite_core::{
     AUTH_TOKEN_B64_LEN, CONTROL_ZERO_PROGRESS_TIMEOUT_MS, EARLY_ENVELOPE_MAX, EARLY_LEN_MAX,
     EARLY_LEN_MIN, EARLY_MAX_PENDING_GLOBAL_DEFAULT, EARLY_MAX_PENDING_GLOBAL_HARD_MAX,
     EARLY_READ_TIMEOUT_DEFAULT_MS, EARLY_READ_TIMEOUT_HARD_MAX_MS, H2_MAX_HEADER_LIST_SIZE,
-    H2_V1_2_INITIAL_CONN_WINDOW, PATH_SYNC_CHANNEL, PATH_SYNC_SESSION,
-    PREAUTH_BUDGET_BYTES_DEFAULT, PREAUTH_BUDGET_BYTES_HARD_MAX, PREAUTH_MAX_CONNS_DEFAULT,
+    H2_V1_2_INITIAL_CONN_WINDOW, H2_V1_2_INITIAL_STREAM_WINDOW, PATH_SYNC_CHANNEL,
+    PATH_SYNC_SESSION, PREAUTH_BUDGET_BYTES_DEFAULT, PREAUTH_BUDGET_BYTES_HARD_MAX, PREAUTH_MAX_CONNS_DEFAULT,
     PREAUTH_MAX_CONNS_HARD_MAX, PROTOCOL_VERSION_V1_2, RAW_TOKEN_LEN, SESSION_TOKEN_B64_LEN,
     extract_auth_cookie_token,
 };
@@ -816,12 +816,20 @@ async fn handle_h2_connection_with_controls<IO>(
     let in_flight_requests = Arc::new(AtomicUsize::new(0));
     let carrier_state_notify = Arc::new(Notify::new());
     let expand_h2_window_pending = Arc::new(AtomicBool::new(false));
+    let mut pending_stream_win_expand = false;
 
     loop {
         if expand_h2_window_pending.swap(false, Ordering::AcqRel) {
-            // v1.5 P0-1 Plan A: Initial stream window is already 6 MiB from handshake (zero delay,
-            // zero SETTINGS ACK race!); expand connection window from 64 KiB -> 32 MiB immediately!
+            // v1.5 P0-1 Plan A + opportunistic 16 MiB BDP upgrade:
+            // Initial stream window is already 6 MiB from handshake (0 delay), conn window expands
+            // immediately to 32 MiB, and stream window upgrades to 16 MiB as soon as SETTINGS ACK arrives!
             h2_conn.set_target_window_size(H2_V1_2_INITIAL_CONN_WINDOW);
+            if h2_conn
+                .set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW)
+                .is_err()
+            {
+                pending_stream_win_expand = true;
+            }
         }
         let is_busy = active_carrier.lock().unwrap().is_some()
             || in_flight_requests.load(Ordering::Acquire) > 0;
@@ -866,7 +874,21 @@ async fn handle_h2_connection_with_controls<IO>(
                 // P1-10: Close truly idle non-carrier H2 connection cleanly
                 break;
             }
-            stream_res = h2_conn.accept() => {
+            stream_res = poll_fn(|cx| {
+                let res = h2_conn.poll_accept(cx);
+                if pending_stream_win_expand {
+                    if h2_conn
+                        .set_initial_window_size(H2_V1_2_INITIAL_STREAM_WINDOW)
+                        .is_ok()
+                    {
+                        pending_stream_win_expand = false;
+                        if res.is_pending() {
+                            return h2_conn.poll_accept(cx);
+                        }
+                    }
+                }
+                res
+            }) => {
                 let (req, respond) = match stream_res {
                     Some(Ok(pair)) => pair,
                     Some(Err(e)) => {

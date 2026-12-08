@@ -257,21 +257,27 @@ impl RawFrame {
 
     /// Parse one complete frame from `buf` enforcing `negotiated_version` flag rules (`0x01` vs `0x02`)
     /// and `TotalFrameLen <= 65568` BEFORE allocating payload memory.
-    /// Returns `Ok(None)` if more bytes are needed.
-    pub fn try_decode_for_version(
-        buf: &mut BytesMut,
+    /// Shared header validation & length inspection over any byte slice.
+    /// Returns `Ok(Some((frame_type, flags, stream_id, stream_seq, ext_type, opt_len, payload_len, pad_bytes, total_len)))`
+    /// when a complete frame is available in `slice`, or `Ok(None)` if more bytes are needed.
+    #[allow(clippy::type_complexity)]
+    fn inspect_slice_for_version(
+        slice: &[u8],
         negotiated_version: u8,
-    ) -> Result<Option<Self>, FrameError> {
-        if buf.len() < BASE_HEADER_LEN {
+    ) -> Result<
+        Option<(FrameType, u8, u32, u32, Option<u8>, usize, usize, u16, usize)>,
+        FrameError,
+    > {
+        if slice.len() < BASE_HEADER_LEN {
             return Ok(None);
         }
-        let byte0 = buf[0];
+        let byte0 = slice[0];
         let type_nibble = byte0 >> 4;
         let flags = byte0 & 0x0F;
-        let base_pad_len = buf[1];
-        let payload_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-        let stream_id = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        let stream_seq = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let base_pad_len = slice[1];
+        let payload_len = u16::from_be_bytes([slice[2], slice[3]]) as usize;
+        let stream_id = u32::from_be_bytes([slice[4], slice[5], slice[6], slice[7]]);
+        let stream_seq = u32::from_be_bytes([slice[8], slice[9], slice[10], slice[11]]);
 
         let frame_type =
             FrameType::from_nibble(type_nibble).ok_or(FrameError::UnknownType(type_nibble))?;
@@ -297,22 +303,20 @@ impl RawFrame {
         }
 
         let opt_len = Self::opt_len(frame_type, flags);
-        if buf.len() < BASE_HEADER_LEN + opt_len {
+        if slice.len() < BASE_HEADER_LEN + opt_len {
             return Ok(None);
         }
 
         let cursor = BASE_HEADER_LEN;
         let ext_type = if frame_type == FrameType::Extended {
-            let et = buf[cursor];
-            // Currently no registered extended types; any unknown ExtType is Step-1 fatal.
+            let et = slice[cursor];
             return Err(FrameError::UnknownExtType(et));
         } else {
             None
         };
 
         let pad_bytes = if ext_pad {
-            let ep = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
-            ep
+            u16::from_be_bytes([slice[cursor], slice[cursor + 1]])
         } else {
             base_pad_len as u16
         };
@@ -322,7 +326,6 @@ impl RawFrame {
             return Err(FrameError::TotalFrameTooLarge(total_len));
         }
 
-        // Fixed payload length validation (Step 1) before waiting for huge corrupt frames
         match frame_type {
             FrameType::StreamFin if payload_len != 0 => {
                 return Err(FrameError::InvalidControlPayloadLen);
@@ -342,16 +345,24 @@ impl RawFrame {
             _ => {}
         }
 
-        if buf.len() < total_len {
+        if slice.len() < total_len {
             return Ok(None);
         }
 
-        let frame_bytes = buf.split_to(total_len).freeze();
-        let payload_start = BASE_HEADER_LEN + opt_len;
-        let payload = frame_bytes.slice(payload_start..payload_start + payload_len);
-        // Padding bytes are discarded without validation.
+        Ok(Some((
+            frame_type,
+            flags,
+            stream_id,
+            stream_seq,
+            ext_type,
+            opt_len,
+            payload_len,
+            pad_bytes,
+            total_len,
+        )))
+    }
 
-        // Step 1 control enum / range validations
+    fn validate_control_payload(frame_type: FrameType, payload: &[u8]) -> Result<(), FrameError> {
         match frame_type {
             FrameType::StreamRst => {
                 if ErrCode::from_u8(payload[0]).is_none() {
@@ -372,6 +383,70 @@ impl RawFrame {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Returns `Ok(None)` if more bytes are needed.
+    pub fn try_decode_for_version(
+        buf: &mut BytesMut,
+        negotiated_version: u8,
+    ) -> Result<Option<Self>, FrameError> {
+        let Some((
+            frame_type,
+            flags,
+            stream_id,
+            stream_seq,
+            ext_type,
+            opt_len,
+            payload_len,
+            pad_bytes,
+            total_len,
+        )) = Self::inspect_slice_for_version(buf, negotiated_version)?
+        else {
+            return Ok(None);
+        };
+
+        let frame_bytes = buf.split_to(total_len).freeze();
+        let payload_start = BASE_HEADER_LEN + opt_len;
+        let payload = frame_bytes.slice(payload_start..payload_start + payload_len);
+        Self::validate_control_payload(frame_type, &payload)?;
+
+        Ok(Some(Self {
+            frame_type,
+            flags,
+            stream_id,
+            stream_seq,
+            ext_type,
+            payload,
+            pad_len: pad_bytes,
+        }))
+    }
+
+    /// Zero-copy decode directly from an immutable `Bytes` buffer (e.g. an incoming `h2` DATA chunk),
+    /// slicing `payload` with 0 `memcpy`! Returns `Ok(None)` if `buf` holds a partial frame.
+    pub fn try_decode_from_bytes(
+        buf: &mut Bytes,
+        negotiated_version: u8,
+    ) -> Result<Option<Self>, FrameError> {
+        let Some((
+            frame_type,
+            flags,
+            stream_id,
+            stream_seq,
+            ext_type,
+            opt_len,
+            payload_len,
+            pad_bytes,
+            total_len,
+        )) = Self::inspect_slice_for_version(buf, negotiated_version)?
+        else {
+            return Ok(None);
+        };
+
+        let frame_bytes = buf.split_to(total_len);
+        let payload_start = BASE_HEADER_LEN + opt_len;
+        let payload = frame_bytes.slice(payload_start..payload_start + payload_len);
+        Self::validate_control_payload(frame_type, &payload)?;
 
         Ok(Some(Self {
             frame_type,

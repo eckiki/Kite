@@ -36,7 +36,9 @@ use super::statistics_manager::Manager;
 // buffer smaller than that forces the cipher to split every full packet into
 // multiple smaller encrypted chunks, multiplying encrypt/decrypt overhead.
 // Classic AEAD ciphers cap at 0x3FFF (16383 bytes) so they are unaffected.
-const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
+// 130,904 B (= 8 * 16,363 B Kite MAX_STREAM_DATA_CHUNK, ~128 KiB): halves read/write syscalls
+// and aligns bulk writes evenly with Kite 16,375 B State B frames (0 partial-frame remainders!).
+const DEFAULT_BUFFER_SIZE: usize = 130_904;
 
 pub struct Dispatcher {
     outbound_manager: ThreadSafeOutboundManager,
