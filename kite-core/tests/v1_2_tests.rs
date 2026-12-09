@@ -752,25 +752,3 @@ fn v1_2_f3_malformed_udp_bundle_open_zero_credit_zero_residual_and_16mib_cap() {
     );
 }
 
-
-#[test]
-fn v1_8_2_carrier_drain_zero_is_soft_retire() {
-    use kite_core::frame::{FrameError, FrameType, RawFrame, make_carrier_drain_frame};
-
-    // deadline 0 = soft-retire: must decode as a valid CARRIER_DRAIN.
-    let mut buf = BytesMut::new();
-    make_carrier_drain_frame(0).encode(&mut buf).unwrap();
-    let f = RawFrame::try_decode(&mut buf).unwrap().unwrap();
-    assert_eq!(f.frame_type, FrameType::CarrierDrain);
-    assert_eq!(&f.payload[..], &0u32.to_be_bytes());
-
-    // Non-zero deadlines outside [1 s, 60 s] stay invalid.
-    for bad in [1u32, 999, 60_001] {
-        let mut buf = BytesMut::new();
-        make_carrier_drain_frame(bad).encode(&mut buf).unwrap();
-        assert!(matches!(
-            RawFrame::try_decode(&mut buf),
-            Err(FrameError::InvalidDrainDeadline(ms)) if ms == bad
-        ));
-    }
-}

@@ -226,9 +226,6 @@ pub enum ValidationAction {
         deadline_ms: u32,
         effective_deadline: Instant,
     },
-    /// Valid `CARRIER_DRAIN(0)` soft-retire signal: stop assigning new streams without setting a
-    /// hard `drain_deadline` (existing long-lived streams are NEVER forcibly RST).
-    CarrierSoftRetire,
     /// Valid `PROFILE_PUSH` with `profile_ver > persisted_ver` verified and applied.
     ProfileApplied(ProfilePushPayload),
 }
@@ -515,9 +512,6 @@ impl CarrierValidator {
                     frame.payload[2],
                     frame.payload[3],
                 ]);
-                if deadline_ms == 0 {
-                    return ValidationAction::CarrierSoftRetire;
-                }
                 let effective = self.apply_drain(deadline_ms, now);
                 return ValidationAction::CarrierDrain {
                     deadline_ms,

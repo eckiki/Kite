@@ -626,10 +626,8 @@ impl NodeFailureBackoff {
 /// - Tracks recent 64 real early envelope lengths for prewarm CHAFF sampling (§2.4)
 /// - Enforces consecutive-failure exponential backoff `1s -> 2s -> ... -> 30s` (§5.4)
 struct KiteCarrierPool {
-    created_at: Instant,
     next_gen: AtomicU64,
     next_dial_id: AtomicU64,
-    last_bulk_or_burst_ms: AtomicU64,
     slots: Mutex<HashMap<CarrierPoolKey, Vec<PooledCarrierEntry>>>,
     in_flight_dials: Mutex<HashMap<CarrierPoolKey, Vec<(u64, watch::Receiver<DialWatchResult>)>>>,
     recent_envelope_lens: Mutex<VecDeque<usize>>,
@@ -639,32 +637,12 @@ struct KiteCarrierPool {
 impl KiteCarrierPool {
     fn new() -> Self {
         Self {
-            created_at: Instant::now(),
             next_gen: AtomicU64::new(1),
             next_dial_id: AtomicU64::new(1),
-            last_bulk_or_burst_ms: AtomicU64::new(0),
             slots: Mutex::new(HashMap::new()),
             in_flight_dials: Mutex::new(HashMap::new()),
             recent_envelope_lens: Mutex::new(VecDeque::with_capacity(RECENT_ENVELOPE_SAMPLE_CAP)),
             failure_backoff: Mutex::new(NodeFailureBackoff::new()),
-        }
-    }
-
-    fn record_bulk_or_burst(&self) {
-        let elapsed_ms = self.created_at.elapsed().as_millis().max(1) as u64;
-        self.last_bulk_or_burst_ms.store(elapsed_ms, Ordering::Relaxed);
-    }
-
-    fn desired_warm_carriers(&self) -> usize {
-        let last_ms = self.last_bulk_or_burst_ms.load(Ordering::Relaxed);
-        if last_ms == 0 {
-            return 1;
-        }
-        let now_ms = self.created_at.elapsed().as_millis() as u64;
-        if now_ms.saturating_sub(last_ms) < 900_000 {
-            MAX_SOFT_PARALLEL_CARRIERS
-        } else {
-            1
         }
     }
 
@@ -680,7 +658,7 @@ impl KiteCarrierPool {
 
     fn live_carrier_count(&self, key: &CarrierPoolKey) -> usize {
         let mut guard = self.slots.lock().unwrap();
-        self.purge_dead_slots(&mut guard);
+        Self::purge_dead_slots(&mut guard);
         guard.get(key).map(|v| v.len()).unwrap_or(0)
     }
 
@@ -768,43 +746,31 @@ impl KiteCarrierPool {
         self.failure_backoff.lock().unwrap().record_failure();
     }
 
-    fn purge_dead_slots(&self, guard: &mut HashMap<CarrierPoolKey, Vec<PooledCarrierEntry>>) {
-        let keep_idle_target = self.desired_warm_carriers();
+    fn purge_dead_slots(guard: &mut HashMap<CarrierPoolKey, Vec<PooledCarrierEntry>>) {
         guard.retain(|_, list| {
             list.retain(|entry| {
                 !entry.carrier.is_closed()
                     && entry.carrier.drain_deadline().is_none()
                     && !entry.carrier.is_retiring()
             });
-            // Keep up to `keep_idle_target` healthy idle carriers, preferring BBR-warmed carriers
-            // (already past slow-start) and newer generations among equals.
-            if list.len() > keep_idle_target {
-                let mut idle_candidates: Vec<(bool, u64)> = list
-                    .iter()
-                    .filter(|entry| {
-                        entry.carrier.active_and_reserved_streams() == 0
-                            && entry.carrier.last_activity().elapsed() >= IDLE_CARRIER_REAP_AFTER
-                    })
-                    .map(|entry| (entry.carrier.is_bbr_warmed(), entry.generation))
-                    .collect();
-                if idle_candidates.len() > keep_idle_target {
-                    idle_candidates.sort_unstable_by(|a, b| b.cmp(a));
-                    let keep_set: std::collections::HashSet<u64> = idle_candidates
-                        .into_iter()
-                        .take(keep_idle_target)
-                        .map(|(_, g)| g)
-                        .collect();
-                    list.retain(|entry| {
-                        let is_stale_idle = entry.carrier.active_and_reserved_streams() == 0
-                            && entry.carrier.last_activity().elapsed() >= IDLE_CARRIER_REAP_AFTER;
-                        if is_stale_idle && !keep_set.contains(&entry.generation) {
+            // v1.1 K-4: Reclaim excess zero-stream carriers idle > 60s while retaining 1 warm carrier.
+            if list.len() > 1 {
+                let mut kept_one_idle = false;
+                list.retain(|entry| {
+                    let active = entry.carrier.active_and_reserved_streams();
+                    if active == 0 && entry.carrier.last_activity().elapsed() >= IDLE_CARRIER_REAP_AFTER
+                    {
+                        if !kept_one_idle {
+                            kept_one_idle = true;
+                            true
+                        } else {
                             entry.carrier.close_idle();
                             false
-                        } else {
-                            true
                         }
-                    });
-                }
+                    } else {
+                        true
+                    }
+                });
             }
             !list.is_empty()
         });
@@ -830,50 +796,37 @@ impl KiteCarrierPool {
         skip_gens: &[u64],
     ) -> Option<(PooledCarrierEntry, StreamSlotReservation)> {
         let mut guard = self.slots.lock().unwrap();
-        self.purge_dead_slots(&mut guard);
+        Self::purge_dead_slots(&mut guard);
         let list = guard.get(key)?;
         if list.is_empty() {
             return None;
         }
 
-        let mut indices: Vec<(usize, bool, usize, bool, bool, u64)> = list
+        let mut indices: Vec<(usize, usize, bool)> = list
             .iter()
             .enumerate()
             .filter(|(_, e)| !skip_gens.contains(&e.generation))
             .map(|(i, e)| {
                 (
                     i,
-                    e.carrier.is_tcp_degraded(),
                     e.carrier.active_and_reserved_streams(),
                     e.carrier.is_bulk_active(),
-                    e.carrier.is_bbr_warmed(),
-                    e.generation,
                 )
             })
             .collect();
         if indices.is_empty() {
             return None;
         }
-        // Prefer healthy, non-bulk, lowest-load, already BBR-warmed carriers, oldest generation
-        // first, so idle d1/u1 reuse a proven warm carrier instead of a cold cwnd=10 prewarmed
-        // one, while d8/u8 still spread across all carriers. Do NOT rank by local pacing rate:
-        // a young carrier still in BBR STARTUP reports a 2.89x-inflated pacing rate and would
-        // outrank a settled PROBE_BW carrier, making single-stream uploads overshoot.
-        indices.sort_by_key(|&(_, degraded, load, bulk, warmed, generation)| {
-            (degraded, bulk, load, !warmed, generation)
-        });
+        indices.sort_by_key(|&(_, load, bulk)| (bulk, load));
 
-        let (_, _, min_load, min_bulk, _, _) = indices[0];
-        if min_bulk || min_load >= 1 {
-            self.record_bulk_or_burst();
-        }
+        let (_, min_load, min_bulk) = indices[0];
         let should_scale_out =
             list.len() < MAX_SOFT_PARALLEL_CARRIERS && min_load >= 1 && min_bulk;
         if should_scale_out {
             return None;
         }
 
-        for (idx, _, _, _, _, _) in indices {
+        for (idx, _, _) in indices {
             let entry = &list[idx];
             if let Some(res) = entry.carrier.try_reserve_stream_slot(max_per_carrier) {
                 return Some((entry.clone(), res));
@@ -901,7 +854,7 @@ impl KiteCarrierPool {
         skip_gens: &[u64],
     ) -> Option<(PooledCarrierEntry, StreamSlotReservation)> {
         let mut guard = self.slots.lock().unwrap();
-        self.purge_dead_slots(&mut guard);
+        Self::purge_dead_slots(&mut guard);
         let list = guard.get(key)?;
         if list.is_empty() {
             return None;
@@ -1023,7 +976,7 @@ impl KiteCarrierPool {
     /// Reap excess idle zero-stream carriers across all pool keys (v1.1 K-4).
     fn reap_idle(&self) {
         let mut guard = self.slots.lock().unwrap();
-        self.purge_dead_slots(&mut guard);
+        Self::purge_dead_slots(&mut guard);
     }
 
     fn install(&self, key: CarrierPoolKey, carrier: KiteClientCarrier) -> PooledCarrierEntry {
@@ -1033,7 +986,7 @@ impl KiteCarrierPool {
             carrier,
         };
         let mut guard = self.slots.lock().unwrap();
-        self.purge_dead_slots(&mut guard);
+        Self::purge_dead_slots(&mut guard);
         guard.entry(key).or_default().push(entry.clone());
         entry
     }
@@ -1044,7 +997,7 @@ impl KiteCarrierPool {
         if let Some(list) = guard.get_mut(key) {
             list.retain(|e| e.generation != expected_gen);
         }
-        self.purge_dead_slots(&mut guard);
+        Self::purge_dead_slots(&mut guard);
     }
 
     /// Acquire a carrier stream slot for `key`, coalescing concurrent dials via singleflight
@@ -2114,9 +2067,8 @@ impl Handler {
         const PREWARM_ACTIVE_WINDOW: Duration = Duration::from_secs(900);
 
         handle.spawn(async move {
-            let mut next_sleep = Duration::from_secs(15);
             loop {
-                tokio::time::sleep(next_sleep).await;
+                tokio::time::sleep(Duration::from_secs(15)).await;
                 let Some(pool) = weak_pool.upgrade() else {
                     break;
                 };
@@ -2124,20 +2076,12 @@ impl Handler {
                     .lock()
                     .unwrap()
                     .is_some_and(|t| t.elapsed() < PREWARM_ACTIVE_WINDOW);
-                let target_warm = pool.desired_warm_carriers();
-                let current_carriers = pool.live_and_inflight_count(&key);
                 if !recently_used
-                    || current_carriers >= target_warm
+                    || pool.live_carrier_count(&key) > 0
                     || pool.check_node_backoff().is_err()
                 {
-                    next_sleep = Duration::from_secs(15);
                     continue;
                 }
-                next_sleep = if current_carriers + 1 < target_warm {
-                    Duration::from_secs(3)
-                } else {
-                    Duration::from_secs(15)
-                };
                 let chaff_len = pool.sample_prewarm_chaff_len();
                 let addr_str = format!("{server}:{port}");
                 let tcp_res = timeout(
