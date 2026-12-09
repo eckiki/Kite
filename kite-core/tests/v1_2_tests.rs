@@ -699,7 +699,7 @@ fn v1_2_f3_malformed_udp_bundle_open_zero_credit_zero_residual_and_16mib_cap() {
     assert!(srv.active_streams.is_empty());
     assert_eq!(srv.total_granted_unconsumed(), 0);
 
-    // 3. Valid TCP open on 0x03 accepts STREAM_CREDIT up to MAX_STREAM_CREDIT_V1_2 (32 MiB since v1.8.1)!
+    // 3. Valid TCP open on 0x03 accepts STREAM_CREDIT up to 16 MiB (P1 #9)!
     let good_open = make_stream_open_frame(
         5,
         &StreamOpenPayload {
@@ -752,39 +752,3 @@ fn v1_2_f3_malformed_udp_bundle_open_zero_credit_zero_residual_and_16mib_cap() {
     );
 }
 
-
-/// v1.8.1 dynamic single-stream window: a stream alone on its connection may ramp to the
-/// full 32 MiB `MAX_STREAM_CREDIT_V1_2`, while two or more active streams stay capped at
-/// `MAX_SHARED_STREAM_CREDIT` (16 MiB) so the per-connection worst case does not grow.
-#[test]
-fn v1_8_1_dynamic_single_stream_window_cap() {
-    use kite_core::credit::{MAX_SHARED_STREAM_CREDIT, MAX_STREAM_CREDIT_V1_2, RecvCreditLedger};
-    use std::time::Instant;
-
-    assert_eq!(MAX_STREAM_CREDIT_V1_2, 32 * 1024 * 1024);
-    assert_eq!(MAX_SHARED_STREAM_CREDIT, 16 * 1024 * 1024);
-    const { assert!(kite_core::H2_V1_2_INITIAL_STREAM_WINDOW > MAX_STREAM_CREDIT_V1_2) };
-    const { assert!(kite_core::H2_V1_2_INITIAL_CONN_WINDOW >= kite_core::H2_V1_2_INITIAL_STREAM_WINDOW) };
-
-    let t0 = Instant::now();
-    let ledger = RecvCreditLedger::new_with_max(t0, MAX_STREAM_CREDIT_V1_2);
-    // First grant with ample headroom.
-    assert_eq!(ledger.desired_target_window_scaled(true, 1, true), MAX_STREAM_CREDIT_V1_2);
-    assert_eq!(ledger.desired_target_window_scaled(true, 2, true), MAX_SHARED_STREAM_CREDIT);
-    assert_eq!(ledger.desired_target_window_scaled(true, 8, true), 8 * 1024 * 1024);
-
-    // Bulk ramp after consumption.
-    let mut ledger = RecvCreditLedger::new_with_max(t0, MAX_STREAM_CREDIT_V1_2);
-    ledger.on_receive_payload(128 * 1024).unwrap();
-    ledger.on_deliver_upper(128 * 1024).unwrap();
-    assert!(ledger.consumed_unreported > 0);
-    assert_eq!(
-        ledger.desired_target_window_scaled(false, 1, true),
-        8 * 1024 * 1024,
-        "lone stream ramps by at least 8 MiB per grant"
-    );
-    for n in [2usize, 3, 8, 64] {
-        assert!(ledger.desired_target_window_scaled(false, n, true) <= MAX_SHARED_STREAM_CREDIT);
-        assert!(ledger.desired_target_window_scaled(true, n, false) <= MAX_SHARED_STREAM_CREDIT);
-    }
-}

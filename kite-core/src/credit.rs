@@ -24,16 +24,8 @@ use crate::{HIGH_WATERMARK_ENTER_BYTES, HIGH_WATERMARK_EXIT_BYTES, PROTOCOL_VERS
 /// Unique wire maximum credit ceiling per stream for Kite v1.0 (`0x01`, 4 MiB).
 pub const MAX_STREAM_CREDIT: u32 = 4_194_304;
 
-/// High-BDP wire maximum credit ceiling per stream for Kite v1.2 (`0x03`, 32 MiB since v1.8.1).
-///
-/// The full 32 MiB is only granted to a stream that is alone on its connection (dynamic
-/// single-stream window). While a connection carries two or more active streams each
-/// stream's target is capped at [`MAX_SHARED_STREAM_CREDIT`], so the per-connection worst
-/// case stays at the previous `2 x 16 MiB`.
-pub const MAX_STREAM_CREDIT_V1_2: u32 = 32 * 1024 * 1024;
-
-/// Per-stream receive credit target cap while a connection has two or more active streams (16 MiB).
-pub const MAX_SHARED_STREAM_CREDIT: u32 = 16 * 1024 * 1024;
+/// High-BDP wire maximum credit ceiling per stream for Kite v1.2 (`0x03`, 16 MiB, P1 #9).
+pub const MAX_STREAM_CREDIT_V1_2: u32 = 16 * 1024 * 1024;
 
 /// Return the maximum per-stream credit ceiling for the negotiated protocol version.
 #[inline]
@@ -62,7 +54,7 @@ pub fn sample_trigger_ratio() -> f64 {
     rand::thread_rng().gen_range(0.20..=0.30)
 }
 
-/// Sample a fresh trigger ratio appropriate for `max_credit` (16 MiB and above use `[0.08, 0.14]` for faster pipelining).
+/// Sample a fresh trigger ratio appropriate for `max_credit` (v1.3 16 MiB uses `[0.08, 0.14]` for faster pipelining).
 pub fn sample_trigger_ratio_for_max(max_credit: u32) -> f64 {
     if max_credit > MAX_STREAM_CREDIT {
         rand::thread_rng().gen_range(0.08..=0.14)
@@ -637,7 +629,7 @@ pub struct RecvCreditLedger {
     pub cumulative_reported: u64,
     /// Monotonic cumulative total granted (`G + P + C + cumulative_reported == cumulative_granted`).
     pub cumulative_granted: u64,
-    /// Maximum permitted live window ceiling for this stream (`4 MiB` v1.0, `32 MiB` v1.2).
+    /// Maximum permitted live window ceiling for this stream (`4 MiB` v1.0, `16 MiB` v1.2).
     pub max_credit: u32,
     /// Effective live window ceiling for this stream (`262_144` ..= `max_credit`).
     pub effective_window: u32,
@@ -661,7 +653,7 @@ impl RecvCreditLedger {
         Self::new_with_max(now, MAX_STREAM_CREDIT)
     }
 
-    /// Create a new ledger with an explicit version-specific `max_credit` (`4 MiB` v1.0 / `32 MiB` v1.2).
+    /// Create a new ledger with an explicit version-specific `max_credit` (`4 MiB` v1.0 / `16 MiB` v1.2).
     pub fn new_with_max(now: Instant, max_credit: u32) -> Self {
         let max_c = max_credit.max(INIT_STREAM_CREDIT);
         Self {
@@ -803,7 +795,7 @@ impl RecvCreditLedger {
     /// - Initial grant with zero consumed bytes stays lean (`512 KiB`) under pressure or high concurrency,
     ///   or starts at `4 MiB` on `0x03` when `fast_init_4m` is true (plenty of `ΣG` headroom + low stream count).
     /// - Active bulk traffic (`consumed_unreported > 0`) jumps aggressively (`>= 8 MiB` / `4x` on `0x03`,
-    ///   reaching the full cap (16 MiB shared, 32 MiB lone) within 1 RTT instead of crawling 4 RTTs!).
+    ///   reaching full `16 MiB` within 1 RTT instead of crawling 4 RTTs!).
     #[inline]
     pub fn desired_target_window(&self, force_expand: bool) -> u32 {
         self.desired_target_window_with_headroom(force_expand, false)
@@ -817,10 +809,9 @@ impl RecvCreditLedger {
     ) -> u32 {
         self.desired_target_window_scaled(force_expand, if fast_init_4m { 16 } else { 64 }, fast_init_4m)
     }
-    /// V1.7 P1-7 concurrency-aware fast-init receive credit target + v1.8.1 dynamic single-stream window:
-    /// - A stream alone on its connection may grow to the full `max_credit` (32 MiB on `0x03`); with two or
-    ///   more active streams every target is capped at [`MAX_SHARED_STREAM_CREDIT`] (16 MiB).
-    /// - Single/dual streams (`<= 2`) under ample headroom start at that cap (0-RTT BDP ramp).
+
+    /// V1.7 P1-7 concurrency-aware fast-init receive credit target:
+    /// - Single/dual streams (`<= 2`) under ample headroom start at full `16 MiB` (0-RTT BDP ramp!).
     /// - Medium concurrency (`<= 8`) starts at `8 MiB`; `<= 16` starts at `4 MiB`.
     /// - High concurrency (`> 16`, e.g. M-1 96 slow streams) stays strictly lean at `512 KiB`.
     #[inline]
@@ -831,17 +822,11 @@ impl RecvCreditLedger {
         has_headroom: bool,
     ) -> u32 {
         let live = self.live_ceiling();
-        // v1.8.1 dynamic single-stream window: only a lone stream may use the full ceiling.
-        let cap = if active_streams <= 1 {
-            self.max_credit
-        } else {
-            self.max_credit.min(MAX_SHARED_STREAM_CREDIT)
-        };
         if self.consumed_unreported == 0 {
             if force_expand {
                 if has_headroom && self.max_credit > MAX_STREAM_CREDIT {
                     let init_target = if active_streams <= 2 {
-                        cap
+                        self.max_credit
                     } else if active_streams <= 8 {
                         8 * 1024 * 1024u32
                     } else if active_streams <= 16 {
@@ -861,9 +846,8 @@ impl RecvCreditLedger {
             let ramp = live
                 .saturating_mul(4)
                 .max(live.saturating_add(self.consumed_unreported.saturating_mul(8)))
-                .max(8 * 1024 * 1024)
-                .min(cap);
-            ramp.max(live).clamp(INIT_STREAM_CREDIT, self.max_credit)
+                .max(8 * 1024 * 1024);
+            ramp.clamp(INIT_STREAM_CREDIT, self.max_credit)
         } else {
             let ramp = live
                 .saturating_mul(2)
@@ -924,7 +908,7 @@ impl RecvCreditLedger {
 pub struct SendCreditLedger {
     /// Remaining bytes we are permitted to send on this stream.
     pub send_credit: u32,
-    /// Maximum allowed send credit (`4 MiB` v1.0, `32 MiB` v1.2).
+    /// Maximum allowed send credit (`4 MiB` v1.0, `16 MiB` v1.2).
     pub max_credit: u32,
 }
 

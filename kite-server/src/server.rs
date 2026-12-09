@@ -795,7 +795,7 @@ async fn handle_h2_connection_with_controls<IO>(
         Arc::new(Mutex::new(preauth_slot));
 
     // C4 (v1.3 #5): Start H2 server at 64 KiB stream & connection window before authentication;
-    // expand dynamically to 48 MiB / 64 MiB immediately once promoted to ChannelActive!
+    // expand dynamically to 16 MiB / 32 MiB immediately once promoted to ChannelActive!
     let mut h2_conn = match timeout(
         opts.h2_handshake_timeout,
         build_h2_server_builder_preauth().handshake(io),
@@ -825,7 +825,7 @@ async fn handle_h2_connection_with_controls<IO>(
 
     loop {
         if expand_h2_window_pending.swap(false, Ordering::AcqRel) {
-            // V1.6 P1-1 / P1-9: Initial stream window is already 48 MiB from pre-auth handshake
+            // V1.6 P1-1 / P1-9: Initial stream window is already 16 MiB from pre-auth handshake
             // (memory bounded by 64 KiB conn window), so post-auth only expands the connection
             // window via WINDOW_UPDATE — zero redundant server SETTINGS, zero client 26 B ACK!
             h2_conn.set_target_window_size(H2_V1_2_INITIAL_CONN_WINDOW);
@@ -1795,7 +1795,7 @@ async fn handle_http_request(
             b.enable();
         }
         // C4 (v1.3 #5): Connection is now authenticated ChannelActive -> expand H2 server receive windows
-        // dynamically from 64 KiB pre-auth cap up to 48 MiB stream / 64 MiB connection!
+        // dynamically from 64 KiB pre-auth cap up to 16 MiB stream / 32 MiB connection!
         expand_h2_window_pending.store(true, Ordering::Release);
         carrier_state_notify.notify_one();
 

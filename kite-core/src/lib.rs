@@ -70,13 +70,9 @@ pub const H2_INITIAL_CONN_WINDOW: u32 = 8_388_608; // 8 MiB (WINDOW_UPDATE = 8,3
 /// High-BDP v1.1 H2 flow control windows (8 MiB stream / 16 MiB conn).
 pub const H2_V1_1_INITIAL_STREAM_WINDOW: u32 = 8_388_608; // 8 MiB
 pub const H2_V1_1_INITIAL_CONN_WINDOW: u32 = 16_777_216; // 16 MiB
-/// High-BDP v1.2 H2 flow control windows (48 MiB stream / 64 MiB conn since v1.8.1).
-///
-/// Kite carries one H2 stream per carrier, so the H2 stream window must stay above the
-/// largest per-connection Kite credit (32 MiB lone stream, or 2 x 16 MiB shared) plus
-/// framing overhead. Real buffering is bounded by Kite credit and `ΣG`, not by H2.
-pub const H2_V1_2_INITIAL_STREAM_WINDOW: u32 = 48 * 1024 * 1024; // 48 MiB
-pub const H2_V1_2_INITIAL_CONN_WINDOW: u32 = 64 * 1024 * 1024; // 64 MiB
+/// High-BDP v1.2 H2 flow control windows (16 MiB stream / 32 MiB conn, P1 #9).
+pub const H2_V1_2_INITIAL_STREAM_WINDOW: u32 = 16_777_216; // 16 MiB
+pub const H2_V1_2_INITIAL_CONN_WINDOW: u32 = 33_554_432; // 32 MiB
 pub const H2_MAX_FRAME_SIZE: u32 = 16_384;
 pub const H2_MAX_HEADER_LIST_SIZE: u32 = 8_192;
 /// Aligned with nginx / Cloudflare default (`128`, Kite v1.4 D9 residual).

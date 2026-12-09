@@ -78,10 +78,10 @@ pub const MAX_STREAM_SEND_BUF_HIGH_WM: usize = 128 * 1024;
 pub const MAX_CARRIER_DATA_QUEUE_BYTES: usize = 64 * STATE_B_H2_DATA_PAYLOAD; // 1,048,000 B
 pub const MAX_CARRIER_DATA_QUEUE_BYTES_HIGH_WM: usize = 8 * STATE_B_H2_DATA_PAYLOAD;
 
-/// Pre-auth server H2 initial stream receive window (V1.6 P1-1: full stream window at byte 0;
+/// Pre-auth server H2 initial stream receive window (V1.6 P1-1: full 16 MiB stream window at byte 0;
 /// connection receive window stays strictly capped at 64 KiB until authenticated so pre-auth memory
-/// ceiling is unchanged while authenticated uploads use the full window with 0 SETTINGS ACK delay).
-pub const H2_PREAUTH_INITIAL_STREAM_WINDOW: u32 = H2_V1_2_INITIAL_STREAM_WINDOW; // 48 MiB
+/// ceiling is 100% unchanged while authenticated uploads hit 16 MiB with 0 SETTINGS ACK delay!).
+pub const H2_PREAUTH_INITIAL_STREAM_WINDOW: u32 = H2_V1_2_INITIAL_STREAM_WINDOW; // 16 MiB
 
 /// Atomic wire-level framing telemetry counters exposed via `kite-server` `/stats` (v1.5 P1-5).
 #[derive(Debug, Default)]
@@ -368,10 +368,10 @@ pub fn build_h2_server_builder_v1_2() -> h2::server::Builder {
 
 /// Build C4 pre-auth `h2` server Builder (v1.5 P0-1 Plan A):
 /// - Connection receive window starts strictly at `65,535 B` (64 KiB pre-auth memory ceiling unchanged!)
-/// - Initial stream window equals `H2_V1_2_INITIAL_STREAM_WINDOW` (48 MiB, `H2_PREAUTH_INITIAL_STREAM_WINDOW`), eliminating the v1.3/v1.4
+/// - Initial stream window starts at `6 MiB` (`H2_PREAUTH_INITIAL_STREAM_WINDOW`), eliminating the v1.3/v1.4
 ///   post-auth `set_initial_window_size` `SettingsAckPending` failure that capped uploads to 0.5 MB/s!
-/// - After `ChannelActive`, server immediately expands connection window to 64 MiB via `set_target_window_size`;
-///   the stream window is already at its final size, so no post-auth SETTINGS is needed.
+/// - After `ChannelActive`, server immediately expands connection window to 32 MiB via `set_target_window_size`
+///   and dynamically upgrades stream window to 16 MiB once the client's `SETTINGS ACK` arrives!
 pub fn build_h2_server_builder_preauth() -> h2::server::Builder {
     let mut b = h2::server::Builder::new();
     b.initial_window_size(H2_PREAUTH_INITIAL_STREAM_WINDOW)
