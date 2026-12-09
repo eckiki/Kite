@@ -1579,3 +1579,46 @@ async fn test_f8_multi_carrier_global_credit_budget_full_ledger_audit() {
         "F8: GlobalCreditBudget ΣG MUST reconcile cleanly to 0 after all streams/carriers close"
     );
 }
+
+/// Delayed-ACK priming handle: `prime_delayed_ack` puts the carrier socket into delayed-ACK
+/// (pingpong) mode, and an `ack_prime_only` handle never touches `TCP_NOTSENT_LOWAT`.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn carrier_ack_prime_sets_delayed_ack_and_keeps_lowat() {
+    use std::os::fd::AsRawFd;
+    use kite_core::transport::CarrierLowatControl;
+
+    fn get_opt(fd: i32, opt: libc::c_int) -> libc::c_int {
+        let mut val: libc::c_int = -1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: valid fd and properly sized `c_int` out-parameter.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                opt,
+                (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        val
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+    let client = client.unwrap();
+    let _server = accepted.unwrap().0;
+    let fd = client.as_raw_fd();
+
+    let ctrl = CarrierLowatControl::ack_prime_only(&client);
+    assert_eq!(get_opt(fd, libc::TCP_QUICKACK), 1, "fresh socket starts in quick-ACK mode");
+    ctrl.prime_delayed_ack();
+    assert_eq!(get_opt(fd, libc::TCP_QUICKACK), 0, "primed socket must be in delayed-ACK mode");
+
+    let lowat_before = get_opt(fd, libc::TCP_NOTSENT_LOWAT);
+    ctrl.set_udp_lowat(true);
+    assert_eq!(get_opt(fd, libc::TCP_NOTSENT_LOWAT), lowat_before, "ack_prime_only must not set LOWAT");
+    ctrl.close();
+}

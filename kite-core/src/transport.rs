@@ -398,7 +398,14 @@ pub struct CarrierLowatControl {
     fd: Arc<Mutex<Option<std::os::fd::OwnedFd>>>,
     #[cfg(target_os = "linux")]
     active: Arc<AtomicBool>,
+    /// When true, `set_udp_lowat` is a no-op (handle used only for delayed-ACK priming).
+    #[cfg(target_os = "linux")]
+    udp_lowat_disabled: bool,
 }
+
+/// Sender-idle gap after which a carrier primes delayed ACKs for the next burst
+/// (see [`CarrierLowatControl::prime_delayed_ack`]).
+pub const ACK_PRIME_IDLE: Duration = Duration::from_millis(250);
 
 impl CarrierLowatControl {
     #[cfg(target_os = "linux")]
@@ -408,6 +415,7 @@ impl CarrierLowatControl {
         Self {
             fd: Arc::new(Mutex::new(dup)),
             active: Arc::new(AtomicBool::new(false)),
+            udp_lowat_disabled: false,
         }
     }
 
@@ -416,9 +424,58 @@ impl CarrierLowatControl {
         Self {}
     }
 
+    /// Handle that only performs [`Self::prime_delayed_ack`] (never touches `TCP_NOTSENT_LOWAT`),
+    /// for callers that own a TCP socket but keep default LOWAT behaviour.
+    #[cfg(target_os = "linux")]
+    pub fn ack_prime_only(tcp: &TcpStream) -> Self {
+        let mut ctrl = Self::from_tcp_stream(tcp);
+        ctrl.udp_lowat_disabled = true;
+        ctrl
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn ack_prime_only(_tcp: &TcpStream) -> Self {
+        Self {}
+    }
+
+    /// Put the carrier socket's receive side into delayed-ACK ("pingpong") mode before the next
+    /// burst after an idle gap.
+    ///
+    /// When a long-idle carrier resumes, the peer's first segment is usually a lone runt (stream
+    /// OPEN / reply record). A quick-ACK for that runt alone is classified by the peer's BBR as
+    /// "maybe delayed": it clears BBR's idle-restart flag without refreshing the expired `min_rtt`,
+    /// so the very next ACK drops the peer into `PROBE_RTT` (cwnd = 4 for >= 200 ms) at the start of
+    /// the transfer. With delayed ACKs the runt is acknowledged together with the following
+    /// segments, the peer refreshes `min_rtt` and keeps its full rate. Purely a local ACK-timing
+    /// option: no bytes, records or frames on the wire change.
+    #[cfg(target_os = "linux")]
+    pub fn prime_delayed_ack(&self) {
+        use std::os::fd::AsRawFd;
+        let guard = self.fd.lock().unwrap();
+        if let Some(ref owned) = *guard {
+            let val: libc::c_int = 0;
+            // SAFETY: valid owned TCP fd and properly sized `c_int` option value.
+            unsafe {
+                let _ = libc::setsockopt(
+                    owned.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_QUICKACK,
+                    (&val as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn prime_delayed_ack(&self) {}
+
     /// Toggle `TCP_NOTSENT_LOWAT` (`16_384` when `enable == true`, `0` kernel default when `false`).
     #[cfg(target_os = "linux")]
     pub fn set_udp_lowat(&self, enable: bool) {
+        if self.udp_lowat_disabled {
+            return;
+        }
         if self.active.swap(enable, Ordering::AcqRel) == enable {
             return;
         }
@@ -6172,6 +6229,9 @@ async fn run_carrier_writer(
     let mut state_b_flush_deadline: Option<Instant> = None;
     let mut drain_expired_handled = false;
     let mut rr_cursor: usize = 0;
+    // Sender-idle tracking for delayed-ACK priming (see `CarrierLowatControl::prime_delayed_ack`).
+    let mut tx_idle_since: Option<Instant> = Some(Instant::now());
+    let mut ack_primed = false;
 
     loop {
         // 1. Drain any immediately ready commands without blocking
@@ -6309,6 +6369,31 @@ async fn run_carrier_writer(
         );
         if held_partial_tcp && state_b_flush_deadline.is_none() {
             state_b_flush_deadline = Some(now + STATE_B_PARTIAL_COALESCE_WAIT);
+        }
+        // Prime delayed ACKs once the sender has been idle for `ACK_PRIME_IDLE`, and again when payload
+        // resumes after such a gap, so the peer's first post-idle runt is never quick-ACKed alone
+        // (which pins the peer's BBR in PROBE_RTT at the start of the next transfer).
+        let tx_busy = !data_queue.is_empty()
+            || !udp_data_queue.is_empty()
+            || in_flight.is_some()
+            || !control_queue.is_empty()
+            || !state_a_emit_queue.is_empty()
+            || !pending_opens.is_empty();
+        if tx_busy {
+            if let Some(since) = tx_idle_since.take()
+                && now.saturating_duration_since(since) >= ACK_PRIME_IDLE
+            {
+                shared.lock().unwrap().lowat_ctrl.prime_delayed_ack();
+            }
+            ack_primed = false;
+        } else if tx_idle_since.is_none() {
+            tx_idle_since = Some(now);
+        } else if !ack_primed
+            && tx_idle_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= ACK_PRIME_IDLE)
+        {
+            shared.lock().unwrap().lowat_ctrl.prime_delayed_ack();
+            ack_primed = true;
         }
 
         // 3. Expire any client PendingAdmissionQueue items past 1,500 ms (local-only failure, unnumbered)
@@ -7456,6 +7541,18 @@ async fn run_carrier_writer(
             }
         if let Some(dl) = conn_lifetime_deadline {
             consider(dl);
+        }
+        if data_queue.is_empty()
+            && udp_data_queue.is_empty()
+            && in_flight.is_none()
+            && control_queue.is_empty()
+            && state_a_emit_queue.is_empty()
+            && pending_opens.is_empty()
+        {
+            let since = *tx_idle_since.get_or_insert(now);
+            if !ack_primed {
+                consider(since + ACK_PRIME_IDLE);
+            }
         }
         match scheduler.state {
             ShapingState::StateA {

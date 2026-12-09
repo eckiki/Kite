@@ -36,7 +36,8 @@ use kite_core::scheduler::{
 use kite_core::shape_adv::ShapeAdvConfig;
 use kite_core::tls_profile::ClientFingerprint;
 use kite_core::transport::{
-    CredentialCarrier, FirstFrameIntent, KiteClientCarrier, KiteClientConfig, KiteConnectOptions,
+    CarrierLowatControl, CredentialCarrier, FirstFrameIntent, KiteClientCarrier, KiteClientConfig,
+    KiteConnectOptions,
     KiteStream, KiteUdpStream, ProfileAppliedCallback, StreamSlotReservation, TransportError,
     build_client_tls_config,
 };
@@ -80,6 +81,18 @@ const MAX_HARD_OVERFLOW_CARRIERS: usize = 16;
 
 /// C2 (§5.1): Maximum wait on `poll_read` before triggering empty-OPEN lazy dial for server-speaks-first protocols.
 const LAZY_DIAL_FALLBACK_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Carrier socket handle used only to prime delayed ACKs when a warm carrier goes idle / resumes
+/// (see `CarrierLowatControl::prime_delayed_ack`). Needs the raw TCP socket, which is only
+/// reachable on Linux with `zero_copy`; otherwise a no-op handle is returned.
+fn ack_prime_ctrl(stream: &mut AnyStream) -> CarrierLowatControl {
+    #[cfg(all(target_os = "linux", feature = "zero_copy"))]
+    if let Some(tcp) = stream.underlying_socket() {
+        return CarrierLowatControl::ack_prime_only(tcp);
+    }
+    let _ = stream;
+    CarrierLowatControl::default()
+}
 
 /// Recent real early envelope sample window for prewarm CHAFF length sampling (§2.4).
 const RECENT_ENVELOPE_SAMPLE_CAP: usize = 64;
@@ -1376,7 +1389,7 @@ impl LazyDialContext {
             let so_mark = self.so_mark;
 
             async move {
-                let raw_tcp = connector
+                let mut raw_tcp = connector
                     .connect_stream(resolver, server.as_str(), port, iface.as_ref(), so_mark)
                     .await
                     .map_err(TransportError::Io)?;
@@ -1391,6 +1404,7 @@ impl LazyDialContext {
                     noise_streams_enabled,
                     conn_lifetime_enabled,
                     shape_adv,
+                    lowat_ctrl: ack_prime_ctrl(&mut raw_tcp),
                     ..KiteConnectOptions::v1_4()
                 };
                 KiteClientCarrier::connect_over_stream_v3_with_intent(
@@ -2081,7 +2095,7 @@ impl Handler {
                     ),
                 )
                 .await;
-                let Ok(Ok(raw_tcp)) = tcp_res else {
+                let Ok(Ok(mut raw_tcp)) = tcp_res else {
                     pool.record_dial_failure();
                     continue;
                 };
@@ -2096,6 +2110,7 @@ impl Handler {
                     noise_streams_enabled,
                     conn_lifetime_enabled,
                     shape_adv: shape_adv.clone(),
+                    lowat_ctrl: ack_prime_ctrl(&mut raw_tcp),
                     ..KiteConnectOptions::v1_4()
                 };
                 let cfg = KiteClientConfig {
@@ -2359,7 +2374,7 @@ impl Handler {
         is_udp_carrier: bool,
     ) -> io::Result<KiteClientCarrier> {
         self.pool.check_node_backoff()?;
-        let raw_tcp: AnyStream = connector
+        let mut raw_tcp: AnyStream = connector
             .connect_stream(
                 resolver,
                 self.opts.server.as_str(),
@@ -2387,6 +2402,7 @@ impl Handler {
             noise_streams_enabled: self.opts.noise_streams_enabled,
             conn_lifetime_enabled: self.opts.conn_lifetime_enabled,
             shape_adv: self.opts.shape_adv.clone(),
+            lowat_ctrl: ack_prime_ctrl(&mut raw_tcp),
             ..KiteConnectOptions::v1_4()
         };
         let cfg = KiteClientConfig {
@@ -2566,7 +2582,7 @@ impl Handler {
                 ),
             )
             .await;
-            let Ok(Ok(raw_tcp)) = tcp_res else {
+            let Ok(Ok(mut raw_tcp)) = tcp_res else {
                 pool.record_dial_failure();
                 let _ = watch_tx.send(Some(Err("background scale-out tcp failed".into())));
                 return;
@@ -2582,6 +2598,7 @@ impl Handler {
                 noise_streams_enabled,
                 conn_lifetime_enabled,
                 shape_adv,
+                lowat_ctrl: ack_prime_ctrl(&mut raw_tcp),
                 ..KiteConnectOptions::v1_4()
             };
             let cfg = KiteClientConfig {
