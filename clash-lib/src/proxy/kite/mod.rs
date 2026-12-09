@@ -72,9 +72,6 @@ const CARRIER_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Reap excess zero-stream idle carriers after 60s while retaining 1 warm carrier per key (v1.1 K-4).
 const IDLE_CARRIER_REAP_AFTER: Duration = Duration::from_secs(60);
 
-/// Soft per-carrier concurrency threshold before scaling out to parallel carriers (v1.2 P1 #9: >= 2 active streams).
-const PARALLEL_CARRIER_SOFT_TARGET: usize = 2;
-
 /// Maximum parallel carriers automatically scaled out per pool key before saturating 128/carrier.
 const MAX_SOFT_PARALLEL_CARRIERS: usize = 4;
 
@@ -180,22 +177,34 @@ impl FakeIpReverseMap {
         }
         if let Some(ip) = resolved_ip {
             let ip = canonicalize_ip(ip);
-            self.seq = self.seq.wrapping_add(1);
-            let stamp = self.seq;
-            self.by_ip_port
-                .insert((ip, port), (logical_dst.clone(), stamp));
-            self.order.push_back(((ip, port), stamp));
-            while self.by_ip_port.len() > FAKE_IP_REVERSE_CAP {
-                if let Some((old_key, old_stamp)) = self.order.pop_front() {
-                    if self
-                        .by_ip_port
-                        .get(&old_key)
-                        .is_some_and(|(_, s)| *s == old_stamp)
-                    {
-                        self.by_ip_port.remove(&old_key);
+            let key = (ip, port);
+            // V1.7 P1-11: Fast-path in-place update when `(ip, port)` is already tracked so
+            // high-rate UDP streams NEVER grow `self.order` unboundedly!
+            if let Some((existing_dst, existing_stamp)) = self.by_ip_port.get_mut(&key) {
+                if existing_dst == logical_dst {
+                    return;
+                }
+                *existing_dst = logical_dst.clone();
+                let _ = existing_stamp;
+            } else {
+                self.seq = self.seq.wrapping_add(1);
+                let stamp = self.seq;
+                self.by_ip_port.insert(key, (logical_dst.clone(), stamp));
+                self.order.push_back((key, stamp));
+                while self.by_ip_port.len() > FAKE_IP_REVERSE_CAP
+                    || self.order.len() > FAKE_IP_REVERSE_CAP * 2
+                {
+                    if let Some((old_key, old_stamp)) = self.order.pop_front() {
+                        if self
+                            .by_ip_port
+                            .get(&old_key)
+                            .is_some_and(|(_, s)| *s == old_stamp)
+                        {
+                            self.by_ip_port.remove(&old_key);
+                        }
+                    } else {
+                        break;
                     }
-                } else {
-                    break;
                 }
             }
         }
@@ -709,13 +718,24 @@ impl KiteCarrierPool {
         });
     }
 
-    /// Atomically pick the least-loaded healthy carrier for `key` and reserve 1 stream slot (F1, P0-4).
-    /// When all existing carriers hold `>= PARALLEL_CARRIER_SOFT_TARGET` streams and carrier count
-    /// `< MAX_SOFT_PARALLEL_CARRIERS`, returns `None` so caller opens a parallel carrier!
+    /// Atomically pick the least-loaded healthy carrier for `key` and reserve 1 stream slot (F1, P0-4, V1.7 P1-10).
+    /// - Interactive requests (`!min_bulk`) ALWAYS reuse warm carriers immediately (1 RTT, eliminating
+    ///   30-concurrent cold-dial stalls!).
+    /// - Active bulk flows (`min_bulk && min_load >= 1`) scale out up to `MAX_SOFT_PARALLEL_CARRIERS` (4)
+    ///   so 8-concurrent bulk transfers spread evenly across 4 physical TCP connections!
     fn try_acquire_slot(
         &self,
         key: &CarrierPoolKey,
         max_per_carrier: usize,
+    ) -> Option<(PooledCarrierEntry, StreamSlotReservation)> {
+        self.try_acquire_slot_skipping(key, max_per_carrier, &[])
+    }
+
+    fn try_acquire_slot_skipping(
+        &self,
+        key: &CarrierPoolKey,
+        max_per_carrier: usize,
+        skip_gens: &[u64],
     ) -> Option<(PooledCarrierEntry, StreamSlotReservation)> {
         let mut guard = self.slots.lock().unwrap();
         Self::purge_dead_slots(&mut guard);
@@ -724,15 +744,10 @@ impl KiteCarrierPool {
             return None;
         }
 
-        // Select least-loaded carrier first for even throughput across parallel carriers.
-        // Smart bulk-aware scaling:
-        // - Small interactive requests (< 64 KiB) keep reusing 1–2 warm Chrome-like carriers (1 RTT!).
-        // - Once a carrier has an active bulk flow (>= 64 KiB transferred) OR >= 2 streams, overflow
-        //   concurrent streams onto fresh carriers (up to 4) so 8-concurrent bulk downloads/uploads
-        //   spread across 4 TCP connections instead of bottlenecking on 1 prewarmed carrier!
         let mut indices: Vec<(usize, usize, bool)> = list
             .iter()
             .enumerate()
+            .filter(|(_, e)| !skip_gens.contains(&e.generation))
             .map(|(i, e)| {
                 (
                     i,
@@ -741,11 +756,14 @@ impl KiteCarrierPool {
                 )
             })
             .collect();
+        if indices.is_empty() {
+            return None;
+        }
         indices.sort_by_key(|&(_, load, bulk)| (bulk, load));
 
         let (_, min_load, min_bulk) = indices[0];
-        let should_scale_out = list.len() < MAX_SOFT_PARALLEL_CARRIERS
-            && (min_load >= PARALLEL_CARRIER_SOFT_TARGET || (min_load >= 1 && min_bulk));
+        let should_scale_out =
+            list.len() < MAX_SOFT_PARALLEL_CARRIERS && min_load >= 1 && min_bulk;
         if should_scale_out {
             return None;
         }
@@ -1043,6 +1061,7 @@ impl KiteCarrierPool {
         let deadline = TokioInstant::now() + total_timeout;
         let is_udp = intent.is_udp;
         let mut dial_leader_opt = Some(dial_leader_fn);
+        let mut skip_gens: Vec<u64> = Vec::new();
 
         loop {
             // Fast path: warm carrier already exists in pool
@@ -1053,7 +1072,11 @@ impl KiteCarrierPool {
                     MAX_ACTIVE_UDP_STREAMS_PER_CARRIER,
                 )
             } else {
-                self.try_acquire_slot(key, DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER)
+                self.try_acquire_slot_skipping(
+                    key,
+                    DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
+                    &skip_gens,
+                )
             };
             if let Some((entry, res)) = warm {
                 let open_res = entry
@@ -1070,6 +1093,12 @@ impl KiteCarrierPool {
                     Ok(s) => return Ok(s),
                     Err(TransportError::CarrierClosed) => {
                         self.invalidate_if_gen(key, entry.generation);
+                        continue;
+                    }
+                    Err(TransportError::AdmissionRejected) => {
+                        // V1.6.1 P1-4: Carrier pending-open queue full -> skip it and expand to
+                        // an overflow carrier instead of failing the request with 502!
+                        skip_gens.push(entry.generation);
                         continue;
                     }
                     Err(e) => return Err(io::Error::other(format!("kite open_stream failed: {e}"))),
@@ -1092,16 +1121,20 @@ impl KiteCarrierPool {
                     )
                     .is_some()
                 } else {
-                    self.try_acquire_slot(key, DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER)
-                        .is_some()
+                    self.try_acquire_slot_skipping(
+                        key,
+                        DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
+                        &skip_gens,
+                    )
+                    .is_some()
                 };
                 if still_warm {
                     Role::RetryWarm
                 } else {
                     let in_flight_len = in_flight.get(key).map(|v| v.len()).unwrap_or(0);
                     let live_len = self.live_carrier_count(key);
-                    // v1.5 P2-1: Cold-start waiter fan-out — use full `MAX_SOFT_PARALLEL_CARRIERS` (4)
-                    // parallel TCP leaders so 30-concurrent cold bursts spread across 4 carriers immediately!
+                    // v1.5 P2-1 + V1.6.1 P1-4: Cold-start 4-way parallel fan-out, AND overflow
+                    // beyond existing busy/saturated carriers when `skip_gens` is non-empty!
                     let allow_parallel_cold_leader = !is_udp
                         && dial_leader_opt.is_some()
                         && (live_len + in_flight_len) < MAX_SOFT_PARALLEL_CARRIERS;
@@ -2472,6 +2505,10 @@ impl OutboundHandler for Handler {
                     }
                     Err(TransportError::CarrierClosed) => {
                         self.pool.invalidate_if_gen(key, entry.generation);
+                    }
+                    Err(TransportError::AdmissionRejected) => {
+                        // V1.6.1 P1-4: Carrier pending-open queue full -> fall through to LazyKiteStream
+                        // to dial an overflow carrier instead of returning 502!
                     }
                     Err(e) => {
                         // v1.3 #12: Non-fatal stream rejection MUST NOT evict a healthy carrier!

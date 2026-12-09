@@ -64,11 +64,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for NonVectoredRecorderIo<T> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = res {
-            if n > 0 {
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0 {
                 self.write_lens.lock().unwrap().push(n);
             }
-        }
         res
     }
 
@@ -201,7 +200,7 @@ async fn v1_5_p0_2_non_vectored_btls_like_stream_has_zero_256b_splits() {
     let splits_256 = lens.iter().filter(|&&l| l == 256).count();
     let full_writes = lens
         .iter()
-        .filter(|&&l| l >= STATE_B_H2_DATA_PAYLOAD && l <= 16_384)
+        .filter(|&&l| (STATE_B_H2_DATA_PAYLOAD..=16_384).contains(&l))
         .count();
     let bulk_writes = lens.iter().filter(|&&l| l >= 200).count();
     let full_ratio = full_writes as f64 / bulk_writes.max(1) as f64;

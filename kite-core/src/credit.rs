@@ -12,7 +12,8 @@
 //!   4. Emit `STREAM_CREDIT` only if `delta > 0`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use rand::Rng;
@@ -69,19 +70,22 @@ pub enum WatermarkTransition {
     Exited,
 }
 
-/// Process-wide (node-level) atomic credit budget & cached cgroup `memory.current` (P0-2, P1-14).
-///
-/// Shared across ALL physical connections in the server process so:
-/// - `ΣG` (`total_granted_unconsumed`) reflects node-wide granted bytes, matching process-level `memory.current`.
-/// - Hot paths NEVER block on synchronous sysfs reads; a single background sampler updates `memory_current`
-///   and `high_watermark`.
 /// Default global outbound send-buffer memory budget across all streams on a node (V1.6 P1-7: 64 MiB).
 pub const DEFAULT_GLOBAL_OUTBOUND_BUF_BUDGET: usize = 64 * 1024 * 1024;
 /// Maximum configurable global outbound send-buffer budget (128 MiB).
 pub const MAX_GLOBAL_OUTBOUND_BUF_BUDGET: usize = 128 * 1024 * 1024;
 /// Minimum dynamic per-stream send buffer floor under global outbound pressure (64 KiB).
 pub const MIN_DYNAMIC_STREAM_SEND_BUF: usize = 64 * 1024;
+/// Small soft reserve above `outbound_budget_bytes` strictly for empty (`buffered_bytes == 0`)
+/// brand-new interactive streams so `/204` probes never starve behind saturated slow readers (V1.6.1 P1-1).
+const EMPTY_STREAM_EMERGENCY_OVERHEAD: usize = 1024 * 1024;
 
+/// Process-wide (node-level) atomic credit budget & cached cgroup `memory.current` (P0-2, P1-14).
+///
+/// Shared across ALL physical connections in the server process so:
+/// - `ΣG` (`total_granted_unconsumed`) reflects node-wide granted bytes, matching process-level `memory.current`.
+/// - Hot paths NEVER block on synchronous sysfs reads; a single background sampler updates `memory_current`
+///   and `high_watermark`.
 #[derive(Debug)]
 pub struct GlobalCreditBudget {
     total_granted_unconsumed: AtomicU64,
@@ -93,6 +97,10 @@ pub struct GlobalCreditBudget {
     outbound_buffered_bytes: AtomicUsize,
     /// Node-wide soft ceiling for outbound send buffers (default 64 MiB, max 128 MiB).
     outbound_budget_bytes: AtomicUsize,
+    /// Fast atomic flag indicating >= 1 writer is awaiting global outbound budget release (V1.6.1 P1-1).
+    outbound_wakers_pending: AtomicBool,
+    /// Wakers registered by streams blocked on global outbound budget saturation.
+    outbound_wakers: Mutex<Vec<Waker>>,
 }
 
 impl Default for GlobalCreditBudget {
@@ -105,6 +113,8 @@ impl Default for GlobalCreditBudget {
             exit_bytes: AtomicU64::new(HIGH_WATERMARK_EXIT_BYTES),
             outbound_buffered_bytes: AtomicUsize::new(0),
             outbound_budget_bytes: AtomicUsize::new(DEFAULT_GLOBAL_OUTBOUND_BUF_BUDGET),
+            outbound_wakers_pending: AtomicBool::new(false),
+            outbound_wakers: Mutex::new(Vec::new()),
         }
     }
 }
@@ -126,6 +136,8 @@ impl GlobalCreditBudget {
             exit_bytes: AtomicU64::new(exit),
             outbound_buffered_bytes: AtomicUsize::new(0),
             outbound_budget_bytes: AtomicUsize::new(DEFAULT_GLOBAL_OUTBOUND_BUF_BUDGET),
+            outbound_wakers_pending: AtomicBool::new(false),
+            outbound_wakers: Mutex::new(Vec::new()),
         })
     }
 
@@ -133,6 +145,12 @@ impl GlobalCreditBudget {
     pub fn set_outbound_budget_bytes(&self, bytes: usize) {
         let clamped = bytes.clamp(1024 * 1024, MAX_GLOBAL_OUTBOUND_BUF_BUDGET);
         self.outbound_budget_bytes.store(clamped, Ordering::Release);
+        self.wake_outbound_waiters();
+    }
+
+    #[inline]
+    pub fn outbound_budget_bytes(&self) -> usize {
+        self.outbound_budget_bytes.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -140,28 +158,76 @@ impl GlobalCreditBudget {
         self.outbound_buffered_bytes.load(Ordering::Acquire)
     }
 
+    /// Register a waker to be notified as soon as global outbound send-buffer bytes are freed (V1.6.1 P1-1).
+    /// Performs a post-insert re-check so concurrent `sub_outbound_buffered` calls can NEVER lose a wakeup!
+    pub fn register_outbound_waker(&self, waker: &Waker) {
+        {
+            let mut guard = self.outbound_wakers.lock().unwrap();
+            if !guard.iter().any(|existing| existing.will_wake(waker)) && guard.len() < 4096 {
+                guard.push(waker.clone());
+            }
+            self.outbound_wakers_pending.store(true, Ordering::SeqCst);
+        }
+        // Re-check after publishing `outbound_wakers_pending` to close the lost-wakeup race window
+        if self.outbound_buffered_bytes.load(Ordering::SeqCst)
+            < self.outbound_budget_bytes.load(Ordering::Acquire)
+        {
+            self.wake_outbound_waiters();
+        }
+    }
+
+    /// Wake all streams currently blocked on global outbound send-buffer saturation.
+    pub fn wake_outbound_waiters(&self) {
+        if self
+            .outbound_wakers_pending
+            .swap(false, Ordering::AcqRel)
+        {
+            let to_wake = {
+                let mut guard = self.outbound_wakers.lock().unwrap();
+                std::mem::take(&mut *guard)
+            };
+            for w in to_wake {
+                w.wake();
+            }
+        }
+    }
+
+    /// True when an empty (`buffered_bytes == 0`) stream may still enqueue 1 single slab (`<= 16 KiB`)
+    /// so new interactive requests never starve behind saturated slow readers (V1.6.1 P1-1).
+    #[inline]
+    pub fn allow_empty_stream_slab(&self) -> bool {
+        let budget = self.outbound_budget_bytes.load(Ordering::Relaxed);
+        let used = self.outbound_buffered_bytes.load(Ordering::Relaxed);
+        used < budget.saturating_add(EMPTY_STREAM_EMERGENCY_OVERHEAD)
+    }
+
     #[inline]
     pub fn add_outbound_buffered(&self, n: usize) {
         if n > 0 {
-            self.outbound_buffered_bytes.fetch_add(n, Ordering::Relaxed);
+            self.outbound_buffered_bytes.fetch_add(n, Ordering::AcqRel);
         }
     }
 
     #[inline]
     pub fn sub_outbound_buffered(&self, n: usize) {
         if n > 0 {
-            let mut cur = self.outbound_buffered_bytes.load(Ordering::Relaxed);
-            loop {
+            let mut cur = self.outbound_buffered_bytes.load(Ordering::Acquire);
+            let final_val = loop {
                 let next = cur.saturating_sub(n);
                 match self.outbound_buffered_bytes.compare_exchange_weak(
                     cur,
                     next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
                 ) {
-                    Ok(_) => break,
+                    Ok(_) => break next,
                     Err(actual) => cur = actual,
                 }
+            };
+            if self.outbound_wakers_pending.load(Ordering::SeqCst)
+                && final_val < self.outbound_budget_bytes.load(Ordering::Acquire)
+            {
+                self.wake_outbound_waiters();
             }
         }
     }
@@ -576,11 +642,34 @@ impl RecvCreditLedger {
         force_expand: bool,
         fast_init_4m: bool,
     ) -> u32 {
+        self.desired_target_window_scaled(force_expand, if fast_init_4m { 16 } else { 64 }, fast_init_4m)
+    }
+
+    /// V1.7 P1-7 concurrency-aware fast-init receive credit target:
+    /// - Single/dual streams (`<= 2`) under ample headroom start at full `16 MiB` (0-RTT BDP ramp!).
+    /// - Medium concurrency (`<= 8`) starts at `8 MiB`; `<= 16` starts at `4 MiB`.
+    /// - High concurrency (`> 16`, e.g. M-1 96 slow streams) stays strictly lean at `512 KiB`.
+    #[inline]
+    pub fn desired_target_window_scaled(
+        &self,
+        force_expand: bool,
+        active_streams: usize,
+        has_headroom: bool,
+    ) -> u32 {
         let live = self.live_ceiling();
         if self.consumed_unreported == 0 {
             if force_expand {
-                if fast_init_4m && self.max_credit > MAX_STREAM_CREDIT {
-                    (4 * 1024 * 1024u32).max(live).min(self.max_credit)
+                if has_headroom && self.max_credit > MAX_STREAM_CREDIT {
+                    let init_target = if active_streams <= 2 {
+                        self.max_credit
+                    } else if active_streams <= 8 {
+                        8 * 1024 * 1024u32
+                    } else if active_streams <= 16 {
+                        4 * 1024 * 1024u32
+                    } else {
+                        live.max(INIT_STREAM_CREDIT).saturating_add(INIT_STREAM_CREDIT)
+                    };
+                    init_target.max(live).min(self.max_credit)
                 } else {
                     (live.max(INIT_STREAM_CREDIT).saturating_add(INIT_STREAM_CREDIT))
                         .min(self.max_credit)
@@ -593,13 +682,13 @@ impl RecvCreditLedger {
                 .saturating_mul(4)
                 .max(live.saturating_add(self.consumed_unreported.saturating_mul(8)))
                 .max(8 * 1024 * 1024);
-            ramp.max(INIT_STREAM_CREDIT).min(self.max_credit)
+            ramp.clamp(INIT_STREAM_CREDIT, self.max_credit)
         } else {
             let ramp = live
                 .saturating_mul(2)
                 .max(live.saturating_add(self.consumed_unreported.saturating_mul(4)))
                 .max(2 * 1024 * 1024);
-            ramp.max(INIT_STREAM_CREDIT).min(self.max_credit)
+            ramp.clamp(INIT_STREAM_CREDIT, self.max_credit)
         }
     }
 
@@ -770,7 +859,7 @@ pub fn select_mem_evict_victims_with_threshold(
         .collect();
     ranked.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
-    let batch_limit = (active_streams.len() / 4).max(1).min(8);
+    let batch_limit = (active_streams.len() / 4).clamp(1, 8);
 
     let mut victims = Vec::with_capacity(batch_limit);
     for (id, g, _) in ranked {

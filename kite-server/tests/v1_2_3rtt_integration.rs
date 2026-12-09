@@ -619,18 +619,28 @@ async fn test_v1_3_c4_bare_tls_preauth_budget_and_port_restricted_udp() {
         let _tls2 = connector.connect(sn.clone(), tcp2).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // 3rd bare TLS connection exceeds `preauth_max_conns = 2` -> server closes immediately!
+        // 3rd bare TLS connection exceeds `preauth_max_conns = 2` -> server drops immediately
+        // (V1.7 P1-11 enforces per-IP/global cap BEFORE TLS handshake so connect itself fails cleanly!).
         let tcp3 = TcpStream::connect(srv_addr).await.unwrap();
-        let mut tls3 = connector.connect(sn, tcp3).await.unwrap();
-        let mut buf = [0u8; 32];
-        let read_res = tokio::time::timeout(Duration::from_secs(2), tls3.read(&mut buf))
+        match tokio::time::timeout(Duration::from_secs(2), connector.connect(sn, tcp3))
             .await
-            .expect("over-budget 3rd bare TLS connection must close promptly");
-        assert!(
-            matches!(read_res, Ok(0) | Err(_)),
-            "over-budget bare TLS connection must be closed by server, got {:?}",
-            read_res
-        );
+            .expect("over-budget 3rd bare TLS connection must close promptly")
+        {
+            Err(_) => {
+                // Rejected pre-TLS (strongest V1.7 P1-11 guarantee!)
+            }
+            Ok(mut tls3) => {
+                let mut buf = [0u8; 32];
+                let read_res = tokio::time::timeout(Duration::from_secs(2), tls3.read(&mut buf))
+                    .await
+                    .expect("over-budget 3rd bare TLS connection must close promptly");
+                assert!(
+                    matches!(read_res, Ok(0) | Err(_)),
+                    "over-budget bare TLS connection must be closed by server, got {:?}",
+                    read_res
+                );
+            }
+        }
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
 

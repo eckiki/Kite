@@ -273,8 +273,10 @@ async fn test_v1_4_cookie_dynamic_path_noise_streams_and_legacy_compat() {
     });
 
     // 1. v1.4 client: Cookie `__k`, custom dynamic path `/events/v4/ingest`, noise stream every 2 opens, tier 3
-    let mut shape_adv = ShapeAdvConfig::default();
-    shape_adv.noise_stream_every = [2, 2];
+    let shape_adv = ShapeAdvConfig {
+        noise_stream_every: [2, 2],
+        ..Default::default()
+    };
     let cfg = KiteClientConfig {
         server_addr: srv_addr.to_string(),
         server_name: "sync.example.com".to_string(),

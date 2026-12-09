@@ -577,13 +577,11 @@ impl CredentialStore {
     pub fn udp_revoked_user_names(&self, next: &CredentialStore) -> HashSet<String> {
         let mut revoked = HashSet::new();
         for (uid, old_u) in &self.users {
-            if old_u.udp_enabled {
-                if let Some(new_u) = next.users.get(uid) {
-                    if !new_u.udp_enabled {
+            if old_u.udp_enabled
+                && let Some(new_u) = next.users.get(uid)
+                    && !new_u.udp_enabled {
                         revoked.insert(old_u.name.clone());
                     }
-                }
-            }
         }
         revoked
     }

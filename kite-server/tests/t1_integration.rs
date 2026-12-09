@@ -148,8 +148,10 @@ struct WireTapIo<T> {
     rx_log: Arc<Mutex<Vec<u8>>>,
 }
 
+type ByteLog = Arc<Mutex<Vec<u8>>>;
+
 impl<T> WireTapIo<T> {
-    fn new(inner: T) -> (Self, Arc<Mutex<Vec<u8>>>, Arc<Mutex<Vec<u8>>>) {
+    fn new(inner: T) -> (Self, ByteLog, ByteLog) {
         let tx = Arc::new(Mutex::new(Vec::new()));
         let rx = Arc::new(Mutex::new(Vec::new()));
         (
@@ -627,11 +629,10 @@ async fn t1_2_end_to_end_state_b_real_carrier_bulk_data() {
         if matches!(
             kite_type,
             FrameType::StreamData | FrameType::ChaffNoise
-        ) {
-            if data.len() == STATE_B_H2_DATA_PAYLOAD {
+        )
+            && data.len() == STATE_B_H2_DATA_PAYLOAD {
                 full_state_b_frames += 1;
             }
-        }
     }
     assert!(
         full_state_b_frames >= 12,
@@ -947,10 +948,10 @@ async fn t1_6_terminating_mitm_zero_post_and_transparent_passthrough_control() {
         let acceptor = TlsAcceptor::from(mitm_srv_tls);
         let upstream_tls = build_client_tls_config(mitm_cli_roots).unwrap();
         let connector = TlsConnector::from(upstream_tls);
-        if let Ok((tcp, _)) = mitm_listener.accept().await {
-            if let Ok(cli_tls) = acceptor.accept(tcp).await {
-                if let Ok(up_tcp) = TcpStream::connect(real_addr).await {
-                    if let Ok(up_tls) = connector
+        if let Ok((tcp, _)) = mitm_listener.accept().await
+            && let Ok(cli_tls) = acceptor.accept(tcp).await
+                && let Ok(up_tcp) = TcpStream::connect(real_addr).await
+                    && let Ok(up_tls) = connector
                         .connect(ServerName::try_from("sync.example.com").unwrap(), up_tcp)
                         .await
                     {
@@ -998,9 +999,6 @@ async fn t1_6_terminating_mitm_zero_post_and_transparent_passthrough_control() {
                             }
                         }
                     }
-                }
-            }
-        }
     });
 
     // Client connects through terminating MITM (even trusting the fake enterprise CA!)
@@ -1034,11 +1032,10 @@ async fn t1_6_terminating_mitm_zero_post_and_transparent_passthrough_control() {
     let pass_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pass_addr = pass_listener.local_addr().unwrap();
     tokio::spawn(async move {
-        if let Ok((mut down, _)) = pass_listener.accept().await {
-            if let Ok(mut up) = TcpStream::connect(real_addr).await {
+        if let Ok((mut down, _)) = pass_listener.accept().await
+            && let Ok(mut up) = TcpStream::connect(real_addr).await {
                 let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
             }
-        }
     });
 
     let pass_carrier = KiteClientCarrier::connect(KiteClientConfig {

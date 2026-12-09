@@ -1,4 +1,4 @@
-name: Kite v1.5 CI
+name: Kite v1.7 CI
 
 on:
   push:
@@ -13,6 +13,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Assert rustls uses ONLY ring (no aws-lc-rs) in kite-core and kite-server (P1-3)
         run: |
@@ -23,8 +25,10 @@ jobs:
             exit 1
           fi
 
-      - name: Verify locked Cargo.lock build gate (v1.5 P0-3)
-        run: cargo check --locked -p kite-core -p kite-server
+      - name: Verify locked Cargo.lock build & clippy gate (v1.7 P2)
+        run: |
+          cargo check --locked -p kite-core -p kite-server
+          cargo clippy --locked -p kite-core -p kite-server --all-targets -- -D warnings
 
       - name: Verify production kite-core does NOT export test-only deterministic sealing (D3)
         run: cargo check --locked -p kite-core --lib
@@ -62,6 +66,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Build kite-server (release, locked)
         run: cargo build --locked --release -p kite-server
       - uses: actions/upload-artifact@v4

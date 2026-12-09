@@ -41,9 +41,9 @@ use kite_core::scheduler::TierManifest;
 use kite_core::shape_adv::ShapeAdvConfig;
 use kite_core::ssrf::{SsrfError, connect_validated};
 use kite_core::transport::{
-    CarrierLowatControl, CiphertextBatchWriter, ConnectionAbortHandle, CountingIo,
-    IncomingKiteStream, IoWakeHandle, KiteServerCarrier, build_h2_server_builder_preauth,
-    configure_tcp_socket, export_tls_binding_server,
+    CarrierLowatControl, CiphertextBatchEnableHandle, CiphertextBatchWriter, ConnectionAbortHandle,
+    CountingIo, IncomingKiteStream, IoWakeHandle, KiteServerCarrier,
+    build_h2_server_builder_preauth, configure_tcp_socket, export_tls_binding_server,
 };
 use kite_core::{
     AUTH_TOKEN_B64_LEN, CONTROL_ZERO_PROGRESS_TIMEOUT_MS, EARLY_ENVELOPE_MAX, EARLY_LEN_MAX,
@@ -57,9 +57,9 @@ use kite_core::{
 
 use crate::config::CredentialStore;
 use crate::cover::{
-    CoverConfig, CoverProxyBudget, apply_cover_baseline_headers, bad_request_response,
-    handle_cover_request_with_config, log_http_request, serve_h2_cover_response,
-    serve_h2_cover_response_with_prefix, serve_http1_cover_connection, too_many_requests_response,
+    CoverConfig, CoverMode, CoverProxyBudget, apply_cover_baseline_headers, bad_request_response,
+    log_http_request, serve_h2_cover_response, serve_h2_cover_response_with_prefix,
+    serve_http1_cover_connection, too_many_requests_response,
 };
 use crate::ratelimit::{AntiDosLimiter, MAX_CONN_AUTH_FAILURES};
 use crate::stats::{ConnectionGuard, CountingTcpStream, StatsAndRegistry};
@@ -169,8 +169,7 @@ impl PreAuthBudget {
                 "early_max_pending_global {early_max_pending_global} exceeds hard max {EARLY_MAX_PENDING_GLOBAL_HARD_MAX}"
             ));
         }
-        if preauth_budget_bytes < EARLY_ENVELOPE_MAX
-            || preauth_budget_bytes > PREAUTH_BUDGET_BYTES_HARD_MAX
+        if !(EARLY_ENVELOPE_MAX..=PREAUTH_BUDGET_BYTES_HARD_MAX).contains(&preauth_budget_bytes)
         {
             return Err(format!(
                 "preauth_budget_bytes {preauth_budget_bytes} out of range {EARLY_ENVELOPE_MAX}..={PREAUTH_BUDGET_BYTES_HARD_MAX}"
@@ -552,11 +551,10 @@ struct ActiveCarrierSlotGuard {
 
 impl Drop for ActiveCarrierSlotGuard {
     fn drop(&mut self) {
-        if !self.conn_cancel.is_cancelled() {
-            if let Some(c) = self.slot.lock().unwrap().take() {
+        if !self.conn_cancel.is_cancelled()
+            && let Some(c) = self.slot.lock().unwrap().take() {
                 c.abort();
             }
-        }
         self.notify.notify_one();
     }
 }
@@ -590,12 +588,26 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
 
     loop {
         let (tcp, peer_addr) = listener.accept().await?;
+        // V1.7 P1-11: Acquire per-source-IP & global pre-auth slot BEFORE TLS handshake and
+        // global connection permit so unauthenticated TLS floods from one IP cannot starve others!
+        let Some(preauth_slot) = opts
+            .preauth_budget
+            .try_acquire_preauth_conn_for_ip(peer_addr.ip())
+        else {
+            tracing::warn!(
+                peer = %peer_addr,
+                "preauth connection cap (global or per-IP) reached before TLS; dropping TCP"
+            );
+            drop(tcp);
+            continue;
+        };
         let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
             tracing::warn!(
                 peer = %peer_addr,
                 max_connections = opts.max_connections,
                 "max_connections reached; dropping incoming TCP"
             );
+            drop(preauth_slot);
             drop(tcp);
             continue;
         };
@@ -608,22 +620,8 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
             let (batched_tcp, batch_enable) = CiphertextBatchWriter::new(tcp);
             match timeout(opts.tls_handshake_timeout, acceptor.accept(batched_tcp)).await {
                 Ok(Ok(tls_stream)) => {
-                    // Enable 128 KiB ciphertext write batching ONLY post-handshake (V1.6 P1-8:
-                    // cuts 16 KiB download write() syscalls by ~4-8x with 0 handshake flush risk!)
-                    batch_enable.enable();
-                    // C4 (v1.3 #5) + v1.5 P2-3: Bare TLS connections count against BOTH global
-                    // `preauth_max_conns` AND per-source-IP (`IPv4 /32`, `IPv6 /64`) cap IMMEDIATELY!
-                    let Some(preauth_slot) = opts
-                        .preauth_budget
-                        .try_acquire_preauth_conn_for_ip(peer_addr.ip())
-                    else {
-                        tracing::warn!(
-                            peer = %peer_addr,
-                            "preauth connection cap (global or per-IP) reached on bare TLS; closing"
-                        );
-                        lowat_ctrl.close();
-                        return;
-                    };
+                    // V1.6.1 P0-1: Keep CiphertextBatchWriter disabled (0 bytes allocated) for
+                    // unauthenticated & Cover connections; enable ONLY once promoted to ChannelActive!
                     // Kite v1.4 D6 Hard Security Redline:
                     // ONLY `TLSv1_3` + `ALPN == h2` may export the TLS 1.3 Exporter binding and
                     // enter Kite authentication. `TLS 1.2 + h2` and ALL `http/1.1` / no-ALPN
@@ -659,6 +657,7 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
                     let tls_binding = match export_tls_binding_server(tls_stream.get_ref().1) {
                         Ok(b) => b,
                         Err(_) => {
+                            drop(preauth_slot);
                             lowat_ctrl.close();
                             return;
                         }
@@ -674,14 +673,17 @@ pub async fn run_server(listener: TcpListener, opts: KiteServerOptions) -> std::
                         Some(preauth_slot),
                         lowat_ctrl,
                         Some(io_wake),
+                        Some(batch_enable),
                     )
                     .await;
                 }
                 Ok(Err(e)) => {
+                    drop(preauth_slot);
                     lowat_ctrl.close();
                     tracing::debug!(peer = %peer_addr, error = %e, "tls handshake failed");
                 }
                 Err(_) => {
+                    drop(preauth_slot);
                     lowat_ctrl.close();
                     tracing::debug!(peer = %peer_addr, "tls handshake timed out");
                 }
@@ -712,17 +714,12 @@ async fn serve_h2_cover_only<IO>(
         _ => return,
     };
 
-    loop {
-        match timeout(idle_timeout, h2_conn.accept()).await {
-            Ok(Some(Ok((req, respond)))) => {
-                let cfg = cover_cfg.clone();
-                let budget = Arc::clone(&cover_budget);
-                tokio::spawn(async move {
-                    serve_h2_cover_response(req, respond, &cfg, &budget).await;
-                });
-            }
-            _ => break,
-        }
+    while let Ok(Some(Ok((req, respond)))) = timeout(idle_timeout, h2_conn.accept()).await {
+        let cfg = cover_cfg.clone();
+        let budget = Arc::clone(&cover_budget);
+        tokio::spawn(async move {
+            serve_h2_cover_response(req, respond, &cfg, &budget).await;
+        });
     }
     tracing::debug!(peer = %peer_addr, "closed TLS 1.2 + h2 cover-only connection");
 }
@@ -732,11 +729,10 @@ async fn serve_h2_cover_only<IO>(
 /// 2. Fall back to legacy `Authorization: Bearer <token>` for rolling upgrade compatibility.
 fn extract_presented_post_credential(headers: &HeaderMap) -> Option<String> {
     for val in headers.get_all("cookie") {
-        if let Ok(s) = val.to_str() {
-            if let Some(tok_123) = extract_auth_cookie_token(s) {
+        if let Ok(s) = val.to_str()
+            && let Some(tok_123) = extract_auth_cookie_token(s) {
                 return Some(tok_123.to_string());
             }
-        }
     }
     headers
         .get("authorization")
@@ -775,6 +771,7 @@ pub async fn handle_h2_connection<IO>(
         Some(preauth_slot),
         CarrierLowatControl::default(),
         None,
+        None,
     )
     .await;
 }
@@ -789,6 +786,7 @@ async fn handle_h2_connection_with_controls<IO>(
     preauth_slot: Option<PreAuthConnGuard>,
     lowat_ctrl: CarrierLowatControl,
     io_wake: Option<IoWakeHandle>,
+    batch_enable: Option<CiphertextBatchEnableHandle>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -902,6 +900,7 @@ async fn handle_h2_connection_with_controls<IO>(
                 let expand_win = Arc::clone(&expand_h2_window_pending);
                 let req_lowat = lowat_ctrl.clone();
                 let req_io_wake = io_wake.clone();
+                let req_batch_enable = batch_enable.clone();
                 tokio::spawn(async move {
                     let _in_flight_guard = in_flight_guard;
                     handle_http_request(
@@ -919,6 +918,7 @@ async fn handle_h2_connection_with_controls<IO>(
                         expand_win,
                         req_lowat,
                         req_io_wake,
+                        req_batch_enable,
                         opts,
                     )
                     .await;
@@ -1035,6 +1035,7 @@ async fn handle_http_request(
     expand_h2_window_pending: Arc<AtomicBool>,
     lowat_ctrl: CarrierLowatControl,
     io_wake: Option<IoWakeHandle>,
+    batch_enable: Option<CiphertextBatchEnableHandle>,
     opts: KiteServerOptions,
 ) {
     let method = req.method().clone();
@@ -1044,6 +1045,7 @@ async fn handle_http_request(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| req.uri().path().to_string());
     let headers = req.headers().clone();
+    let is_reverse_proxy = matches!(opts.cover.mode, CoverMode::ReverseProxy(_));
 
     // Stage 1 (cheap per-IP rate limit, identical on T7-OFF and Kite-ON)
     if !opts.limiter.allow_cheap(peer_addr.ip()) {
@@ -1052,14 +1054,17 @@ async fn handle_http_request(
         return;
     }
 
-    // Per-connection failure cap (3 failures -> 429; shared identically on T7-OFF and Kite-ON; P1-1!)
-    {
-        let ctx = conn_ctx.lock().unwrap();
-        if ctx.auth_failures >= MAX_CONN_AUTH_FAILURES {
-            let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
-            send_simple_response(respond, r, b);
+    // Per-connection failure cap (3 failures -> 429 on BuiltinHtml/StaticDir for T7 equivalence;
+    // in ReverseProxy mode skip KEM cleanly and forward straight to Cover to eliminate any 4th-request oracle! V1.6.1 P1-3)
+    let auth_failures_now = conn_ctx.lock().unwrap().auth_failures;
+    if auth_failures_now >= MAX_CONN_AUTH_FAILURES {
+        if is_reverse_proxy {
+            serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
             return;
         }
+        let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+        send_simple_response(respond, r, b);
+        return;
     }
 
     // Syntax / duplicate Authorization / duplicate or conflicting Host check (identical on T7-OFF and Kite-ON)
@@ -1080,8 +1085,7 @@ async fn handle_http_request(
             .and_then(|s| s.strip_prefix("Bearer "));
 
         let Some(tok) = token_123 else {
-            let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
-            send_simple_response(respond, r, b);
+            serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
             return;
         };
 
@@ -1093,8 +1097,7 @@ async fn handle_http_request(
         };
         let Some(raw_92) = decoded_raw else {
             // Failed Stage 3 -> Cover unmodified, does NOT consume Stage 4 KEM quota!
-            let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
-            send_simple_response(respond, r, b);
+            serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
             return;
         };
 
@@ -1109,12 +1112,12 @@ async fn handle_http_request(
         // P1-1 / P1-e / F5: On T7-OFF, execute identical Step 1 KEM+Expand+AEAD + atomic failure check!
         if !opts.kite_enabled {
             run_t7_off_matched_dummy_kem("GET", &raw_92, &authority_norm, &path_raw, &tls_binding);
-            let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                too_many_requests_response(&method, &path_raw, &headers)
+            if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
+                let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                send_simple_response(respond, r, b);
             } else {
-                handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-            };
-            send_simple_response(respond, r, b);
+                serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+            }
             return;
         }
 
@@ -1139,23 +1142,23 @@ async fn handle_http_request(
         let opened = match opened {
             Ok(o) => o,
             Err(_) => {
-                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                    too_many_requests_response(&method, &path_raw, &headers)
+                if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
+                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                    send_simple_response(respond, r, b);
                 } else {
-                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                };
-                send_simple_response(respond, r, b);
+                    serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+                }
                 return;
             }
         };
 
         let Some(user_rec) = creds.users.get(&opened.user_id) else {
-            let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                too_many_requests_response(&method, &path_raw, &headers)
+            if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
+                let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                send_simple_response(respond, r, b);
             } else {
-                handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-            };
-            send_simple_response(respond, r, b);
+                serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+            }
             return;
         };
         let user_name = user_rec.name.clone();
@@ -1171,8 +1174,7 @@ async fn handle_http_request(
         let body_json = match encode_auth_response_json(session_token.as_str(), &mac_b64) {
             Ok(s) => s,
             Err(_) => {
-                let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
-                send_simple_response(respond, r, b);
+                serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
                 return;
             }
         };
@@ -1201,12 +1203,12 @@ async fn handle_http_request(
             }
         };
         if let Some(over) = transition_err {
-            let (r, b) = if over {
-                too_many_requests_response(&method, &path_raw, &headers)
+            if over && !is_reverse_proxy {
+                let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                send_simple_response(respond, r, b);
             } else {
-                handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-            };
-            send_simple_response(respond, r, b);
+                serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+            }
             return;
         }
 
@@ -1279,7 +1281,7 @@ async fn handle_http_request(
                     &tls_binding,
                 );
                 drop(kem_permit);
-                if record_auth_failure_atomic(&conn_ctx) {
+                if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
                     let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
                     send_simple_response(respond, r, b);
                 } else {
@@ -1306,11 +1308,11 @@ async fn handle_http_request(
                 Ok(o) => o,
                 Err(_) => {
                     drop(kem_permit);
-                    if record_auth_failure_atomic(&conn_ctx) {
+                    if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
                         let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
                         send_simple_response(respond, r, b);
                     } else {
-                        // V1.6 P1-6: Stream full POST body identically to non-__k Cover reverse_proxy!
+                        // V1.6 P1-6 + V1.6.1 P1-3: Stream full POST body identically to non-__k Cover reverse_proxy!
                         serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
                     }
                     return;
@@ -1319,7 +1321,7 @@ async fn handle_http_request(
 
             let Some(user_rec) = creds.users.get(&opened.user_id) else {
                 drop(kem_permit);
-                if record_auth_failure_atomic(&conn_ctx) {
+                if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
                     let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
                     send_simple_response(respond, r, b);
                 } else {
@@ -1367,7 +1369,7 @@ async fn handle_http_request(
                 Err(over) => {
                     drop(budget_ticket);
                     drop(kem_permit);
-                    if over {
+                    if over && !is_reverse_proxy {
                         let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
                         send_simple_response(respond, r, b);
                     } else {
@@ -1396,11 +1398,10 @@ async fn handle_http_request(
             let mut expected_total: Option<usize> = None;
 
             loop {
-                if let Some(need) = expected_total {
-                    if early_buf.len() >= need {
+                if let Some(need) = expected_total
+                    && early_buf.len() >= need {
                         break;
                     }
-                }
                 match timeout_at(read_deadline, recv_stream.data()).await {
                     Ok(Some(Ok(chunk))) => {
                         let n = chunk.len();
@@ -1412,7 +1413,7 @@ async fn handle_http_request(
                             let early_len = u16::from_be_bytes([early_buf[0], early_buf[1]]) as usize;
                             if !(EARLY_LEN_MIN..=EARLY_LEN_MAX).contains(&early_len) {
                                 drop(early_guard);
-                                if record_auth_failure_atomic(&conn_ctx) {
+                                if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
                                     let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
                                     send_simple_response(respond, r, b);
                                 } else {
@@ -1433,16 +1434,15 @@ async fn handle_http_request(
                             }
                             expected_total = Some(2 + early_len);
                         }
-                        if let Some(need) = expected_total {
-                            if early_buf.len() >= need {
+                        if let Some(need) = expected_total
+                            && early_buf.len() >= need {
                                 break;
                             }
-                        }
                     }
                     Ok(Some(Err(_))) | Ok(None) | Err(_) => {
                         // Premature EOF, RST, H2 error, or absolute timeout -> Closed, count failure, Cover
                         drop(early_guard);
-                        if record_auth_failure_atomic(&conn_ctx) {
+                        if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
                             let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
                             send_simple_response(respond, r, b);
                         } else {
@@ -1502,7 +1502,7 @@ async fn handle_http_request(
             }
             if saw_end_stream {
                 drop(early_guard);
-                if record_auth_failure_atomic(&conn_ctx) {
+                if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
                     let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
                     send_simple_response(respond, r, b);
                 } else {
@@ -1530,7 +1530,7 @@ async fn handle_http_request(
                 Ok(pt) => pt,
                 Err(_) => {
                     drop(early_guard);
-                    if record_auth_failure_atomic(&conn_ctx) {
+                    if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
                         let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
                         send_simple_response(respond, r, b);
                     } else {
@@ -1559,7 +1559,7 @@ async fn handle_http_request(
                 Err(_) => {
                     drop(early_pt);
                     drop(early_guard);
-                    if record_auth_failure_atomic(&conn_ctx) {
+                    if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
                         let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
                         send_simple_response(respond, r, b);
                     } else {
@@ -1593,8 +1593,22 @@ async fn handle_http_request(
                 &early_envelope,
             );
             let Ok(etag) = encode_one_step_etag(session_token.as_str(), &mac_b64) else {
-                let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
-                send_simple_response(respond, r, b);
+                let mut full_prefix =
+                    BytesMut::with_capacity(early_envelope.len() + prelude_tail.len());
+                full_prefix.extend_from_slice(&early_envelope);
+                full_prefix.extend_from_slice(&prelude_tail);
+                serve_h2_cover_response_with_prefix(
+                    method,
+                    path_raw,
+                    authority_host,
+                    headers,
+                    full_prefix.freeze(),
+                    recv_stream,
+                    respond,
+                    &opts.cover,
+                    &opts.cover_budget,
+                )
+                .await;
                 return;
             };
             let authed_uid = opened.user_id;
@@ -1625,12 +1639,27 @@ async fn handle_http_request(
                 }
             };
             if let Some(over) = commit_err {
-                let (r, b) = if over {
-                    too_many_requests_response(&method, &path_raw, &headers)
+                if over && !is_reverse_proxy {
+                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                    send_simple_response(respond, r, b);
                 } else {
-                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                };
-                send_simple_response(respond, r, b);
+                    let mut full_prefix =
+                        BytesMut::with_capacity(early_envelope.len() + prelude_tail.len());
+                    full_prefix.extend_from_slice(&early_envelope);
+                    full_prefix.extend_from_slice(&prelude_tail);
+                    serve_h2_cover_response_with_prefix(
+                        method,
+                        path_raw,
+                        authority_host,
+                        headers,
+                        full_prefix.freeze(),
+                        recv_stream,
+                        respond,
+                        &opts.cover,
+                        &opts.cover_budget,
+                    )
+                    .await;
+                }
                 return;
             }
             // Connection promoted to ChannelActive: release pre-auth connection slot (C4)
@@ -1650,26 +1679,22 @@ async fn handle_http_request(
             )
         } else {
             // Standard v1.0 (0x01) 2-step flow (43-char SessionToken from GET /v1/sync/session)
-            // v1.3 #5 (unified POST/GET Stage 3 failure counting):
-            // Missing Authorization or non-43-char / non-canonical-Base64URL tokens fail Stage 3
-            // and return Cover 401 WITHOUT incrementing `conn_ctx.auth_failures` (matching GET!).
             let valid_stage3_session_tok = presented.filter(|tok| {
                 tok.len() == SESSION_TOKEN_B64_LEN
                     && decode_strict_b64url(tok).is_ok_and(|v| v.len() == 32)
             });
             let Some(tok) = valid_stage3_session_tok else {
-                let (r, b) = handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await;
-                send_simple_response(respond, r, b);
+                serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
                 return;
             };
 
             if !opts.kite_enabled {
-                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                    too_many_requests_response(&method, &path_raw, &headers)
+                if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
+                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                    send_simple_response(respond, r, b);
                 } else {
-                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                };
-                send_simple_response(respond, r, b);
+                    serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+                }
                 return;
             }
 
@@ -1705,12 +1730,12 @@ async fn handle_http_request(
             };
 
             let Some((ver, uid, uname, shash)) = authed_identity else {
-                let (r, b) = if record_auth_failure_atomic(&conn_ctx) {
-                    too_many_requests_response(&method, &path_raw, &headers)
+                if record_auth_failure_atomic(&conn_ctx) && !is_reverse_proxy {
+                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                    send_simple_response(respond, r, b);
                 } else {
-                    handle_cover_request_with_config(&opts.cover, &method, &path_raw, &headers).await
-                };
-                send_simple_response(respond, r, b);
+                    serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+                }
                 return;
             };
             if let Some(mut g) = preauth_conn_slot.lock().unwrap().take() {
@@ -1758,6 +1783,11 @@ async fn handle_http_request(
             }
         };
 
+        // V1.6.1 P0-1: Enable 128 KiB ciphertext write batching ONLY now that connection is
+        // authenticated `ChannelActive` (unauthenticated Cover connections stay 0-buffer pass-through!).
+        if let Some(ref b) = batch_enable {
+            b.enable();
+        }
         // C4 (v1.3 #5): Connection is now authenticated ChannelActive -> expand H2 server receive windows
         // dynamically from 64 KiB pre-auth cap up to 16 MiB stream / 32 MiB connection!
         expand_h2_window_pending.store(true, Ordering::Release);
@@ -1897,7 +1927,7 @@ async fn handle_http_request(
 /// - P1-6 + K2: `BUNDLE_OPEN` `InitialPayload` is seeded into `inc.stream.read_buf` so
 ///   `copy_bidirectional` delivers it through `CountingTcpStream` AND accounts `P -= n` uniformly!
 async fn proxy_incoming_stream(
-    mut inc: IncomingKiteStream,
+    inc: IncomingKiteStream,
     carrier: Arc<KiteServerCarrier>,
     conn_guard: Arc<ConnectionGuard>,
     connect_timeout: Duration,
@@ -1933,7 +1963,7 @@ async fn proxy_incoming_stream(
         }
     };
 
-    let mut outbound = CountingTcpStream::new(
+    let outbound = CountingTcpStream::new(
         outbound_tcp,
         Arc::clone(&conn_guard.user_counters),
         Arc::clone(&conn_guard.upload),
@@ -1943,8 +1973,9 @@ async fn proxy_incoming_stream(
     tokio::select! {
         biased;
         _ = conn_cancel.cancelled() => {}
-        // v1.5 P1-3: 261,808 B (= 16 × 16,363 B MAX_STREAM_DATA_CHUNK, ~256 KiB) boosts download
-        // pipelining and cuts read/write syscalls per GB without remainder fragmentation!
-        _ = tokio::io::copy_bidirectional_with_sizes(&mut inc.stream, &mut outbound, 261_808, 261_808) => {}
+        // V1.6.1 P0-2 + V1.7 P1-6: True zero-copy, zero-pinned-buffer bidirectional bridge!
+        // Reads from `outbound` directly into pre-framed 12+N slabs ONLY after verifying global
+        // outbound budget headroom (0 pinned 512 KiB copy buffers on 96 slow streams; 0 memcpy!).
+        _ = inc.stream.bridge_bidirectional_zero_copy(outbound) => {}
     }
 }

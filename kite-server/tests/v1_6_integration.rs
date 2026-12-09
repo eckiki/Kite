@@ -393,11 +393,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for TlsAppRecordTap<T> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = res {
-            if n > 0 {
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0 {
                 self.ingest_written(&buf[..n]);
             }
-        }
         res
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -579,10 +578,12 @@ async fn v1_6_p1_7_outbound_budget_and_p1_3_soft_retire_exits_on_peer_fin() {
     let resp = resp_fut.await.unwrap();
     let (_srv_carrier, mut incoming_rx) = srv_task.await.unwrap();
 
-    let mut short_life = ShapeAdvConfig::default();
-    short_life.conn_life_lo_s = 1;
-    short_life.conn_life_max_s = 1;
-    short_life.conn_life_mu_s = 0.0;
+    let short_life = ShapeAdvConfig {
+        conn_life_lo_s: 1,
+        conn_life_max_s: 1,
+        conn_life_mu_s: 0.0,
+        ..Default::default()
+    };
     let cli_carrier = KiteClientCarrier::from_h2_channel_streams_v1_5(
         h2_cli,
         cli_send,
@@ -649,11 +650,15 @@ private_key_hex = "1111111111111111111111111111111111111111111111111111111111111
     let store = CredentialStore::from_config(&cfg).unwrap();
     assert!(store.users.is_empty());
 
-    let mut bad_shape = ShapeAdvConfig::default();
-    bad_shape.interactive_len_mu = f64::NAN;
+    let bad_shape = ShapeAdvConfig {
+        interactive_len_mu: f64::NAN,
+        ..Default::default()
+    };
     assert!(bad_shape.validate().is_err());
 
-    let mut bad_pad = ShapeAdvConfig::default();
-    bad_pad.tail_pad_max = 300;
+    let bad_pad = ShapeAdvConfig {
+        tail_pad_max: 300,
+        ..Default::default()
+    };
     assert!(bad_pad.validate().is_err());
 }

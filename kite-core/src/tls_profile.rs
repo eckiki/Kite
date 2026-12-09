@@ -292,12 +292,12 @@ pub fn parse_client_hello_ja4(buf: &[u8]) -> Option<ParsedClientHelloJa4> {
     }
     let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
-    if pos + cs_len > body.len() || cs_len % 2 != 0 {
+    if pos + cs_len > body.len() || !cs_len.is_multiple_of(2) {
         return None;
     }
     let mut non_grease_ciphers = Vec::new();
     let mut grease_ciphers = 0usize;
-    for chunk in body[pos..pos + cs_len].chunks_exact(2) {
+    for chunk in body[pos..pos + cs_len].as_chunks::<2>().0 {
         let cs = u16::from_be_bytes([chunk[0], chunk[1]]);
         if is_grease_u16(cs) {
             grease_ciphers += 1;
@@ -349,8 +349,8 @@ pub fn parse_client_hello_ja4(buf: &[u8]) -> Option<ParsedClientHelloJa4> {
                 // signature_algorithms
                 if edata.len() >= 2 {
                     let slen = u16::from_be_bytes([edata[0], edata[1]]) as usize;
-                    if 2 + slen <= edata.len() && slen % 2 == 0 {
-                        for c in edata[2..2 + slen].chunks_exact(2) {
+                    if 2 + slen <= edata.len() && slen.is_multiple_of(2) {
+                        for c in edata[2..2 + slen].as_chunks::<2>().0 {
                             signature_algorithms.push(u16::from_be_bytes([c[0], c[1]]));
                         }
                     }
@@ -360,19 +360,18 @@ pub fn parse_client_hello_ja4(buf: &[u8]) -> Option<ParsedClientHelloJa4> {
                 // ALPN
                 if edata.len() >= 3 {
                     let alen = edata[2] as usize;
-                    if 3 + alen <= edata.len() {
-                        if let Ok(s) = std::str::from_utf8(&edata[3..3 + alen]) {
+                    if 3 + alen <= edata.len()
+                        && let Ok(s) = std::str::from_utf8(&edata[3..3 + alen]) {
                             alpn_first = Some(s.to_string());
                         }
-                    }
                 }
             }
             0x002b => {
                 // supported_versions
                 if !edata.is_empty() {
                     let vlen = edata[0] as usize;
-                    if 1 + vlen <= edata.len() && vlen % 2 == 0 {
-                        for c in edata[1..1 + vlen].chunks_exact(2) {
+                    if vlen < edata.len() && vlen.is_multiple_of(2) {
+                        for c in edata[1..1 + vlen].as_chunks::<2>().0 {
                             let v = u16::from_be_bytes([c[0], c[1]]);
                             if !is_grease_u16(v) && v > highest_version {
                                 highest_version = v;

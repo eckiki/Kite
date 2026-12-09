@@ -412,15 +412,14 @@ impl TrafficScheduler {
         has_pending_admission: bool,
         high_watermark: bool,
     ) -> ShapingState {
-        if let ShapingState::StateA { rtcd_deadline, .. } = self.state {
-            if rtcd_completed || now >= rtcd_deadline {
+        if let ShapingState::StateA { rtcd_deadline, .. } = self.state
+            && (rtcd_completed || now >= rtcd_deadline) {
                 if has_pending_admission && !high_watermark && self.shaping_enabled {
                     self.enter_state_a(now);
                 } else {
                     self.state = ShapingState::StateC;
                 }
             }
-        }
         self.state
     }
 

@@ -1061,11 +1061,10 @@ async fn test_p0_2_global_mem_evict_across_multiple_connections() {
     let mut saw_mem_evict = false;
     for s in &mut streams {
         let mut b = [0u8; 16];
-        if let Ok(Err(e)) = tokio::time::timeout(Duration::from_millis(500), s.read(&mut b)).await {
-            if e.to_string().contains("MemEvict") {
+        if let Ok(Err(e)) = tokio::time::timeout(Duration::from_millis(500), s.read(&mut b)).await
+            && e.to_string().contains("MemEvict") {
                 saw_mem_evict = true;
             }
-        }
     }
     assert!(saw_mem_evict, "evicted stream MUST receive STREAM_RST(MemEvict)");
     drop(carriers);

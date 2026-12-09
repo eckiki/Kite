@@ -112,13 +112,12 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingTcpStream<T> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = res {
-            if n > 0 {
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0 {
                 let n64 = n as u64;
                 self.user_counters.add_upload(n64);
                 self.conn_upload.fetch_add(n64, Ordering::Relaxed);
             }
-        }
         res
     }
 
@@ -128,6 +127,26 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingTcpStream<T> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = res
+            && n > 0
+        {
+            let n64 = n as u64;
+            self.user_counters.add_upload(n64);
+            self.conn_upload.fetch_add(n64, Ordering::Relaxed);
+        }
+        res
     }
 }
 

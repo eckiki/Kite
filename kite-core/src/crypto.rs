@@ -1507,6 +1507,7 @@ pub fn sign_profile_push(
 }
 
 /// Verify `PROFILE_PUSH` trying primary public key first, then optional backup public key.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_profile_push_sig(
     primary_pub: &[u8; 32],
     backup_pub: Option<&[u8; 32]>,
@@ -1526,17 +1527,14 @@ pub fn verify_profile_push_sig(
     );
     let sig = Signature::from_bytes(sig_bytes);
 
-    if let Ok(vk) = VerifyingKey::from_bytes(primary_pub) {
-        if vk.verify_strict(&sig_input, &sig).is_ok() {
+    if let Ok(vk) = VerifyingKey::from_bytes(primary_pub)
+        && vk.verify_strict(&sig_input, &sig).is_ok() {
             return Ok(());
         }
-    }
-    if let Some(b_pub) = backup_pub {
-        if let Ok(vk) = VerifyingKey::from_bytes(b_pub) {
-            if vk.verify_strict(&sig_input, &sig).is_ok() {
+    if let Some(b_pub) = backup_pub
+        && let Ok(vk) = VerifyingKey::from_bytes(b_pub)
+            && vk.verify_strict(&sig_input, &sig).is_ok() {
                 return Ok(());
             }
-        }
-    }
     Err(CryptoError::InvalidSignature)
 }

@@ -357,9 +357,7 @@ async fn test_v1_1_k1_half_closed_drop_reclaims_slot_and_resets_peer() {
             match srv_inc.stream.read(&mut buf).await {
                 Ok(0) => {
                     // Server may first see client's FIN before RST arrives; keep writing until RST!
-                    if let Err(e) = srv_inc.stream.write_all(&[0x55u8; 1024]).await {
-                        return Err(e);
-                    }
+                    srv_inc.stream.write_all(&[0x55u8; 1024]).await?;
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 Ok(_) => {}
@@ -591,7 +589,7 @@ async fn test_v1_1_p0_1_chrome_and_safari_h2_wire_settings_order_and_window_upda
         srv_io.read_exact(&mut payload).await.unwrap();
 
         let mut got_settings = Vec::new();
-        for chunk in payload.chunks_exact(6) {
+        for chunk in payload.as_chunks::<6>().0 {
             let id = u16::from_be_bytes([chunk[0], chunk[1]]);
             let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
             got_settings.push((id, val));

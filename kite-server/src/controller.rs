@@ -449,7 +449,7 @@ fn handle_reload_configs(state: &ControllerState, body: &[u8]) -> Result<(), Str
         budget.set_max_conns_per_ip(new_cfg.preauth_max_conns_per_ip)?;
     }
     if let Some(shape_swap) = &state.shape_adv {
-        shape_swap.store(Arc::new(new_cfg.shape.clone()));
+        shape_swap.store(Arc::new(new_cfg.shape));
     }
     state.credentials.store(Arc::new(new_creds));
     state.profile_push_payload.store(Arc::new(new_profile));

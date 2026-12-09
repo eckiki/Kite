@@ -628,14 +628,9 @@ fn v1_2_udp_partial_record_head_drop_zero_desync() {
         // Drain a bit more; decoder MUST NEVER error!
         while let Some(chunk) = q.take_bytes(257, now) {
             dec.push_bytes(&chunk);
-            loop {
-                match dec.try_decode_next().expect("NEVER desync / ProtoErr!") {
-                    Some((out, _)) => {
-                        assert!(out.payload.len() == 600 || out.payload.len() == 700);
-                        decoded_count += 1;
-                    }
-                    None => break,
-                }
+            while let Some((out, _)) = dec.try_decode_next().expect("NEVER desync / ProtoErr!") {
+                assert!(out.payload.len() == 600 || out.payload.len() == 700);
+                decoded_count += 1;
             }
         }
     }

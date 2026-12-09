@@ -196,10 +196,13 @@ struct CachedDnsEntry {
     expires_at: Instant,
 }
 
+type InflightDnsRx = watch::Receiver<Option<Result<Vec<IpAddr>, DnsFailure>>>;
+type InflightDnsTx = watch::Sender<Option<Result<Vec<IpAddr>, DnsFailure>>>;
+
 #[derive(Default)]
 struct DnsCacheState {
     entries: HashMap<String, CachedDnsEntry>,
-    inflight: HashMap<String, watch::Receiver<Option<Result<Vec<IpAddr>, DnsFailure>>>>,
+    inflight: HashMap<String, InflightDnsRx>,
 }
 
 /// Per-stream bounded deduplicated LRU cache (`<= 64` entries, `<= 30s` TTL; v1.2 P1 #12 + v1.3 #5).
@@ -456,6 +459,7 @@ impl UdpNodeLimits {
     /// Resolve FQDN via singleflight + 30s validated multi-IP cache + 5s negative cache (P0-3, P1 #12).
     /// - NEVER writes negative cache when `global_dns_sem` (256) is saturated!
     /// - Holds `_dns_permit` in the spawned lookup task until `lookup_host` actually exits even if 5s timeout fires!
+    #[allow(clippy::result_unit_err)]
     pub async fn resolve_fqdn_validated(
         self: &Arc<Self>,
         domain: &str,
@@ -466,8 +470,8 @@ impl UdpNodeLimits {
 
         enum Role {
             Hit(Result<Vec<IpAddr>, ()>),
-            Waiter(watch::Receiver<Option<Result<Vec<IpAddr>, DnsFailure>>>),
-            Leader(watch::Sender<Option<Result<Vec<IpAddr>, DnsFailure>>>),
+            Waiter(InflightDnsRx),
+            Leader(InflightDnsTx),
         }
 
         let role = {
@@ -563,11 +567,10 @@ impl UdpNodeLimits {
                         if cache.entries.len() >= DNS_CACHE_MAX_ENTRIES {
                             let cut = Instant::now();
                             cache.entries.retain(|_, e| cut < e.expires_at);
-                            if cache.entries.len() >= DNS_CACHE_MAX_ENTRIES {
-                                if let Some(first_k) = cache.entries.keys().next().cloned() {
+                            if cache.entries.len() >= DNS_CACHE_MAX_ENTRIES
+                                && let Some(first_k) = cache.entries.keys().next().cloned() {
                                     cache.entries.remove(&first_k);
                                 }
-                            }
                         }
                         let (val, ttl) = match &outcome {
                             Ok(ips) => (CachedDnsValue::Positive(ips.clone()), DNS_POSITIVE_TTL),
@@ -790,16 +793,14 @@ impl StreamDnsPending {
 /// Select the best target IP from a validated multi-IP DNS response (P1-6: prefer IPv4 when v4 available,
 /// fallback to IPv6 if only v6 exists or v4 socket unavailable).
 fn select_target_ip(ips: &[IpAddr], v4_failed: bool, v6_failed: bool) -> Option<IpAddr> {
-    if !v4_failed {
-        if let Some(&ip) = ips.iter().find(|ip| ip.is_ipv4()) {
+    if !v4_failed
+        && let Some(&ip) = ips.iter().find(|ip| ip.is_ipv4()) {
             return Some(ip);
         }
-    }
-    if !v6_failed {
-        if let Some(&ip) = ips.iter().find(|ip| ip.is_ipv6()) {
+    if !v6_failed
+        && let Some(&ip) = ips.iter().find(|ip| ip.is_ipv6()) {
             return Some(ip);
         }
-    }
     ips.first().copied()
 }
 
@@ -965,8 +966,8 @@ pub async fn proxy_incoming_udp_stream(
                                         port: pkt.port,
                                         payload: pkt.payload,
                                     },
-                                ) {
-                                    if should_spawn {
+                                )
+                                    && should_spawn {
                                         let lim = Arc::clone(&limits);
                                         let tx = dns_tx.clone();
                                         let dom = domain.clone();
@@ -978,7 +979,6 @@ pub async fn proxy_incoming_udp_stream(
                                             let _ = tx.send((dom_key, res));
                                         });
                                     }
-                                }
                             }
                         }
                     }

@@ -221,8 +221,8 @@ async fn async_main(cpus: usize) -> Result<(), Box<dyn std::error::Error>> {
     ) {
         opts.global_budget
             .set_thresholds(enter_mb * 1024 * 1024, exit_mb * 1024 * 1024);
-    } else if let Some(ref cg_path) = cgroup_path {
-        if let Some((enter, exit)) = derive_dynamic_watermarks_from_cgroup(cg_path) {
+    } else if let Some(ref cg_path) = cgroup_path
+        && let Some((enter, exit)) = derive_dynamic_watermarks_from_cgroup(cg_path) {
             opts.global_budget.set_thresholds(enter, exit);
             tracing::info!(
                 enter_mb = enter / (1024 * 1024),
@@ -230,7 +230,6 @@ async fn async_main(cpus: usize) -> Result<(), Box<dyn std::error::Error>> {
                 "derived dynamic high-watermark thresholds from cgroup memory.max"
             );
         }
-    }
 
     // P0-2 + P1-14 + P2-12 + F2: Single process-level cgroup v2 memory sampler driving node-wide
     // high-watermark & MemEvict, retaining last valid sample for budget gate while ONLY evicting

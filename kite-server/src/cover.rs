@@ -129,8 +129,10 @@ impl Drop for CoverProxyTicket {
 
 /// Cover backend serving mode (Kite v1.4 D7).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Default)]
 pub enum CoverMode {
     /// Built-in realistic HTML5 + static asset fallback (zero external setup required).
+    #[default]
     BuiltinHtml,
     /// Serve real static files from a local directory on disk (with path-traversal protection).
     StaticDir(PathBuf),
@@ -138,11 +140,6 @@ pub enum CoverMode {
     ReverseProxy(String),
 }
 
-impl Default for CoverMode {
-    fn default() -> Self {
-        Self::BuiltinHtml
-    }
-}
 
 /// Cover service configuration (v1.4 D7).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,16 +249,14 @@ pub fn apply_cover_baseline_headers(
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
         );
     }
-    if let Some(ref srv) = cfg.server_header {
-        if let Ok(v) = HeaderValue::from_str(srv) {
+    if let Some(ref srv) = cfg.server_header
+        && let Ok(v) = HeaderValue::from_str(srv) {
             builder = builder.header("server", v);
         }
-    }
-    if let Some(ref alt) = cfg.alt_svc {
-        if let Ok(v) = HeaderValue::from_str(alt) {
+    if let Some(ref alt) = cfg.alt_svc
+        && let Ok(v) = HeaderValue::from_str(alt) {
             builder = builder.header("alt-svc", v);
         }
-    }
     builder
 }
 
@@ -423,6 +418,17 @@ fn handle_builtin_html(cfg: &CoverConfig, method: &Method, path: &str) -> (Respo
     }
 }
 
+/// Maximum file size served from `CoverMode::StaticDir` (V1.7 P1-11: prevents OOM on huge files).
+const STATIC_DIR_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+async fn read_bounded_static_file(path: &Path) -> Option<Vec<u8>> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() || meta.len() > STATIC_DIR_MAX_FILE_BYTES {
+        return None;
+    }
+    tokio::fs::read(path).await.ok()
+}
+
 async fn handle_static_dir(
     cfg: &CoverConfig,
     root: &Path,
@@ -446,7 +452,7 @@ async fn handle_static_dir(
         p
     };
     let full = root.join(&rel);
-    if let Ok(data) = tokio::fs::read(&full).await {
+    if let Some(data) = read_bounded_static_file(&full).await {
         let ct = guess_content_type(&full);
         let body = if method == Method::HEAD {
             Bytes::new()
@@ -457,7 +463,7 @@ async fn handle_static_dir(
     }
     // Check for custom 404.html inside static_dir before builtin fallback
     let custom_404 = root.join("404.html");
-    if let Ok(data) = tokio::fs::read(&custom_404).await {
+    if let Some(data) = read_bounded_static_file(&custom_404).await {
         let body = if method == Method::HEAD {
             Bytes::new()
         } else {
@@ -555,11 +561,10 @@ impl Body for PrefixedH2RecvBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        if let Some(pref) = self.prefix.take() {
-            if !pref.is_empty() {
+        if let Some(pref) = self.prefix.take()
+            && !pref.is_empty() {
                 return Poll::Ready(Some(Ok(Frame::data(pref))));
             }
-        }
         match self.recv.poll_data(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Ok(chunk))) => {
@@ -584,6 +589,7 @@ impl Body for PrefixedH2RecvBody {
 async fn write_h2_chunk(
     send: &mut h2::SendStream<Bytes>,
     mut data: Bytes,
+    end_stream: bool,
     total_deadline: tokio::time::Instant,
 ) -> Result<(), ()> {
     while !data.is_empty() {
@@ -599,8 +605,10 @@ async fn write_h2_chunk(
         };
         match cap {
             Some(Ok(n)) if n > 0 => {
-                let piece = data.split_to(n.min(data.len()));
-                if send.send_data(piece, false).is_err() {
+                let take = n.min(data.len());
+                let is_last = end_stream && take == data.len();
+                let piece = data.split_to(take);
+                if send.send_data(piece, is_last).is_err() {
                     return Err(());
                 }
             }
@@ -801,24 +809,29 @@ pub async fn serve_h2_cover_response_with_prefix(
         };
 
         let mut up_body = up_resp.into_body();
+        let mut pending: Option<Bytes> = None;
         loop {
             let step_deadline =
                 (tokio::time::Instant::now() + COVER_PROXY_IO_TIMEOUT).min(total_deadline);
             match timeout_at(step_deadline, up_body.frame()).await {
                 Ok(Some(Ok(frame))) => {
-                    if let Ok(data) = frame.into_data() {
-                        if !data.is_empty()
-                            && write_h2_chunk(&mut send_stream, data, total_deadline)
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                        && let Some(prev) = pending.replace(data)
+                            && write_h2_chunk(&mut send_stream, prev, false, total_deadline)
                                 .await
                                 .is_err()
                         {
                             conn_task.abort();
                             return;
                         }
-                    }
                 }
                 Ok(None) => {
-                    let _ = send_stream.send_data(Bytes::new(), true);
+                    if let Some(last) = pending.take() {
+                        let _ = write_h2_chunk(&mut send_stream, last, true, total_deadline).await;
+                    } else {
+                        let _ = send_stream.send_data(Bytes::new(), true);
+                    }
                     conn_task.abort();
                     return;
                 }
@@ -849,72 +862,9 @@ fn send_h2_simple(
     }
 }
 
-/// `hyper` HTTP/1.1 reverse-proxy forwarder for non-streaming / HTTP/1.1 Cover callers (v1.5 P1-2).
-async fn handle_reverse_proxy_with_body(
-    cfg: &CoverConfig,
-    upstream: &str,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    req_body: Bytes,
-) -> Option<(Response<()>, Bytes)> {
-    let addr = upstream
-        .strip_prefix("http://")
-        .unwrap_or(upstream)
-        .trim_end_matches('/');
-    let tcp = timeout(Duration::from_secs(3), TcpStream::connect(addr))
-        .await
-        .ok()?
-        .ok()?;
-    let (mut sender, conn) = timeout(
-        Duration::from_secs(3),
-        hyper::client::conn::http1::handshake(TokioIo(tcp)),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let up_req = build_upstream_http1_request(
-        upstream,
-        method,
-        path,
-        None,
-        headers,
-        Full::new(req_body),
-    )?;
-    let up_resp = timeout(Duration::from_secs(10), sender.send_request(up_req))
-        .await
-        .ok()?
-        .ok()?;
-
-    let resp_head = build_cover_h2_response_head(cfg, up_resp.status(), up_resp.headers())?;
-    let body = if method == Method::HEAD {
-        Bytes::new()
-    } else {
-        let collected = timeout(Duration::from_secs(10), up_resp.into_body().collect())
-            .await
-            .ok()?
-            .ok()?;
-        collected.to_bytes()
-    };
-    conn_task.abort();
-    Some((resp_head, body))
-}
-
-async fn handle_reverse_proxy(
-    cfg: &CoverConfig,
-    upstream: &str,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-) -> Option<(Response<()>, Bytes)> {
-    handle_reverse_proxy_with_body(cfg, upstream, method, path, headers, Bytes::new()).await
-}
-
-/// Async Cover router supporting BuiltinHtml, StaticDir, and ReverseProxy (Kite v1.4 D7).
+/// Async Cover router for non-ReverseProxy modes (`BuiltinHtml`, `StaticDir`).
+/// V1.6.1 P1-2: All `ReverseProxy` H2/H1 paths MUST go through the budgeted streaming handlers
+/// (`serve_h2_cover_response*` / `serve_http1_cover_connection`); unbudgeted `.collect()` removed!
 pub async fn handle_cover_request_with_config(
     cfg: &CoverConfig,
     method: &Method,
@@ -924,12 +874,7 @@ pub async fn handle_cover_request_with_config(
     let res = match &cfg.mode {
         CoverMode::BuiltinHtml => handle_builtin_html(cfg, method, path),
         CoverMode::StaticDir(dir) => handle_static_dir(cfg, dir, method, path).await,
-        CoverMode::ReverseProxy(upstream) => {
-            match handle_reverse_proxy(cfg, upstream, method, path, headers).await {
-                Some(r) => r,
-                None => handle_builtin_html(cfg, method, path),
-            }
-        }
+        CoverMode::ReverseProxy(_) => handle_builtin_html(cfg, method, path),
     };
     log_http_request(method, path, res.0.status(), headers);
     res
@@ -1030,8 +975,8 @@ pub async fn serve_http1_cover_connection<IO>(
                             authority_host.as_deref(),
                             &headers,
                             req.into_body(),
-                        ) {
-                            if let Ok(Ok(up_resp)) =
+                        )
+                            && let Ok(Ok(up_resp)) =
                                 timeout(COVER_PROXY_IO_TIMEOUT, sender.send_request(up_req)).await
                             {
                                 let up_status = up_resp.status();
@@ -1081,7 +1026,6 @@ pub async fn serve_http1_cover_connection<IO>(
                                     return Ok(Response::from_parts(parts, body));
                                 }
                             }
-                        }
                         conn_task.abort();
                     }
                 }
