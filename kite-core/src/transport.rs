@@ -693,6 +693,13 @@ impl IoWakeHandle {
         self.ack_coalesce_active.store(true, Ordering::Release);
     }
 
+    /// Disable lone `SETTINGS ACK` coalescing when server carrier writer exits so teardown never stalls.
+    #[inline]
+    pub fn disable_server_ack_coalesce(&self) {
+        self.ack_coalesce_active.store(false, Ordering::Release);
+        self.ack_held.store(false, Ordering::Release);
+    }
+
     #[inline]
     pub fn is_server_ack_coalesce_active(&self) -> bool {
         self.ack_coalesce_active.load(Ordering::Acquire)
@@ -1100,7 +1107,14 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountingIo<T> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let this = self.as_mut().get_mut();
+        if !this.coalesce_buf.is_empty() {
+            match this.poll_flush_coalesce_buf(cx) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 
     /// v1.5 P0-2: ALWAYS report `true` for vectored writes so `h2` passes header+payload slices together
@@ -3584,9 +3598,9 @@ impl KiteClientCarrier {
             active_bulk_bytes: Arc::new(AtomicU64::new(0)),
         }));
 
-        // Immediately expand Stream 1 S->C receive credit on 0x03 TCP streams so bulk downloads
-        // start at 4 MiB (0 slow-start RTT), and also serve as the randomized post-auth frame!
-        if matches!(early_stream_meta, Some((StreamKind::Tcp, _))) {
+        // Immediately expand Stream 1 S->C receive credit on BOTH TCP and UDP 0x03 streams so
+        // bulk downloads and 40 Mbps UDP bursts start past 256 KiB (0 slow-start RTT)!
+        if early_stream_meta.is_some() {
             let delta_opt = shared.lock().unwrap().try_commit_credit_grant(1, now, true);
             if let Some(delta) = delta_opt {
                 let _ = cmd_tx.send(WriterCmd::SendCredit {
@@ -4894,6 +4908,10 @@ impl KiteStream {
         let mut kite_to_peer_done = false;
         let mut peer_shutdown_pending = false;
         let mut pending_to_peer: VecDeque<Bytes> = VecDeque::with_capacity(8);
+        // Reused pre-framed read slab across polls when `space > 0` (eliminates per-poll 16 KiB
+        // malloc/free storms during uploads AND coalesces partial MSS TCP reads to exact 16,375 B
+        // with 0 memcpy & 1:1 RSS accounting; immediately dropped to 0 B when `space == 0`!).
+        let mut pending_slab: Option<BytesMut> = None;
         let mut up_bytes = 0u64;
         let mut down_bytes = 0u64;
 
@@ -4912,6 +4930,7 @@ impl KiteStream {
                 for i in 0..16 {
                     if self.write_closed || self.cmd_tx.is_closed() {
                         peer_to_kite_done = true;
+                        pending_slab = None;
                         break;
                     }
                     let space = {
@@ -4940,17 +4959,78 @@ impl KiteStream {
                         }
                     };
                     if peer_to_kite_done || space == 0 {
+                        // Drop any empty scratch slab immediately on slow-reader backpressure (0 B pinned!).
+                        if pending_slab
+                            .as_ref()
+                            .is_some_and(|s| s.len() <= BASE_HEADER_LEN)
+                        {
+                            pending_slab = None;
+                        }
                         break;
                     }
 
-                    let want = space.min(MAX_STREAM_DATA_CHUNK);
-                    let mut slab = BytesMut::with_capacity(BASE_HEADER_LEN + want);
-                    slab.put_slice(&[0u8; BASE_HEADER_LEN]);
+                    let slab = pending_slab.get_or_insert_with(|| {
+                        let mut s = BytesMut::with_capacity(STATE_B_H2_DATA_PAYLOAD);
+                        s.put_slice(&[0u8; BASE_HEADER_LEN]);
+                        s
+                    });
+                    let cur_payload = slab.len().saturating_sub(BASE_HEADER_LEN);
+                    let target_payload = space.min(MAX_STREAM_DATA_CHUNK);
+                    let want = target_payload.saturating_sub(cur_payload);
+                    if want == 0 {
+                        let full = pending_slab.take().unwrap();
+                        let mut sb = self.send_buf.lock().unwrap();
+                        sb.push_preframed_slab(full);
+                        if !sb.ready_queued {
+                            sb.ready_queued = true;
+                            need_enqueue = true;
+                        }
+                        pushed_any = true;
+                        continue;
+                    }
+                    if slab.capacity() < BASE_HEADER_LEN + cur_payload + want {
+                        slab.reserve(want);
+                    }
                     let dst = &mut slab.spare_capacity_mut()[..want];
                     let mut rbuf = ReadBuf::uninit(dst);
                     match Pin::new(&mut peer).poll_read(cx, &mut rbuf) {
-                        Poll::Pending => break,
+                        Poll::Pending => {
+                            // Flush any partial interactive bytes immediately (0 ms added latency!),
+                            // shrinking tiny reads (< 4 KiB) so they never pin a 16 KiB heap block.
+                            if let Some(partial) = pending_slab.as_mut()
+                                && partial.len() > BASE_HEADER_LEN
+                            {
+                                let plen = partial.len() - BASE_HEADER_LEN;
+                                let to_push = if plen < 4096 {
+                                    let mut exact = BytesMut::with_capacity(BASE_HEADER_LEN + plen);
+                                    exact.extend_from_slice(&partial[..]);
+                                    partial.truncate(BASE_HEADER_LEN);
+                                    exact
+                                } else {
+                                    pending_slab.take().unwrap()
+                                };
+                                let mut sb = self.send_buf.lock().unwrap();
+                                sb.push_preframed_slab(to_push);
+                                if !sb.ready_queued {
+                                    sb.ready_queued = true;
+                                    need_enqueue = true;
+                                }
+                                pushed_any = true;
+                            }
+                            break;
+                        }
                         Poll::Ready(Err(e)) => {
+                            if let Some(partial) = pending_slab.take()
+                                && partial.len() > BASE_HEADER_LEN
+                            {
+                                let mut sb = self.send_buf.lock().unwrap();
+                                sb.push_preframed_slab(partial);
+                                if !sb.ready_queued {
+                                    sb.ready_queued = true;
+                                    need_enqueue = true;
+                                }
+                                pushed_any = true;
+                            }
                             if pushed_any {
                                 if need_enqueue {
                                     self.shared
@@ -4967,9 +5047,15 @@ impl KiteStream {
                             let n = rbuf.filled().len();
                             if n == 0 {
                                 peer_to_kite_done = true;
+                                let trailing = pending_slab.take();
                                 if !self.write_closed {
                                     self.write_closed = true;
                                     let mut sb = self.send_buf.lock().unwrap();
+                                    if let Some(partial) = trailing
+                                        && partial.len() > BASE_HEADER_LEN
+                                    {
+                                        sb.push_preframed_slab(partial);
+                                    }
                                     sb.fin_requested = true;
                                     if !sb.ready_queued {
                                         sb.ready_queued = true;
@@ -4984,16 +5070,32 @@ impl KiteStream {
                                 slab.advance_mut(n);
                             }
                             down_bytes += n as u64;
-                            {
+                            let filled_payload = slab.len() - BASE_HEADER_LEN;
+                            // Push immediately once we reach a full 16,363 B frame (or hit `space`).
+                            // If `filled_payload < target_payload` (partial MSS read), loop directly
+                            // to read the remaining bytes into the SAME slab with 0 memcpy!
+                            if filled_payload >= target_payload {
+                                let full = pending_slab.take().unwrap();
                                 let mut sb = self.send_buf.lock().unwrap();
-                                sb.push_preframed_slab(slab);
+                                sb.push_preframed_slab(full);
                                 if !sb.ready_queued {
                                     sb.ready_queued = true;
                                     need_enqueue = true;
                                 }
+                                pushed_any = true;
                             }
-                            pushed_any = true;
                             if i == 15 {
+                                if let Some(partial) = pending_slab.take()
+                                    && partial.len() > BASE_HEADER_LEN
+                                {
+                                    let mut sb = self.send_buf.lock().unwrap();
+                                    sb.push_preframed_slab(partial);
+                                    if !sb.ready_queued {
+                                        sb.ready_queued = true;
+                                        need_enqueue = true;
+                                    }
+                                    pushed_any = true;
+                                }
                                 hit_batch_cap = true;
                             }
                         }
@@ -5858,6 +5960,20 @@ async fn run_carrier_writer(
     wire_counters: Option<Arc<CarrierWireCounters>>,
     mut post_auth_coalesce: Option<PostAuthCoalesceHandle>,
 ) {
+    struct ServerAckCoalesceGuard(Option<IoWakeHandle>);
+    impl Drop for ServerAckCoalesceGuard {
+        fn drop(&mut self) {
+            if let Some(ref w) = self.0 {
+                w.disable_server_ack_coalesce();
+            }
+        }
+    }
+    let _server_ack_guard = ServerAckCoalesceGuard(if role == EndpointRole::Server {
+        io_wake.clone()
+    } else {
+        None
+    });
+
     let mut scheduler = TrafficScheduler::new(manifest.clone(), shaping_enabled);
     let mut pending_opens: PendingAdmissionQueue<PendingOpenEntry> =
         PendingAdmissionQueue::new(&manifest);
@@ -6688,7 +6804,14 @@ async fn run_carrier_writer(
                         let allow_tail_pad = !high_wm
                             && (has_fin_in_queue || any_flush_waiter || state_b_tail_wait_elapsed);
                         let target_len = if allow_tail_pad {
-                            shape_adv.tail_frame_len(&mut rng, data_queue_bytes)
+                            if data_queue_bytes <= 64 {
+                                let max_p = shape_adv.tail_pad_max.max(16);
+                                data_queue_bytes
+                                    .saturating_add(rng.gen_range(16..=max_p))
+                                    .min(STATE_B_H2_DATA_PAYLOAD)
+                            } else {
+                                shape_adv.tail_frame_len(&mut rng, data_queue_bytes)
+                            }
                         } else {
                             data_queue_bytes.min(STATE_B_H2_DATA_PAYLOAD)
                         };

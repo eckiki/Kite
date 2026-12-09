@@ -646,6 +646,48 @@ impl KiteCarrierPool {
         guard.get(key).map(|v| v.len()).unwrap_or(0)
     }
 
+    fn live_and_inflight_count(&self, key: &CarrierPoolKey) -> usize {
+        let live = self.live_carrier_count(key);
+        let inflight = self
+            .in_flight_dials
+            .lock()
+            .unwrap()
+            .get(key)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        live + inflight
+    }
+
+    /// Reserve a non-blocking background scale-out dial slot when an active node has `>= 2`
+    /// concurrent streams or active bulk traffic and `< MAX_SOFT_PARALLEL_CARRIERS` (4) carriers.
+    /// Keeps 30-concurrent interactive requests 100% off cold-dial blocking while ensuring
+    /// 8-concurrent bulk transfers always fan out across 4 physical TCP connections!
+    fn try_begin_background_scale_out(
+        &self,
+        key: &CarrierPoolKey,
+    ) -> Option<(u64, watch::Sender<DialWatchResult>)> {
+        let mut in_flight = self.in_flight_dials.lock().unwrap();
+        let live = self.live_carrier_count(key);
+        let inflight_len = in_flight.get(key).map(|v| v.len()).unwrap_or(0);
+        if live + inflight_len >= MAX_SOFT_PARALLEL_CARRIERS {
+            return None;
+        }
+        let (tx, rx) = watch::channel(None);
+        let dial_id = self.next_dial_id.fetch_add(1, Ordering::AcqRel);
+        in_flight.entry(key.clone()).or_default().push((dial_id, rx));
+        Some((dial_id, tx))
+    }
+
+    fn finish_background_scale_out(&self, key: &CarrierPoolKey, dial_id: u64) {
+        let mut in_flight = self.in_flight_dials.lock().unwrap();
+        if let Some(list) = in_flight.get_mut(key) {
+            list.retain(|(id, _)| *id != dial_id);
+            if list.is_empty() {
+                in_flight.remove(key);
+            }
+        }
+    }
+
     fn record_envelope_len(&self, len: usize) {
         let mut q = self.recent_envelope_lens.lock().unwrap();
         if q.len() >= RECENT_ENVELOPE_SAMPLE_CAP {
@@ -2427,6 +2469,139 @@ impl Handler {
             )
             .await
     }
+
+    /// V1.7 P1-10: Non-blocking background carrier scale-out (up to 4 carriers for the active node)
+    /// triggered when concurrency >= 2 or bulk traffic is active on a warm carrier.
+    /// Interactive 30-concurrent requests NEVER wait on these dials, while 8-concurrent bulk transfers
+    /// get full 4-carrier parallelism (reaped back to 1 warm carrier after 60s idle!).
+    fn maybe_spawn_background_scale_out(
+        &self,
+        key: &CarrierPoolKey,
+        entry: &PooledCarrierEntry,
+        connector: Arc<dyn RemoteConnector>,
+        resolver: ThreadSafeDNSResolver,
+        iface: Option<crate::app::net::OutboundInterface>,
+        so_mark: Option<crate::app::net::SocketMark>,
+    ) {
+        if self.opts.root_certs.is_empty()
+            || self.pool.check_node_backoff().is_err()
+            || (entry.carrier.active_and_reserved_streams() < 2 && !entry.carrier.is_bulk_active())
+            || self.pool.live_and_inflight_count(key) >= MAX_SOFT_PARALLEL_CARRIERS
+        {
+            return;
+        }
+        let Some((dial_id, watch_tx)) = self.pool.try_begin_background_scale_out(key) else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.pool.finish_background_scale_out(key, dial_id);
+            return;
+        };
+        let pool = Arc::clone(&self.pool);
+        let key_owned = key.clone();
+        let server = self.opts.server.clone();
+        let port = self.opts.port;
+        let sni = self.opts.sni.clone();
+        let authority = self.opts.authority.clone();
+        let key_epoch = self.opts.key_epoch;
+        let server_public_key = self.opts.server_public_key;
+        let user_id = self.opts.user_id;
+        let user_secret = self.opts.user_secret.clone();
+        let shaping_enabled = self.opts.shaping_enabled;
+        let client_fingerprint = self.opts.client_fingerprint;
+        let credential_carrier = self.opts.credential_carrier;
+        let channel_paths = self.opts.channel_paths.clone();
+        let noise_paths = self.opts.noise_paths.clone();
+        let noise_streams_enabled = self.opts.noise_streams_enabled;
+        let conn_lifetime_enabled = self.opts.conn_lifetime_enabled;
+        let shape_adv = self.opts.shape_adv.clone();
+        let tls_config = Arc::clone(&self.tls_config);
+        let (profile_ctx, profile_cb) = self.build_profile_verify_context();
+
+        handle.spawn(async move {
+            struct Cleanup<'a> {
+                pool: &'a KiteCarrierPool,
+                key: &'a CarrierPoolKey,
+                dial_id: u64,
+            }
+            impl Drop for Cleanup<'_> {
+                fn drop(&mut self) {
+                    self.pool.finish_background_scale_out(self.key, self.dial_id);
+                }
+            }
+            let _cleanup = Cleanup {
+                pool: &pool,
+                key: &key_owned,
+                dial_id,
+            };
+
+            let chaff_len = pool.sample_prewarm_chaff_len();
+            let tcp_res = timeout(
+                CARRIER_CONNECT_TIMEOUT,
+                connector.connect_stream(
+                    resolver,
+                    server.as_str(),
+                    port,
+                    iface.as_ref(),
+                    so_mark,
+                ),
+            )
+            .await;
+            let Ok(Ok(raw_tcp)) = tcp_res else {
+                pool.record_dial_failure();
+                let _ = watch_tx.send(Some(Err("background scale-out tcp failed".into())));
+                return;
+            };
+            let connect_opts = KiteConnectOptions {
+                protocol_version: PROTOCOL_VERSION_V1_2,
+                one_step_auth: true,
+                fingerprint: client_fingerprint,
+                on_profile_applied: profile_cb,
+                credential_carrier,
+                channel_paths,
+                noise_paths,
+                noise_streams_enabled,
+                conn_lifetime_enabled,
+                shape_adv,
+                ..KiteConnectOptions::v1_4()
+            };
+            let cfg = KiteClientConfig {
+                server_addr: format!("{server}:{port}"),
+                server_name: sni,
+                authority,
+                key_epoch,
+                server_static_pub: server_public_key,
+                user_id,
+                user_secret: user_secret.0,
+                tls_config,
+                manifest: TierManifest::v1_4_continuous(),
+                shaping_enabled,
+                profile_ctx,
+            };
+            match timeout(
+                CARRIER_CONNECT_TIMEOUT,
+                KiteClientCarrier::connect_over_stream_v3_with_intent(
+                    raw_tcp,
+                    cfg,
+                    connect_opts,
+                    None,
+                    Some(chaff_len),
+                ),
+            )
+            .await
+            {
+                Ok(Ok((carrier, _))) => {
+                    pool.record_dial_success();
+                    let installed = pool.install(key_owned.clone(), carrier);
+                    let _ = watch_tx.send(Some(Ok(installed.generation)));
+                }
+                _ => {
+                    pool.record_dial_failure();
+                    let _ = watch_tx.send(Some(Err("background scale-out handshake failed".into())));
+                }
+            }
+        });
+    }
 }
 
 #[async_trait]
@@ -2498,6 +2673,14 @@ impl OutboundHandler for Handler {
                     .await
                 {
                     Ok(s) => {
+                        self.maybe_spawn_background_scale_out(
+                            key,
+                            &entry,
+                            Arc::clone(&conn_arc),
+                            resolver.clone(),
+                            sess.iface.clone(),
+                            sess.so_mark,
+                        );
                         let boxed: AnyStream = Box::new(SyncKiteStream::new(s));
                         let chained = InstrumentedStreamWrapper::new(boxed);
                         chained.append_to_chain(self.name()).await;
