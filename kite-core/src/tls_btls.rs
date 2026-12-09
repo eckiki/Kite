@@ -116,6 +116,24 @@ pub fn build_btls_connector_with_roots(
             .map_err(|e| io::Error::other(format!("btls add brotli cert compressor failed: {e}")))?;
     }
 
+    #[cfg(feature = "test-keylog")]
+    {
+        if let Ok(path) = std::env::var("SSLKEYLOGFILE")
+            && !path.is_empty()
+        {
+            builder.set_keylog_callback(move |_, line| {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                {
+                    let _ = writeln!(f, "{line}");
+                }
+            });
+        }
+    }
+
     Ok(builder.build())
 }
 

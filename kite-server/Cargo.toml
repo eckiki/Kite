@@ -3,7 +3,12 @@ name = "kite-server"
 version = "1.5.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Kite v1.5 1C1G single-binary HTTP/2 server (3-RTT 0x03 + streaming hyper Cover + UDP perms + TCP/UDP)"
+description = "Kite v1.8 1C1G single-binary HTTP/2 server (3-RTT 0x03 + streaming hyper Cover + UDP perms + TCP/UDP)"
+
+[features]
+default = []
+# Opt-in test-only TLS key logging via `SSLKEYLOGFILE` (for DPI D-6 inner H2 auditing; NEVER enabled in production builds!).
+test-keylog = ["kite-core/test-keylog"]
 
 [dependencies]
 arc-swap = "1"

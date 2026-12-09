@@ -1264,11 +1264,17 @@ async fn handle_http_request(
                 return;
             };
 
-            // Stage 4: heavy-crypto resource gate (identical on T7-OFF and Kite-ON)
+            // Stage 4: heavy-crypto resource gate (identical on T7-OFF and Kite-ON).
+            // V1.8 P1-10: In ReverseProxy mode, KEM per-IP rate-limit hits skip KEM and forward
+            // identically to Cover upstream so 6+ rapid valid-format fake `__k` cookies NEVER leak a 429 oracle!
             let Some(kem_permit) = opts.limiter.try_acquire_kem(peer_addr.ip()) else {
                 tracing::warn!(peer = %peer_addr, "KEM rate-limit triggered on 3-RTT POST");
-                let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
-                send_simple_response(respond, r, b);
+                if is_reverse_proxy {
+                    serve_h2_cover_response(req, respond, &opts.cover, &opts.cover_budget).await;
+                } else {
+                    let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                    send_simple_response(respond, r, b);
+                }
                 return;
             };
 

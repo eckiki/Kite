@@ -290,7 +290,7 @@ async fn async_main(cpus: usize) -> Result<(), Box<dyn std::error::Error>> {
         high_wm_enter_mb = opts.global_budget.enter_threshold_bytes() / (1024 * 1024),
         high_wm_exit_mb = opts.global_budget.exit_threshold_bytes() / (1024 * 1024),
         runtime_mode = if cpus <= 1 { "current_thread" } else { "multi_thread" },
-        "kite-server v1.6 listening (TLS 1.3+1.2 ring, ALPN h2+http/1.1, wire versions 0x01 & 0x03)"
+        "kite-server v1.8 listening (TLS 1.3+1.2 ring, ALPN h2+http/1.1, wire versions 0x01 & 0x03)"
     );
     run_server(listener, opts).await?;
     Ok(())

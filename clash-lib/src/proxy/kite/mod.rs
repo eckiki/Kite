@@ -75,6 +75,9 @@ const IDLE_CARRIER_REAP_AFTER: Duration = Duration::from_secs(60);
 /// Maximum parallel carriers automatically scaled out per pool key before saturating 128/carrier.
 const MAX_SOFT_PARALLEL_CARRIERS: usize = 4;
 
+/// Hard upper bound on total live + in-flight overflow carriers per pool key (V1.8 P2).
+const MAX_HARD_OVERFLOW_CARRIERS: usize = 16;
+
 /// C2 (§5.1): Maximum wait on `poll_read` before triggering empty-OPEN lazy dial for server-speaks-first protocols.
 const LAZY_DIAL_FALLBACK_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -827,6 +830,16 @@ impl KiteCarrierPool {
         max_total: usize,
         max_udp: usize,
     ) -> Option<(PooledCarrierEntry, StreamSlotReservation)> {
+        self.try_acquire_udp_slot_skipping(key, max_total, max_udp, &[])
+    }
+
+    fn try_acquire_udp_slot_skipping(
+        &self,
+        key: &CarrierPoolKey,
+        max_total: usize,
+        max_udp: usize,
+        skip_gens: &[u64],
+    ) -> Option<(PooledCarrierEntry, StreamSlotReservation)> {
         let mut guard = self.slots.lock().unwrap();
         Self::purge_dead_slots(&mut guard);
         let list = guard.get(key)?;
@@ -836,6 +849,7 @@ impl KiteCarrierPool {
         let mut indices: Vec<(usize, usize)> = list
             .iter()
             .enumerate()
+            .filter(|(_, e)| !skip_gens.contains(&e.generation))
             .map(|(i, e)| (i, e.carrier.active_and_reserved_udp_streams()))
             .collect();
         indices.sort_by_key(|&(_, load)| load);
@@ -1108,10 +1122,11 @@ impl KiteCarrierPool {
         loop {
             // Fast path: warm carrier already exists in pool
             let warm = if is_udp {
-                self.try_acquire_udp_slot(
+                self.try_acquire_udp_slot_skipping(
                     key,
                     DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
                     MAX_ACTIVE_UDP_STREAMS_PER_CARRIER,
+                    &skip_gens,
                 )
             } else {
                 self.try_acquire_slot_skipping(
@@ -1156,10 +1171,11 @@ impl KiteCarrierPool {
             let role = {
                 let mut in_flight = self.in_flight_dials.lock().unwrap();
                 let still_warm = if is_udp {
-                    self.try_acquire_udp_slot(
+                    self.try_acquire_udp_slot_skipping(
                         key,
                         DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
                         MAX_ACTIVE_UDP_STREAMS_PER_CARRIER,
+                        &skip_gens,
                     )
                     .is_some()
                 } else {
@@ -1175,12 +1191,15 @@ impl KiteCarrierPool {
                 } else {
                     let in_flight_len = in_flight.get(key).map(|v| v.len()).unwrap_or(0);
                     let live_len = self.live_carrier_count(key);
-                    // v1.5 P2-1 + V1.6.1 P1-4: Cold-start 4-way parallel fan-out, AND overflow
-                    // beyond existing busy/saturated carriers when `skip_gens` is non-empty!
+                    let under_hard_cap = (live_len + in_flight_len) < MAX_HARD_OVERFLOW_CARRIERS;
+                    // v1.5 P2-1 + V1.6.1 P1-4 + V1.8 P2: Cold-start 4-way parallel fan-out, AND
+                    // bounded overflow up to MAX_HARD_OVERFLOW_CARRIERS (16) when saturated!
                     let allow_parallel_cold_leader = !is_udp
                         && dial_leader_opt.is_some()
                         && (live_len + in_flight_len) < MAX_SOFT_PARALLEL_CARRIERS;
-                    if allow_parallel_cold_leader || (in_flight_len == 0 && dial_leader_opt.is_some()) {
+                    if allow_parallel_cold_leader
+                        || (under_hard_cap && in_flight_len == 0 && dial_leader_opt.is_some())
+                    {
                         let (tx, rx) = watch::channel(None);
                         let dial_id = self.next_dial_id.fetch_add(1, Ordering::AcqRel);
                         in_flight.entry(key.clone()).or_default().push((dial_id, rx));

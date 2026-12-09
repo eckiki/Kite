@@ -11,6 +11,7 @@
 //!   3. Fallback to `target = 262_144` if budget gate fails or high-watermark is active.
 //!   4. Emit `STREAM_CREDIT` only if `delta > 0`.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
@@ -78,7 +79,7 @@ pub const MAX_GLOBAL_OUTBOUND_BUF_BUDGET: usize = 128 * 1024 * 1024;
 pub const MIN_DYNAMIC_STREAM_SEND_BUF: usize = 64 * 1024;
 /// Small soft reserve above `outbound_budget_bytes` strictly for empty (`buffered_bytes == 0`)
 /// brand-new interactive streams so `/204` probes never starve behind saturated slow readers (V1.6.1 P1-1).
-const EMPTY_STREAM_EMERGENCY_OVERHEAD: usize = 1024 * 1024;
+pub const EMPTY_STREAM_EMERGENCY_OVERHEAD: usize = 1024 * 1024;
 
 /// Process-wide (node-level) atomic credit budget & cached cgroup `memory.current` (P0-2, P1-14).
 ///
@@ -97,10 +98,48 @@ pub struct GlobalCreditBudget {
     outbound_buffered_bytes: AtomicUsize,
     /// Node-wide soft ceiling for outbound send buffers (default 64 MiB, max 128 MiB).
     outbound_budget_bytes: AtomicUsize,
-    /// Fast atomic flag indicating >= 1 writer is awaiting global outbound budget release (V1.6.1 P1-1).
+    /// Fast atomic flag indicating >= 1 writer is awaiting global outbound budget release (V1.7.1 P1-1).
     outbound_wakers_pending: AtomicBool,
-    /// Wakers registered by streams blocked on global outbound budget saturation.
-    outbound_wakers: Mutex<Vec<Waker>>,
+    /// Monotonic epoch incremented ONLY when outbound buffer bytes are freed or cap increases.
+    outbound_freed_epoch: AtomicU64,
+    /// FIFO queue of wakers blocked on global outbound budget saturation (bounded wakeup -> zero thundering herd!).
+    outbound_wakers: Mutex<VecDeque<Waker>>,
+}
+
+/// RAII reservation of `bytes` inside `GlobalCreditBudget::outbound_buffered_bytes` (V1.7.1 P1-2).
+/// Guarantees atomic check+reserve BEFORE reading TCP and zero leaked budget on partial reads/errors!
+pub struct OutboundBytesReservation {
+    budget: Arc<GlobalCreditBudget>,
+    reserved: usize,
+}
+
+impl OutboundBytesReservation {
+    #[inline]
+    pub fn bytes(&self) -> usize {
+        self.reserved
+    }
+
+    /// Commit `used` bytes (moving them into `StreamSendBuffer` ownership) and immediately release
+    /// any unused remainder `reserved - used` back to `GlobalCreditBudget`.
+    #[inline]
+    pub fn commit(mut self, used: usize) {
+        let actual = used.min(self.reserved);
+        let unused = self.reserved - actual;
+        self.reserved = 0;
+        if unused > 0 {
+            self.budget.sub_outbound_buffered(unused);
+        }
+    }
+}
+
+impl Drop for OutboundBytesReservation {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            let rem = self.reserved;
+            self.reserved = 0;
+            self.budget.sub_outbound_buffered(rem);
+        }
+    }
 }
 
 impl Default for GlobalCreditBudget {
@@ -114,7 +153,8 @@ impl Default for GlobalCreditBudget {
             outbound_buffered_bytes: AtomicUsize::new(0),
             outbound_budget_bytes: AtomicUsize::new(DEFAULT_GLOBAL_OUTBOUND_BUF_BUDGET),
             outbound_wakers_pending: AtomicBool::new(false),
-            outbound_wakers: Mutex::new(Vec::new()),
+            outbound_freed_epoch: AtomicU64::new(0),
+            outbound_wakers: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -137,7 +177,8 @@ impl GlobalCreditBudget {
             outbound_buffered_bytes: AtomicUsize::new(0),
             outbound_budget_bytes: AtomicUsize::new(DEFAULT_GLOBAL_OUTBOUND_BUF_BUDGET),
             outbound_wakers_pending: AtomicBool::new(false),
-            outbound_wakers: Mutex::new(Vec::new()),
+            outbound_freed_epoch: AtomicU64::new(0),
+            outbound_wakers: Mutex::new(VecDeque::new()),
         })
     }
 
@@ -145,7 +186,8 @@ impl GlobalCreditBudget {
     pub fn set_outbound_budget_bytes(&self, bytes: usize) {
         let clamped = bytes.clamp(1024 * 1024, MAX_GLOBAL_OUTBOUND_BUF_BUDGET);
         self.outbound_budget_bytes.store(clamped, Ordering::Release);
-        self.wake_outbound_waiters();
+        self.outbound_freed_epoch.fetch_add(1, Ordering::SeqCst);
+        self.wake_outbound_waiters_all();
     }
 
     #[inline]
@@ -158,26 +200,56 @@ impl GlobalCreditBudget {
         self.outbound_buffered_bytes.load(Ordering::Acquire)
     }
 
-    /// Register a waker to be notified as soon as global outbound send-buffer bytes are freed (V1.6.1 P1-1).
-    /// Performs a post-insert re-check so concurrent `sub_outbound_buffered` calls can NEVER lose a wakeup!
-    pub fn register_outbound_waker(&self, waker: &Waker) {
+    /// Current monotonic epoch incremented whenever outbound buffer bytes are freed or cap increases.
+    #[inline]
+    pub fn outbound_freed_epoch(&self) -> u64 {
+        self.outbound_freed_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Register a waker to be notified ONLY when global outbound bytes are actually freed after
+    /// `observed_epoch` (V1.7.1 P1-1: eliminates 100% CPU busy-spin at 56–64 MiB & high watermark!).
+    pub fn register_outbound_waker(&self, waker: &Waker, observed_epoch: u64) {
         {
             let mut guard = self.outbound_wakers.lock().unwrap();
-            if !guard.iter().any(|existing| existing.will_wake(waker)) && guard.len() < 4096 {
-                guard.push(waker.clone());
+            if !guard.iter().any(|existing| existing.will_wake(waker)) {
+                if guard.len() >= 16_384 {
+                    guard.pop_front();
+                }
+                guard.push_back(waker.clone());
             }
             self.outbound_wakers_pending.store(true, Ordering::SeqCst);
         }
-        // Re-check after publishing `outbound_wakers_pending` to close the lost-wakeup race window
-        if self.outbound_buffered_bytes.load(Ordering::SeqCst)
-            < self.outbound_budget_bytes.load(Ordering::Acquire)
+        if self.outbound_freed_epoch.load(Ordering::SeqCst) != observed_epoch {
+            self.wake_outbound_waiters_bounded(2);
+        }
+    }
+
+    /// Wake up to `max_wake` FIFO waiters when outbound buffer bytes are freed (zero thundering herd!).
+    pub fn wake_outbound_waiters_bounded(&self, max_wake: usize) {
+        if !self.outbound_wakers_pending.load(Ordering::Acquire) {
+            return;
+        }
+        let mut to_wake: Vec<Waker> = Vec::with_capacity(max_wake.min(16));
         {
-            self.wake_outbound_waiters();
+            let mut guard = self.outbound_wakers.lock().unwrap();
+            for _ in 0..max_wake {
+                if let Some(w) = guard.pop_front() {
+                    to_wake.push(w);
+                } else {
+                    break;
+                }
+            }
+            if guard.is_empty() {
+                self.outbound_wakers_pending.store(false, Ordering::Release);
+            }
+        }
+        for w in to_wake {
+            w.wake();
         }
     }
 
     /// Wake all streams currently blocked on global outbound send-buffer saturation.
-    pub fn wake_outbound_waiters(&self) {
+    pub fn wake_outbound_waiters_all(&self) {
         if self
             .outbound_wakers_pending
             .swap(false, Ordering::AcqRel)
@@ -188,6 +260,94 @@ impl GlobalCreditBudget {
             };
             for w in to_wake {
                 w.wake();
+            }
+        }
+    }
+
+    /// Atomically check & reserve up to `want` outbound send-buffer bytes via CAS BEFORE reading
+    /// upstream TCP (V1.7.1 P1-2: eliminates 96-stream concurrent check-then-read overshoot!).
+    /// Returns `Some(OutboundBytesReservation)` with `bytes() >= 1`, or `None` if stream is blocked.
+    pub fn try_reserve_outbound_bytes(
+        self: &Arc<Self>,
+        stream_buffered: usize,
+        want: usize,
+        max_cap: usize,
+        high_wm_cap: usize,
+        emergency_slab_len: usize,
+    ) -> Option<OutboundBytesReservation> {
+        if want == 0 {
+            return None;
+        }
+        let high_wm = self.is_high_watermark();
+        let budget = self.outbound_budget_bytes.load(Ordering::Acquire);
+        let mut cur = self.outbound_buffered_bytes.load(Ordering::Acquire);
+        loop {
+            let grant = if high_wm {
+                let rem = budget.saturating_sub(cur);
+                let per_stream = high_wm_cap.min(rem);
+                let avail = per_stream.saturating_sub(stream_buffered).min(rem);
+                if avail > 0 {
+                    want.min(avail)
+                } else if stream_buffered == 0
+                    && cur < budget.saturating_add(EMPTY_STREAM_EMERGENCY_OVERHEAD)
+                {
+                    let emerg_rem = budget
+                        .saturating_add(EMPTY_STREAM_EMERGENCY_OVERHEAD)
+                        .saturating_sub(cur);
+                    want.min(emergency_slab_len).min(emerg_rem)
+                } else {
+                    0
+                }
+            } else if cur >= budget {
+                if stream_buffered == 0
+                    && cur < budget.saturating_add(EMPTY_STREAM_EMERGENCY_OVERHEAD)
+                {
+                    let emerg_rem = budget
+                        .saturating_add(EMPTY_STREAM_EMERGENCY_OVERHEAD)
+                        .saturating_sub(cur);
+                    want.min(emergency_slab_len).min(emerg_rem)
+                } else {
+                    0
+                }
+            } else {
+                let rem = budget - cur;
+                let per_stream = if cur < budget / 2 {
+                    max_cap.min(rem)
+                } else {
+                    (rem / 4).clamp(MIN_DYNAMIC_STREAM_SEND_BUF.min(rem), max_cap)
+                };
+                let avail = per_stream.saturating_sub(stream_buffered).min(rem);
+                if avail > 0 {
+                    want.min(avail)
+                } else if stream_buffered == 0
+                    && cur < budget.saturating_add(EMPTY_STREAM_EMERGENCY_OVERHEAD)
+                {
+                    let emerg_rem = budget
+                        .saturating_add(EMPTY_STREAM_EMERGENCY_OVERHEAD)
+                        .saturating_sub(cur);
+                    want.min(emergency_slab_len).min(emerg_rem)
+                } else {
+                    0
+                }
+            };
+
+            if grant == 0 {
+                return None;
+            }
+            let next = cur.saturating_add(grant);
+            match self.outbound_buffered_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(OutboundBytesReservation {
+                        budget: Arc::clone(self),
+                        reserved: grant,
+                    });
+                }
+                Err(actual) => cur = actual,
             }
         }
     }
@@ -224,10 +384,13 @@ impl GlobalCreditBudget {
                     Err(actual) => cur = actual,
                 }
             };
+            self.outbound_freed_epoch.fetch_add(1, Ordering::SeqCst);
+            let budget = self.outbound_budget_bytes.load(Ordering::Acquire);
             if self.outbound_wakers_pending.load(Ordering::SeqCst)
-                && final_val < self.outbound_budget_bytes.load(Ordering::Acquire)
+                && final_val < budget.saturating_add(EMPTY_STREAM_EMERGENCY_OVERHEAD)
             {
-                self.wake_outbound_waiters();
+                let wake_n = (n / 16_384).clamp(1, 4);
+                self.wake_outbound_waiters_bounded(wake_n);
             }
         }
     }
@@ -341,6 +504,8 @@ impl GlobalCreditBudget {
             WatermarkTransition::Entered
         } else if was_active && bytes < exit {
             self.high_watermark.store(false, Ordering::Release);
+            self.outbound_freed_epoch.fetch_add(1, Ordering::SeqCst);
+            self.wake_outbound_waiters_all();
             WatermarkTransition::Exited
         } else {
             WatermarkTransition::Unchanged(was_active)

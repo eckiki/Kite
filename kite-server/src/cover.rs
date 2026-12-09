@@ -34,9 +34,13 @@ pub struct CoverProxyBudget {
     allocated_bytes: AtomicUsize,
 }
 
-pub const DEFAULT_COVER_PROXY_MAX_CONCURRENT: usize = 256;
-pub const DEFAULT_COVER_PROXY_MAX_BYTES: usize = 32 * 1024 * 1024;
-const COVER_PROXY_RESERVE_BYTES: usize = 64 * 1024;
+/// V1.7.1 P1-3: Tightly bounded reverse-proxy Cover budget so unauthenticated slow readers
+/// (M-4) stay strictly bounded (<= 8 MiB total across <= 64 concurrent upstream streams, with
+/// hyper HTTP/1.1 buffers capped at 32 KiB instead of hyper's 400 KiB default!).
+pub const DEFAULT_COVER_PROXY_MAX_CONCURRENT: usize = 64;
+pub const DEFAULT_COVER_PROXY_MAX_BYTES: usize = 8 * 1024 * 1024;
+const COVER_PROXY_RESERVE_BYTES: usize = 128 * 1024;
+const COVER_PROXY_HYPER_MAX_BUF: usize = 32 * 1024;
 const COVER_PROXY_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const COVER_PROXY_TOTAL_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -743,9 +747,13 @@ pub async fn serve_h2_cover_response_with_prefix(
         };
         let _ = tcp.set_nodelay(true);
 
+        let mut client_builder = hyper::client::conn::http1::Builder::new();
+        client_builder
+            .max_buf_size(COVER_PROXY_HYPER_MAX_BUF)
+            .read_buf_exact_size(Some(16 * 1024));
         let hs_res = timeout(
             Duration::from_secs(3),
-            hyper::client::conn::http1::handshake(TokioIo(tcp)),
+            client_builder.handshake(TokioIo(tcp)),
         )
         .await;
         let Ok(Ok((mut sender, conn))) = hs_res else {
@@ -797,8 +805,13 @@ pub async fn serve_h2_cover_response_with_prefix(
         };
         log_http_request(&method, &path_raw, up_status, &headers);
 
-        let is_head = method == Method::HEAD;
-        if is_head {
+        // V1.8 P1-10: Empty upstream bodies (HEAD, 204, 304, Content-Length: 0) set END_STREAM
+        // directly on HEADERS (0 trailing empty DATA frame -> 0 standalone 26 B TLS record!).
+        let is_empty_body = method == Method::HEAD
+            || up_status == StatusCode::NO_CONTENT
+            || up_status == StatusCode::NOT_MODIFIED
+            || up_resp.body().is_end_stream();
+        if is_empty_body {
             let _ = respond.send_response(h2_resp, true);
             conn_task.abort();
             return;
@@ -808,8 +821,10 @@ pub async fn serve_h2_cover_response_with_prefix(
             return;
         };
 
+        // V1.8 P1-10: Stream each chunk immediately (0-chunk lag for SSE/streaming upstreams!),
+        // checking `up_body.is_end_stream()` right after reading so Content-Length responses carry
+        // `END_STREAM=true` on the final data chunk with zero trailing empty DATA frame!
         let mut up_body = up_resp.into_body();
-        let mut pending: Option<Bytes> = None;
         loop {
             let step_deadline =
                 (tokio::time::Instant::now() + COVER_PROXY_IO_TIMEOUT).min(total_deadline);
@@ -817,21 +832,23 @@ pub async fn serve_h2_cover_response_with_prefix(
                 Ok(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data()
                         && !data.is_empty()
-                        && let Some(prev) = pending.replace(data)
-                            && write_h2_chunk(&mut send_stream, prev, false, total_deadline)
-                                .await
-                                .is_err()
+                    {
+                        let end_now = up_body.is_end_stream();
+                        if write_h2_chunk(&mut send_stream, data, end_now, total_deadline)
+                            .await
+                            .is_err()
                         {
                             conn_task.abort();
                             return;
                         }
+                        if end_now {
+                            conn_task.abort();
+                            return;
+                        }
+                    }
                 }
                 Ok(None) => {
-                    if let Some(last) = pending.take() {
-                        let _ = write_h2_chunk(&mut send_stream, last, true, total_deadline).await;
-                    } else {
-                        let _ = send_stream.send_data(Bytes::new(), true);
-                    }
+                    let _ = send_stream.send_data(Bytes::new(), true);
                     conn_task.abort();
                     return;
                 }
@@ -845,6 +862,21 @@ pub async fn serve_h2_cover_response_with_prefix(
             }
         }
     }
+
+    // V1.7.1 P1-3: Charge StaticDir file reads against `cover_budget` too so slow unauthenticated
+    // readers hitting large static assets stay bounded inside `CoverProxyBudget`!
+    let _static_ticket = if matches!(cfg.mode, CoverMode::StaticDir(_)) {
+        match cover_budget.try_acquire(COVER_PROXY_RESERVE_BYTES) {
+            Some(t) => Some(t),
+            None => {
+                let (r, b) = too_many_requests_response(&method, &path_raw, &headers);
+                send_h2_simple(respond, r, b);
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     let (r, b) = handle_cover_request_with_config(cfg, &method, &path_raw, &headers).await;
     send_h2_simple(respond, r, b);
@@ -959,9 +991,13 @@ pub async fn serve_http1_cover_connection<IO>(
                     .trim_end_matches('/');
                 if let Ok(Ok(tcp)) = timeout(Duration::from_secs(3), TcpStream::connect(addr)).await {
                     let _ = tcp.set_nodelay(true);
+                    let mut h1_cli = hyper::client::conn::http1::Builder::new();
+                    h1_cli
+                        .max_buf_size(COVER_PROXY_HYPER_MAX_BUF)
+                        .read_buf_exact_size(Some(16 * 1024));
                     if let Ok(Ok((mut sender, conn))) = timeout(
                         Duration::from_secs(3),
-                        hyper::client::conn::http1::handshake(TokioIo(tcp)),
+                        h1_cli.handshake(TokioIo(tcp)),
                     )
                     .await
                     {
@@ -1066,6 +1102,7 @@ pub async fn serve_http1_cover_connection<IO>(
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .keep_alive(false)
+        .max_buf_size(COVER_PROXY_HYPER_MAX_BUF)
         .timer(TokioTimer)
         .header_read_timeout(read_timeout);
     let mut conn = builder.serve_connection(TokioIo(io), svc);

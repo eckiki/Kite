@@ -366,16 +366,14 @@ pub fn parse_client_hello_ja4(buf: &[u8]) -> Option<ParsedClientHelloJa4> {
                         }
                 }
             }
-            0x002b => {
+            0x002b if !edata.is_empty() => {
                 // supported_versions
-                if !edata.is_empty() {
-                    let vlen = edata[0] as usize;
-                    if vlen < edata.len() && vlen.is_multiple_of(2) {
-                        for c in edata[1..1 + vlen].as_chunks::<2>().0 {
-                            let v = u16::from_be_bytes([c[0], c[1]]);
-                            if !is_grease_u16(v) && v > highest_version {
-                                highest_version = v;
-                            }
+                let vlen = edata[0] as usize;
+                if vlen < edata.len() && vlen.is_multiple_of(2) {
+                    for c in edata[1..1 + vlen].as_chunks::<2>().0 {
+                        let v = u16::from_be_bytes([c[0], c[1]]);
+                        if !is_grease_u16(v) && v > highest_version {
+                            highest_version = v;
                         }
                     }
                 }

@@ -12,6 +12,8 @@ default = []
 tls-btls = ["dep:btls", "dep:tokio-btls", "dep:brotli-decompressor", "dep:webpki-root-certs"]
 # Exposes deterministic KAT helpers (`seal_early_v3_deterministic`) ONLY for tests/benchmarks (D3).
 test-utils = []
+# Opt-in test-only TLS key logging via `SSLKEYLOGFILE` (for DPI D-6 inner H2 auditing; NEVER enabled in production builds!).
+test-keylog = []
 
 [dependencies]
 base64 = "0.22"
