@@ -8,6 +8,9 @@ use thiserror::Error;
 
 pub const BASE_HEADER_LEN: usize = 12;
 pub const MAX_TOTAL_FRAME_LEN: usize = 65_568;
+/// `CARRIER_DRAIN` payload `deadline_ms = 0` signals soft-retirement: stop assigning new streams,
+/// preserve all existing streams to natural completion with ZERO forced `DrainExpired` RST.
+pub const DRAIN_DEADLINE_SOFT_RETIRE_MS: u32 = 0;
 pub const DRAIN_DEADLINE_MIN_MS: u32 = 1_000;
 pub const DRAIN_DEADLINE_MAX_MS: u32 = 60_000;
 pub const DRAIN_DEADLINE_DEFAULT_MS: u32 = 15_000;
@@ -388,7 +391,9 @@ impl RawFrame {
             }
             FrameType::CarrierDrain => {
                 let ms = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                if !(DRAIN_DEADLINE_MIN_MS..=DRAIN_DEADLINE_MAX_MS).contains(&ms) {
+                if ms != DRAIN_DEADLINE_SOFT_RETIRE_MS
+                    && !(DRAIN_DEADLINE_MIN_MS..=DRAIN_DEADLINE_MAX_MS).contains(&ms)
+                {
                     return Err(FrameError::InvalidDrainDeadline(ms));
                 }
             }

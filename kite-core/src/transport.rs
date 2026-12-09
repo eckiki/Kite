@@ -403,6 +403,18 @@ pub struct CarrierLowatControl {
     udp_lowat_disabled: bool,
 }
 
+/// Snapshot of Linux `TCP_INFO` fields used for local BBR/RTO health retirement
+/// (zero wire bytes, zero protocol changes).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TcpHealthSnapshot {
+    pub retransmits: u8,
+    pub backoff: u8,
+    pub snd_cwnd: u32,
+    pub total_retrans: u32,
+    pub pacing_rate: u64,
+    pub delivery_rate: u64,
+}
+
 /// Sender-idle gap after which a carrier primes delayed ACKs for the next burst
 /// (see [`CarrierLowatControl::prime_delayed_ack`]).
 pub const ACK_PRIME_IDLE: Duration = Duration::from_millis(250);
@@ -469,6 +481,100 @@ impl CarrierLowatControl {
 
     #[cfg(not(target_os = "linux"))]
     pub fn prime_delayed_ack(&self) {}
+
+    /// Read local Linux `TCP_INFO` from the duplicated carrier fd to detect BBR `lt_bw`/policer
+    /// or RTO collapse without touching the wire format.
+    #[cfg(target_os = "linux")]
+    pub fn read_tcp_health(&self) -> Option<TcpHealthSnapshot> {
+        #[repr(C)]
+        struct LinuxTcpInfoPrefix {
+            tcpi_state: u8,
+            tcpi_ca_state: u8,
+            tcpi_retransmits: u8,
+            tcpi_probes: u8,
+            tcpi_backoff: u8,
+            tcpi_options: u8,
+            tcpi_snd_rcv_wscale: u8,
+            tcpi_delivery_rate_app_limited: u8,
+            tcpi_rto: u32,
+            tcpi_ato: u32,
+            tcpi_snd_mss: u32,
+            tcpi_rcv_mss: u32,
+            tcpi_unacked: u32,
+            tcpi_sacked: u32,
+            tcpi_lost: u32,
+            tcpi_retrans: u32,
+            tcpi_fackets: u32,
+            tcpi_last_data_sent: u32,
+            tcpi_last_ack_sent: u32,
+            tcpi_last_data_recv: u32,
+            tcpi_last_ack_recv: u32,
+            tcpi_pmtu: u32,
+            tcpi_rcv_ssthresh: u32,
+            tcpi_rtt: u32,
+            tcpi_rttvar: u32,
+            tcpi_snd_ssthresh: u32,
+            tcpi_snd_cwnd: u32,
+            tcpi_advmss: u32,
+            tcpi_reordering: u32,
+            tcpi_rcv_rtt: u32,
+            tcpi_rcv_space: u32,
+            tcpi_total_retrans: u32,
+            tcpi_pacing_rate: u64,
+            tcpi_max_pacing_rate: u64,
+            tcpi_bytes_acked: u64,
+            tcpi_bytes_received: u64,
+            tcpi_segs_out: u32,
+            tcpi_segs_in: u32,
+            tcpi_notsent_bytes: u32,
+            tcpi_min_rtt: u32,
+            tcpi_data_segs_in: u32,
+            tcpi_data_segs_out: u32,
+            tcpi_delivery_rate: u64,
+        }
+
+        use std::os::fd::AsRawFd;
+        let guard = self.fd.lock().unwrap();
+        let owned = guard.as_ref()?;
+        let mut info: LinuxTcpInfoPrefix = unsafe { std::mem::zeroed() };
+        let mut optlen = std::mem::size_of::<LinuxTcpInfoPrefix>() as libc::socklen_t;
+        // SAFETY: valid owned TCP fd and properly sized output buffer for `TCP_INFO`.
+        let rc = unsafe {
+            libc::getsockopt(
+                owned.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&mut info as *mut LinuxTcpInfoPrefix).cast::<libc::c_void>(),
+                &mut optlen,
+            )
+        };
+        if rc != 0 || (optlen as usize) < 104 {
+            return None;
+        }
+        let pacing_rate = if (optlen as usize) >= 112 {
+            info.tcpi_pacing_rate
+        } else {
+            0
+        };
+        let delivery_rate = if (optlen as usize) >= 168 {
+            info.tcpi_delivery_rate
+        } else {
+            0
+        };
+        Some(TcpHealthSnapshot {
+            retransmits: info.tcpi_retransmits,
+            backoff: info.tcpi_backoff,
+            snd_cwnd: info.tcpi_snd_cwnd,
+            total_retrans: info.tcpi_total_retrans,
+            pacing_rate,
+            delivery_rate,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn read_tcp_health(&self) -> Option<TcpHealthSnapshot> {
+        None
+    }
 
     /// Toggle `TCP_NOTSENT_LOWAT` (`16_384` when `enable == true`, `0` kernel default when `false`).
     #[cfg(target_os = "linux")]
@@ -2689,6 +2795,10 @@ struct SharedCarrierState {
     /// lets client pool keep small interactive requests on 1–2 warm Chrome-like carriers while
     /// spreading bulk flows (>= 64 KiB) across up to 4 physical carriers!
     active_bulk_bytes: Arc<AtomicU64>,
+    /// Lifetime payload bytes received/transmitted on this carrier (never reset when idle)
+    /// so client pool prefers BBR-warmed healthy carriers over cold prewarmed carriers for d1/u1.
+    total_rx_bytes: Arc<AtomicU64>,
+    total_tx_bytes: Arc<AtomicU64>,
 }
 
 impl SharedCarrierState {
@@ -3742,6 +3852,8 @@ impl KiteClientCarrier {
             protocol_version: PROTOCOL_VERSION_V1_2,
             soft_retired: false,
             active_bulk_bytes: Arc::new(AtomicU64::new(0)),
+            total_rx_bytes: Arc::new(AtomicU64::new(0)),
+            total_tx_bytes: Arc::new(AtomicU64::new(0)),
         }));
 
         // Immediately expand Stream 1 S->C receive credit on BOTH TCP and UDP 0x03 streams so
@@ -3929,6 +4041,8 @@ impl KiteClientCarrier {
             protocol_version,
             soft_retired: false,
             active_bulk_bytes: Arc::new(AtomicU64::new(0)),
+            total_rx_bytes: Arc::new(AtomicU64::new(0)),
+            total_tx_bytes: Arc::new(AtomicU64::new(0)),
         }));
 
         let reader_shared = Arc::clone(&shared);
@@ -4025,6 +4139,8 @@ impl KiteClientCarrier {
             protocol_version,
             soft_retired: false,
             active_bulk_bytes: Arc::new(AtomicU64::new(0)),
+            total_rx_bytes: Arc::new(AtomicU64::new(0)),
+            total_tx_bytes: Arc::new(AtomicU64::new(0)),
         }));
 
         let reader_shared = Arc::clone(&shared);
@@ -4319,6 +4435,30 @@ impl KiteClientCarrier {
         self.shared.lock().unwrap().soft_retired
     }
 
+    /// Mark this carrier soft-retired (no new streams assigned; existing streams finish cleanly).
+    pub fn soft_retire(&self) {
+        self.shared.lock().unwrap().soft_retired = true;
+        self.writer_notify.notify_one();
+    }
+
+    /// Returns true if local Linux `TCP_INFO` reports active RTO retransmit/backoff degradation.
+    pub fn is_tcp_degraded(&self) -> bool {
+        self.shared
+            .lock()
+            .unwrap()
+            .lowat_ctrl
+            .read_tcp_health()
+            .is_some_and(|h| h.retransmits > 0 || h.backoff > 0)
+    }
+
+    /// Returns true once this carrier has transferred >= 1 MiB of real payload (so its TCP/BBR
+    /// cwnd and bandwidth estimate are already warmed up, avoiding cold-start slow-start on d1/u1).
+    pub fn is_bbr_warmed(&self) -> bool {
+        let st = self.shared.lock().unwrap();
+        st.total_rx_bytes.load(Ordering::Relaxed) >= 1_048_576
+            || st.total_tx_bytes.load(Ordering::Relaxed) >= 1_048_576
+    }
+
     /// Returns true if active streams on this carrier have already transferred >= 64 KiB
     /// (signals bulk traffic so concurrent bulk flows spread across up to 4 carriers while
     /// small interactive HTTP requests keep reusing 1–2 warm Chrome-like carriers!).
@@ -4572,6 +4712,8 @@ impl KiteServerCarrier {
             protocol_version,
             soft_retired: false,
             active_bulk_bytes: Arc::new(AtomicU64::new(0)),
+            total_rx_bytes: Arc::new(AtomicU64::new(0)),
+            total_tx_bytes: Arc::new(AtomicU64::new(0)),
         }));
 
         let reader_shared = Arc::clone(&shared);
@@ -4871,6 +5013,7 @@ impl KiteStream {
             let mut st = self.shared.lock().unwrap();
             let was_empty = st.credit_pending_sids.is_empty();
             st.active_bulk_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            st.total_rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
             if let Some(active) = st.validator.active_streams.get_mut(&self.stream_id) {
                 let _ = active.recv_credit.on_deliver_upper(n as u32);
             }
@@ -6048,6 +6191,11 @@ async fn run_carrier_reader(
                         let _ = cmd_tx.send(WriterCmd::WakeData);
                         writer_notify.notify_one();
                     }
+                    ValidationAction::CarrierSoftRetire => {
+                        shared.lock().unwrap().soft_retired = true;
+                        let _ = cmd_tx.send(WriterCmd::WakeData);
+                        writer_notify.notify_one();
+                    }
                     ValidationAction::ProfileApplied(pp) => {
                         if let Some(cb) = &on_profile_applied {
                             cb(pp.profile_ver, pp.tier_id);
@@ -6232,6 +6380,15 @@ async fn run_carrier_writer(
     // Sender-idle tracking for delayed-ACK priming (see `CarrierLowatControl::prime_delayed_ack`).
     let mut tx_idle_since: Option<Instant> = Some(Instant::now());
     let mut ack_primed = false;
+    // Local TCP_INFO BBR/RTO health tracking for non-destructive soft-retire (`CARRIER_DRAIN(0)`).
+    const HEALTH_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+    let mut last_health_check: Instant = Instant::now();
+    let mut peak_rate_bps: u64 = 0;
+    let mut last_total_retrans: u32 = 0;
+    let mut degraded_strikes: u8 = 0;
+    let mut health_retired = false;
+    let mut was_tx_busy = false;
+    let mut burst_start_tx_bytes: u64 = 0;
 
     loop {
         // 1. Drain any immediately ready commands without blocking
@@ -6394,6 +6551,79 @@ async fn run_carrier_writer(
         {
             shared.lock().unwrap().lowat_ctrl.prime_delayed_ack();
             ack_primed = true;
+        }
+
+        // Periodic + end-of-bulk-burst local TCP_INFO health check: if BBR enters severe
+        // `lt_bw`/policer collapse (< 12 Mbps after >= 80 Mbps peak) or TCP enters RTO backoff
+        // (>= 2), soft-retire this carrier (`CARRIER_DRAIN(0)` / `soft_retired = true`, 0 forced
+        // RST). Conservative thresholds avoid false-retiring healthy warm carriers on normal links.
+        let burst_started = !was_tx_busy && tx_busy;
+        let burst_ended = was_tx_busy && !tx_busy;
+        was_tx_busy = tx_busy;
+        if burst_started {
+            burst_start_tx_bytes = shared.lock().unwrap().total_tx_bytes.load(Ordering::Relaxed);
+        }
+        let bulk_burst_ended = burst_ended
+            && shared
+                .lock()
+                .unwrap()
+                .total_tx_bytes
+                .load(Ordering::Relaxed)
+                .saturating_sub(burst_start_tx_bytes)
+                >= 2 * 1024 * 1024;
+        let should_check_health = !health_retired
+            && (bulk_burst_ended
+                || (tx_busy
+                    && now.saturating_duration_since(last_health_check) >= HEALTH_CHECK_INTERVAL));
+        if should_check_health {
+            last_health_check = now;
+            let health_opt = shared.lock().unwrap().lowat_ctrl.read_tcp_health();
+            if let Some(h) = health_opt {
+                let rate = h.delivery_rate.max(h.pacing_rate);
+                if rate > peak_rate_bps {
+                    peak_rate_bps = rate;
+                }
+                let retrans_delta = h.total_retrans.saturating_sub(last_total_retrans);
+                last_total_retrans = h.total_retrans;
+                let rto_collapse = h.retransmits >= 2 || h.backoff >= 2;
+                let bbr_policer = peak_rate_bps >= 10_000_000
+                    && rate > 0
+                    && rate < peak_rate_bps / 6
+                    && rate < 1_500_000;
+                let cwnd_collapse = peak_rate_bps >= 10_000_000
+                    && h.snd_cwnd > 0
+                    && h.snd_cwnd < 20
+                    && retrans_delta >= 32;
+                let degraded_now = rto_collapse || bbr_policer || cwnd_collapse;
+                if degraded_now {
+                    degraded_strikes = degraded_strikes.saturating_add(1);
+                } else {
+                    degraded_strikes = 0;
+                }
+                if (bulk_burst_ended && degraded_now) || degraded_strikes >= 2 {
+                    health_retired = true;
+                    tracing::debug!(
+                        role = ?role,
+                        bulk_burst_ended,
+                        cwnd = h.snd_cwnd,
+                        rate_bps = rate,
+                        peak_rate_bps,
+                        retransmits = h.retransmits,
+                        backoff = h.backoff,
+                        "kite carrier BBR/RTO degradation detected; soft-retiring carrier (0 forced RST)"
+                    );
+                    shared.lock().unwrap().soft_retired = true;
+                    if role == EndpointRole::Server {
+                        if control_queue.is_empty() {
+                            progress.anchor_control_queued(now);
+                        }
+                        control_queue.push_back(QueuedControlFrame {
+                            stream_id: 0,
+                            frame: make_carrier_drain_frame(0),
+                        });
+                    }
+                }
+            }
         }
 
         // 3. Expire any client PendingAdmissionQueue items past 1,500 ms (local-only failure, unnumbered)
@@ -7505,6 +7735,7 @@ async fn run_carrier_writer(
                 }
             }
         } else {
+            progress.disarm_control_timer();
             None
         };
 
@@ -7724,6 +7955,8 @@ fn on_frames_emitted(
             FrameType::StreamData => {
                 if payload_len > 0 {
                     st.active_bulk_bytes
+                        .fetch_add(payload_len as u64, Ordering::Relaxed);
+                    st.total_tx_bytes
                         .fetch_add(payload_len as u64, Ordering::Relaxed);
                 }
                 if let Some(sb) = st.stream_send_bufs.get(&sid) {
