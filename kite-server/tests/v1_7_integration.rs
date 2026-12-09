@@ -533,6 +533,10 @@ async fn v1_7_p1_9_dpi_zero_38b_uplink_and_zero_26b_downlink_records() {
 
     let cli_tls = build_client_tls_config(roots).unwrap();
     for round in 0..6 {
+        // Pace handshakes under the per-IP KEM limiter (burst 5, 5/s) so round 6 never sees 429.
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+        }
         let shaping = round % 2 == 0;
         let tcp = TcpStream::connect(srv_addr).await.unwrap();
         let _ = tcp.set_nodelay(true);
