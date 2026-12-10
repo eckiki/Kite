@@ -527,7 +527,15 @@ async fn v1_8_p1_9_udp_burst_coalescing_and_stream1_fast_credit_zero_loss() {
     assert!(uq.is_empty());
 
     // 2. End-to-end 0x03 UDP Stream 1 burst (shaping ON on server)
-    let echo_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    // The test echo socket gets a 4 MiB receive buffer: a 100 x 1 KiB burst needs ~230 KB of
+    // kernel buffer, above the common 208 KB `rmem_default`, so on 1-vCPU hosts the echo socket
+    // itself dropped ~7% of the burst before the echo task could drain it.
+    let echo_std = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket2::SockRef::from(&echo_std)
+        .set_recv_buffer_size(4 << 20)
+        .unwrap();
+    echo_std.set_nonblocking(true).unwrap();
+    let echo_sock = UdpSocket::from_std(echo_std).unwrap();
     let echo_addr = echo_sock.local_addr().unwrap();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 2048];

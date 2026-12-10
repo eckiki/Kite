@@ -618,6 +618,9 @@ impl NodeFailureBackoff {
     }
 }
 
+/// In-flight carrier dials per pool key: `(dial_id, result watch)` for singleflight sharing.
+type InFlightDials = HashMap<CarrierPoolKey, Vec<(u64, watch::Receiver<DialWatchResult>)>>;
+
 /// Private per-handler physical-connection pool (`KiteCarrierPool`, §1.2 P2-7, P1-13, F1, F6, F7, v1.2 C2):
 /// - Segregated by unambiguous `(connector_chain, iface, so_mark, protocol_version)` (F6)
 /// - Multi-carrier overflow per route key once a carrier reaches 128 active/reserved streams (F1)
@@ -629,7 +632,7 @@ struct KiteCarrierPool {
     next_gen: AtomicU64,
     next_dial_id: AtomicU64,
     slots: Mutex<HashMap<CarrierPoolKey, Vec<PooledCarrierEntry>>>,
-    in_flight_dials: Mutex<HashMap<CarrierPoolKey, Vec<(u64, watch::Receiver<DialWatchResult>)>>>,
+    in_flight_dials: Mutex<InFlightDials>,
     recent_envelope_lens: Mutex<VecDeque<usize>>,
     failure_backoff: Mutex<NodeFailureBackoff>,
 }
@@ -2156,25 +2159,24 @@ impl Handler {
         if self.reaper_started.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if self
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && self
                 .reaper_started
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-            {
-                let weak_pool = Arc::downgrade(&self.pool);
-                handle.spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_secs(30));
+        {
+            let weak_pool = Arc::downgrade(&self.pool);
+            handle.spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(30));
+                interval.tick().await;
+                loop {
                     interval.tick().await;
-                    loop {
-                        interval.tick().await;
-                        let Some(p) = weak_pool.upgrade() else {
-                            break;
-                        };
-                        p.reap_idle();
-                    }
-                });
-            }
+                    let Some(p) = weak_pool.upgrade() else {
+                        break;
+                    };
+                    p.reap_idle();
+                }
+            });
         }
     }
 
@@ -2316,6 +2318,7 @@ impl Handler {
         PROTOCOL_VERSION_V1_2
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_lazy_dial_context(
         &self,
         sess: &Session,
@@ -2693,46 +2696,45 @@ impl OutboundHandler for Handler {
             sess.iface.clone(),
             sess.so_mark,
         );
-        if let Some(ref key) = pool_key {
-            if let Some((entry, reservation)) = self
+        if let Some(ref key) = pool_key
+            && let Some((entry, reservation)) = self
                 .pool
                 .try_acquire_slot(key, DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER)
+        {
+            match entry
+                .carrier
+                .open_stream_with_reservation(
+                    reservation,
+                    target_addr.clone(),
+                    target_port,
+                    Bytes::new(),
+                )
+                .await
             {
-                match entry
-                    .carrier
-                    .open_stream_with_reservation(
-                        reservation,
-                        target_addr.clone(),
-                        target_port,
-                        Bytes::new(),
-                    )
-                    .await
-                {
-                    Ok(s) => {
-                        self.maybe_spawn_background_scale_out(
-                            key,
-                            &entry,
-                            Arc::clone(&conn_arc),
-                            resolver.clone(),
-                            sess.iface.clone(),
-                            sess.so_mark,
-                        );
-                        let boxed: AnyStream = Box::new(SyncKiteStream::new(s));
-                        let chained = InstrumentedStreamWrapper::new(boxed);
-                        chained.append_to_chain(self.name()).await;
-                        return Ok(Box::new(chained));
-                    }
-                    Err(TransportError::CarrierClosed) => {
-                        self.pool.invalidate_if_gen(key, entry.generation);
-                    }
-                    Err(TransportError::AdmissionRejected) => {
-                        // V1.6.1 P1-4: Carrier pending-open queue full -> fall through to LazyKiteStream
-                        // to dial an overflow carrier instead of returning 502!
-                    }
-                    Err(e) => {
-                        // v1.3 #12: Non-fatal stream rejection MUST NOT evict a healthy carrier!
-                        return Err(io::Error::other(format!("kite open_stream failed: {e}")));
-                    }
+                Ok(s) => {
+                    self.maybe_spawn_background_scale_out(
+                        key,
+                        &entry,
+                        Arc::clone(&conn_arc),
+                        resolver.clone(),
+                        sess.iface.clone(),
+                        sess.so_mark,
+                    );
+                    let boxed: AnyStream = Box::new(SyncKiteStream::new(s));
+                    let chained = InstrumentedStreamWrapper::new(boxed);
+                    chained.append_to_chain(self.name()).await;
+                    return Ok(Box::new(chained));
+                }
+                Err(TransportError::CarrierClosed) => {
+                    self.pool.invalidate_if_gen(key, entry.generation);
+                }
+                Err(TransportError::AdmissionRejected) => {
+                    // V1.6.1 P1-4: Carrier pending-open queue full -> fall through to LazyKiteStream
+                    // to dial an overflow carrier instead of returning 502!
+                }
+                Err(e) => {
+                    // v1.3 #12: Non-fatal stream rejection MUST NOT evict a healthy carrier!
+                    return Err(io::Error::other(format!("kite open_stream failed: {e}")));
                 }
             }
         }
@@ -2778,41 +2780,41 @@ impl OutboundHandler for Handler {
                 PROTOCOL_VERSION_V1_2,
                 true,
             );
-            if let Some(ref key) = pool_key {
-                if let Some((entry, reservation)) = self.pool.try_acquire_udp_slot(
+            if let Some(ref key) = pool_key
+                && let Some((entry, reservation)) = self.pool.try_acquire_udp_slot(
                     key,
                     DEFAULT_MAX_ACTIVE_STREAMS_PER_CARRIER,
                     MAX_ACTIVE_UDP_STREAMS_PER_CARRIER,
-                ) {
-                    match entry
-                        .carrier
-                        .open_udp_stream_with_reservation(
-                            reservation,
-                            target_addr.clone(),
-                            target_port,
-                            Bytes::new(),
-                        )
-                        .await
-                    {
-                        Ok(kite_udp) => {
-                            let dgram: AnyOutboundDatagram = Box::new(KiteOutboundDatagram::new(
-                                kite_udp,
-                                SocksAddr::Ip(sess.source),
-                                Some(sess.destination.clone()),
-                                self.opts.allow_udp_443,
-                            ));
-                            let wrapped = InstrumentedDatagramWrapper::new(dgram);
-                            wrapped.append_to_chain(self.name()).await;
-                            return Ok(Box::new(wrapped));
-                        }
-                        Err(TransportError::CarrierClosed) => {
-                            self.pool.invalidate_if_gen(key, entry.generation);
-                        }
-                        Err(e) => {
-                            return Err(io::Error::other(format!(
-                                "kite open_udp_stream failed: {e}"
-                            )));
-                        }
+                )
+            {
+                match entry
+                    .carrier
+                    .open_udp_stream_with_reservation(
+                        reservation,
+                        target_addr.clone(),
+                        target_port,
+                        Bytes::new(),
+                    )
+                    .await
+                {
+                    Ok(kite_udp) => {
+                        let dgram: AnyOutboundDatagram = Box::new(KiteOutboundDatagram::new(
+                            kite_udp,
+                            SocksAddr::Ip(sess.source),
+                            Some(sess.destination.clone()),
+                            self.opts.allow_udp_443,
+                        ));
+                        let wrapped = InstrumentedDatagramWrapper::new(dgram);
+                        wrapped.append_to_chain(self.name()).await;
+                        return Ok(Box::new(wrapped));
+                    }
+                    Err(TransportError::CarrierClosed) => {
+                        self.pool.invalidate_if_gen(key, entry.generation);
+                    }
+                    Err(e) => {
+                        return Err(io::Error::other(format!(
+                            "kite open_udp_stream failed: {e}"
+                        )));
                     }
                 }
             }
